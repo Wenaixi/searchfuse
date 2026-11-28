@@ -3,16 +3,15 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FETCH_RESULT_SCHEMA, SEARCH_RESULT_SCHEMA } from './schema.ts';
+import { SEARCH_RESULT_SCHEMA } from './schema.ts';
 import { listEngines } from './providers/index.ts';
 
 const SEARCH_SCHEMA_PATH = new URL('../dsh/search-schema.json', import.meta.url);
-const FETCH_SCHEMA_PATH = new URL('../dsh/fetch-schema.json', import.meta.url);
 
 describe('dsh plugin bundle', () => {
-  it('ships tool output schemas in lockstep with the source of truth', () => {
-    // dsh/index.js cannot import the TS source, so it carries JSON copies;
-    // these are the lockstep checks that keep the copies honest.
+  it('ships the search output schema in lockstep with the source of truth', () => {
+    // dsh/index.js cannot import the TS source, so it carries a JSON copy;
+    // this is the lockstep check that keeps the copy honest.
     const search = JSON.parse(fs.readFileSync(SEARCH_SCHEMA_PATH, 'utf-8'));
     expect(search.properties.summary).toEqual(SEARCH_RESULT_SCHEMA.properties.summary);
     expect(search.properties.items).toEqual(SEARCH_RESULT_SCHEMA.properties.items);
@@ -20,9 +19,6 @@ describe('dsh plugin bundle', () => {
     expect(search.required).toEqual(
       expect.arrayContaining([...SEARCH_RESULT_SCHEMA.required, 'status', 'source']),
     );
-
-    const fetch = JSON.parse(fs.readFileSync(FETCH_SCHEMA_PATH, 'utf-8'));
-    expect(fetch).toEqual(FETCH_RESULT_SCHEMA);
   });
 
   it('keeps the card engine list in lockstep across the host and browser halves', () => {
@@ -466,145 +462,6 @@ describe('dsh CLI budgets', () => {
     expect(budgetOf(stub).deadline).toBe('50000');
   });
 
-  it('bounds x_search and read_page by a run deadline inside their own backstop', async () => {
-    const stub = await serveWith(200, { results: [okSearchEntry] });
-    const { tools } = await load({ xSearch: true });
-    for (const [name, args, endpoint] of [
-      ['x_search', { query: 'anything' }, '/v1/search'],
-      ['read_page', { url: 'https://a.example' }, '/v1/read-page'],
-    ] as const) {
-      stub.requests.length = 0;
-      const tool = toolNamed(tools, name) as RegisteredTool & { timeoutMs: number };
-      await tool.execute(args, {});
-      const { timeout, deadline } = budgetOf(stub, endpoint);
-      expect(timeout).toBeDefined();
-      expect(deadline).toBeDefined();
-      const engineTimeout = Number(timeout);
-      const deadlineMs = Number(deadline);
-      // A slow first engine leaves time for the next, and the whole run ends
-      // before the harness backstop fires its bare abort.
-      expect(engineTimeout).toBeLessThan(deadlineMs);
-      expect(deadlineMs).toBeLessThan(tool.timeoutMs);
-    }
-  });
-});
-
-describe('dsh x_search tool', () => {
-  it('returns evidence plus provenance as the canonical value', async () => {
-    const stub = await serveWith(200, {
-      results: [{ ...okSearchEntry, source: 'x', requestedSource: 'x', engine: 'grok-cli' }],
-    });
-    const { tools } = await load({ xSearch: true });
-    const tool = toolNamed(tools, 'x_search');
-    const value = await tool.execute({ query: 'what is @dev saying' }, {});
-    expect(value).toEqual({
-      status: 'ok',
-      source: 'x',
-      summary: 'What the web says.',
-      items: okSearchEntry.items,
-      uncertainty: ['dates approximate'],
-    });
-  });
-
-  it('marks a web stand-in answer as degraded in value and render', async () => {
-    await serveWith(200, {
-      results: [{ ...okSearchEntry, requestedSource: 'x', status: 'degraded' }],
-    });
-    const { tools } = await load({ xSearch: true });
-    const tool = toolNamed(tools, 'x_search');
-    const value = await tool.execute({ query: 'reactions to the launch' }, {});
-    expect(value.status).toBe('degraded');
-    expect(value.source).toBe('web');
-    const [block] = tool.output.render({}, value as never);
-    expect(block.text).toContain('second-hand');
-    expect(block.text).toContain('1. A (2026-08-01) — https://a.example');
-  });
-
-  it('projects citation sources for the native web card', async () => {
-    const { tools } = await load({ xSearch: true });
-    const tool = toolNamed(tools, 'x_search');
-    const value = {
-      status: 'ok',
-      source: 'x',
-      summary: 's',
-      items: okSearchEntry.items,
-      uncertainty: [],
-    };
-    const meta = tool.output.presentationMeta?.({}, value as never);
-    expect(meta?.sources).toHaveLength(2);
-    const card = tool.presentResult?.({}, { content: [], isError: false, meta });
-    expect(card).toEqual({
-      card: 'web',
-      kind: 'search',
-      sources: meta?.sources,
-      truncated: false,
-    });
-    expect(tool.presentResult?.({}, { content: [], isError: true })).toBeUndefined();
-  });
-
-  it('rejects an empty query before spawning anything', async () => {
-    const { tools } = await load({ xSearch: true });
-    await expect(toolNamed(tools, 'x_search').execute({ query: '  ' }, {})).rejects.toThrow(
-      /non-empty string "query"/,
-    );
-  });
-});
-
-describe('dsh read_page tool', () => {
-  // dsh exposes its own web_fetch by default (#47). Both tools take a URL, so
-  // the description has to tell the model which one fits which job.
-  it('tells the model when to pick read_page over web_fetch', async () => {
-    const { tools } = await load();
-    const { description } = toolNamed(tools, 'read_page') as unknown as { description: string };
-    expect(description).toMatch(/web_fetch/);
-    expect(description).toMatch(/JavaScript/);
-    expect(description).toMatch(/raw/i);
-  });
-
-  it('returns the fetch evidence fields as the canonical value', async () => {
-    const stub = await serveWith(200, {
-      results: [
-        {
-          source: 'web',
-          requestedSource: 'web',
-          engine: 'antigravity-cli',
-          status: 'ok',
-          warnings: ['Fetched through Firecrawl in the cloud.'],
-          attempts: [],
-          durationSeconds: 2,
-          summary: 'The page in one line.',
-          content: 'Full extracted content.',
-          links: [{ text: 'docs', url: 'https://a.example/docs' }],
-          uncertainty: [],
-        },
-      ],
-    });
-    const { tools } = await load();
-    const tool = toolNamed(tools, 'read_page');
-    const value = await tool.execute({ url: 'https://a.example', query: 'rate limits' }, {});
-    // 读页也走同一条 HTTP 通道，且 url 以参数形式转发。
-    // 取 /v1/read-page 那一发：定位服务时会先探 /healthz。
-    const readPage = stub.requests.find((r) => r.path === '/v1/read-page')!;
-    expect(readPage.path).toBe('/v1/read-page');
-    expect(readPage.params.get('url')).toBe('https://a.example');
-    expect(value).toEqual({
-      summary: 'The page in one line.',
-      content: 'Full extracted content.',
-      links: [{ text: 'docs', url: 'https://a.example/docs' }],
-      uncertainty: [],
-      warnings: ['Fetched through Firecrawl in the cloud.'],
-    });
-    const [block] = tool.output.render({}, value as never);
-    expect(block.text).toContain('Full extracted content.');
-    expect(block.text).toContain('- docs — https://a.example/docs');
-    expect(block.text).toContain('Fetched through Firecrawl in the cloud.');
-  });
-
-  it('rejects a non-http url before spawning anything', async () => {
-    const { tools } = await load();
-    const tool = toolNamed(tools, 'read_page');
-    await expect(tool.execute({ url: 'file:///etc/passwd' }, {})).rejects.toThrow(/http\(s\)/);
-  });
 });
 
 type RouteHandler = (req: unknown, res: unknown) => Promise<void>;
@@ -1458,7 +1315,7 @@ describe('dsh settings card route', () => {
       plugin.apply(stage.ctx as never, {});
       expect(stage.injected).toContainEqual(['settings']);
       expect(stage.routes['modsearch-config']).toBeDefined();
-      expect([...stage.tools.keys()].sort()).toEqual(['read_page']);
+      expect([...stage.tools.keys()]).toEqual([]);
       expect(stage.providers).toHaveLength(1);
       expect(errors).not.toHaveBeenCalled();
     } finally {
@@ -1466,7 +1323,7 @@ describe('dsh settings card route', () => {
     }
   });
 
-  it('keeps search and both tools on a host that serves no settings service', async () => {
+  it('keeps search on a host that serves no settings service', async () => {
     // The settings service is optional: a profile may leave it out, and the
     // scoped inject then never runs. Nothing else may hang on it.
     const plugin = (await import('../dsh/index.js')) as {
@@ -1477,7 +1334,7 @@ describe('dsh settings card route', () => {
     expect(stage.injected).toContainEqual(['settings']);
     expect(stage.namespaces).toEqual([]);
     expect(stage.routes['modsearch-config']).toBeDefined();
-    expect([...stage.tools.keys()].sort()).toEqual(['read_page']);
+    expect([...stage.tools.keys()]).toEqual([]);
     expect(stage.providers).toHaveLength(1);
   });
 
@@ -1767,7 +1624,7 @@ describe('engine tool hot reload', () => {
         { engine: 'tavily', engines: { tavily: { expose: { tool: true } } } },
         async (_handler, file, stage) => {
           // 初始注册：哪台机器都还没有文件时，这里就该已经有工具了。
-          expect([...stage.tools.keys()].sort()).toEqual(['read_page', 'tavily_search']);
+          expect([...stage.tools.keys()].sort()).toEqual(['tavily_search']);
 
           // 换成 exa：模拟用户从卡片上关掉 tavily、打开 exa 之后落盘的那份文件。
           fs.writeFileSync(
@@ -1782,7 +1639,7 @@ describe('engine tool hot reload', () => {
           fs.utimesSync(file, bumped, bumped);
           await vi.advanceTimersByTimeAsync(6_000);
 
-          expect([...stage.tools.keys()].sort()).toEqual(['exa_search', 'read_page']);
+          expect([...stage.tools.keys()].sort()).toEqual(['exa_search']);
         },
       );
     } finally {
@@ -1798,7 +1655,7 @@ describe('engine tool hot reload', () => {
       await withConfig(
         { engine: 'tavily', engines: { tavily: { apiKey: 'first', expose: { tool: true } } } },
         async (_handler, file, stage) => {
-          expect([...stage.tools.keys()].sort()).toEqual(['read_page', 'tavily_search']);
+          expect([...stage.tools.keys()].sort()).toEqual(['tavily_search']);
           let reRegistered = 0;
           const original = stage.tools.get('tavily_search');
           stage.tools.set = ((key: string, value: RegisteredTool) => {
@@ -1831,11 +1688,7 @@ describe('engine tool hot reload', () => {
 
 describe('dsh plugin config switches', () => {
   it('registers nothing when every surface is switched off', async () => {
-    const { tools, providers } = await load({
-      searchProvider: false,
-      xSearch: false,
-      readPage: false,
-    });
+    const { tools, providers } = await load({ searchProvider: false });
     expect(tools.size).toBe(0);
     expect(providers).toHaveLength(0);
   });
@@ -1856,15 +1709,15 @@ describe('dsh plugin config switches', () => {
       } as never,
       {},
     );
-    expect([...tools.keys()].sort()).toEqual(['read_page']);
+    expect([...tools.keys()]).toEqual([]);
   });
 
-  it('keeps search, x_search and read_page on a host with no scoped injects at all', async () => {
+  it('keeps search on a host with no scoped injects at all', async () => {
     // Headless profiles have neither webServer nor settings, and older hosts
     // have no ctx.inject to hang them on. The settings card is the only thing
     // that may go missing there.
     const { tools, providers } = await load();
-    expect([...tools.keys()].sort()).toEqual(['read_page']);
+    expect([...tools.keys()]).toEqual([]);
     expect(providers).toHaveLength(1);
   });
 });

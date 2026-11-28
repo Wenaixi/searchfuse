@@ -41,9 +41,6 @@ const SERVE_ENSURE_TIMEOUT_MS = 20_000;
 const SEARCH_OUTPUT_SCHEMA = JSON.parse(
   readFileSync(new URL('./search-schema.json', import.meta.url), 'utf8'),
 );
-const FETCH_OUTPUT_SCHEMA = JSON.parse(
-  readFileSync(new URL('./fetch-schema.json', import.meta.url), 'utf8'),
-);
 
 // CLI 的 --timeout 是按引擎计算的，而一个引擎失败后会把一份全新的预算交给
 // 下一个引擎，所以每条路径还会传 --deadline：整轮运行的墙钟时间上限。单个
@@ -249,21 +246,7 @@ export function apply(ctx: any, config: Bag = {}): void {
   if (config.mcp !== false) {
     reloaders.push(registerMcpTools(ctx));
   }
-  // 以裸 JSON-Schema 工具定义的形式注册（不导入任何 dsh 包：developer-preview
-  // 注册表接受这种定义，而 @deepseek-ai/dsh-tools 的树外解析目前还不可靠），
-  // 所以本插件在 execute 内部自己负责参数校验。
-  // 默认关闭：X 搜索需要有登录状态的 Grok，在没登录的机器上它只能给出降级
-  // 答案。注册一个干不了自己活的工具，代价是模型每次请求都要带一份 schema，
-  // 以及首次尝试时的一次失败调用。引擎本身仍保持注册，于是 `doctor` 依然能
-  // 报告 Grok 是否已登录，而用户可以在它登录的那一刻立刻把这个开关打开。
-  if (config.xSearch === true) {
-    registerXSearchTool(ctx);
-  }
-  if (config.readPage !== false) {
-    registerReadPageTool(ctx);
-  }
-  // 独立引擎工具，注册在 MCP 之前：内置名字正是 MCP 服务器不该碰的，而用户
-  // 自己命名的引擎工具就属于用户。
+  // 独立引擎工具，注册在 MCP 之前：用户自己命名的引擎工具属于用户。
   if (config.engineTools !== false) {
     reloaders.push(registerEngineTools(ctx));
   }
@@ -407,134 +390,6 @@ function registerSearchProvider(ctx: any, config: Bag): void {
         sources: toSources(entry.items),
         // CLI 本身已经执行了 --max-results；seam 这边无论如何都会再封一次顶。
         truncated: false,
-      };
-    },
-  });
-}
-
-/**
- * X（Twitter）搜索：web seam 完全没有概念的那块语料。当 Grok Build 已安装且
- * 已登录时，CLI 把请求路由给它；否则由一个 web 引擎顶替，答案被标记为降级，
- * 于是「二手证据」在权威值里是显式的，绝不静默。
- */
-function registerXSearchTool(ctx: any): void {
-  ctx.tools.register({
-    name: 'x_search',
-    description:
-      'Search X (Twitter) posts through the searchfuse bridge. Use for questions about posts, threads, accounts, or discussions on X: what someone posted, reactions to an event, sentiment in a community. Returns structured evidence with a summary, per-post items with URLs, and an uncertainty list. A degraded status means X itself was unreachable and a keyless web search answered second-hand. Run `npx @wenaixi/searchfuse doctor` to inspect the resolved engines.',
-    parameters: {
-      type: 'object',
-      properties: {
-        query: {
-          type: 'string',
-          description: 'What to look for on X (accounts, topics, time bounds in plain words)',
-        },
-        max_results: {
-          type: 'number',
-          description: 'Maximum number of result items (default 8)',
-        },
-      },
-      required: ['query'],
-    },
-    output: {
-      schema: SEARCH_OUTPUT_SCHEMA,
-      render: (_args: Bag, value: Bag) => [{ type: 'text', text: renderSearchEvidence(value) }],
-      // 给原生引用卡片用的持久投影；只从权威值派生，所以回放时无需重跑任何
-      // 东西。
-      presentationMeta: (_args: Bag, value: Bag) => ({ sources: toSources(value.items) }),
-    },
-    // CLI 自己会执行 deadline；这里只是协作式的兜底。
-    timeoutMs: OWN_TOOL_BACKSTOP_MS,
-    isConcurrencySafe: () => true,
-    presentCall: (args: Bag) => ({
-      card: 'generic',
-      title: 'x_search',
-      kind: 'search',
-      rawInput: args,
-    }),
-    presentResult: (_args: Bag, result: Bag) => {
-      if (result.isError || !result.meta || !Array.isArray(result.meta.sources)) {
-        return undefined;
-      }
-      return { card: 'web', kind: 'search', sources: result.meta.sources, truncated: false };
-    },
-    async execute(args: Bag, exec: Bag) {
-      if (typeof args?.query !== 'string' || args.query.trim() === '') {
-        throw new Error('x_search needs a non-empty string "query".');
-      }
-      const cliArgs = ['-q', args.query, '--source', 'x', ...ownToolBudget()];
-      if (typeof args.max_results === 'number' && args.max_results > 0) {
-        cliArgs.push('--max-results', String(Math.floor(args.max_results)));
-      }
-      const entry = await runCli(cliArgs, exec.signal);
-      // 权威值是证据加上它的来源信息；路由细节（尝试记录、耗时、引擎消耗）
-      // 留在运行层，不进权威值。
-      return {
-        status: entry.status,
-        source: entry.source,
-        summary: entry.summary,
-        items: Array.isArray(entry.items) ? entry.items : [],
-        uncertainty: Array.isArray(entry.uncertainty) ? entry.uncertainty : [],
-      };
-    },
-  });
-}
-
-/**
- * 聚焦式页面阅读：抓一个 URL 并返回证据，可选地由一个问题焦点来塑形。故意做成
- * 独立工具，而不是 web seam 的 fetch provider：seam 的 fetch 契约是安全的原始
- * 抓取（真实状态码、未经消化的正文），并且按设计排除了阅读焦点；而这里是
- * LLM 处理过的阅读，带摘要、抽取后的内容、外链、不确定性清单和运行层警告。
- * CLI 默认拦截私网目标，本工具不提供任何绕过它的方式。dsh 默认也暴露它自己的
- * 原始 web_fetch，所以描述里点明了二者的分工。
- */
-function registerReadPageTool(ctx: any): void {
-  ctx.tools.register({
-    name: 'read_page',
-    description:
-      'Read one web page through the searchfuse bridge and return digested evidence: a summary, the extracted content, outgoing links, uncertainty, and operational warnings such as cloud fetching. Use it over web_fetch when you want the page digested or focused on one question (pass "query"), or when the page is rendered by JavaScript and a plain fetch returns an empty shell. Use web_fetch, where available, when you need the raw page text or the HTTP status code. Private-network URLs are blocked. Page reading needs no engine setup. Run `npx @wenaixi/searchfuse doctor` to inspect the resolved route.',
-    parameters: {
-      type: 'object',
-      properties: {
-        url: {
-          type: 'string',
-          description: 'The http(s) URL to read',
-        },
-        query: {
-          type: 'string',
-          description:
-            'Optional question to focus the reading on (e.g. "what are the rate limits")',
-        },
-      },
-      required: ['url'],
-    },
-    output: {
-      schema: FETCH_OUTPUT_SCHEMA,
-      render: (_args: Bag, value: Bag) => [{ type: 'text', text: renderFetchEvidence(value) }],
-    },
-    timeoutMs: OWN_TOOL_BACKSTOP_MS,
-    isConcurrencySafe: () => true,
-    presentCall: (args: Bag) => ({
-      card: 'generic',
-      title: 'read_page',
-      kind: 'fetch',
-      rawInput: args,
-    }),
-    async execute(args: Bag, exec: Bag) {
-      if (typeof args?.url !== 'string' || !/^https?:\/\//i.test(args.url.trim())) {
-        throw new Error('read_page needs an http(s) "url".');
-      }
-      const cliArgs = ['-u', args.url, ...ownToolBudget()];
-      if (typeof args.query === 'string' && args.query.trim() !== '') {
-        cliArgs.push('-q', args.query);
-      }
-      const entry = await runCli(cliArgs, exec.signal);
-      return {
-        summary: entry.summary,
-        content: typeof entry.content === 'string' ? entry.content : '',
-        ...(Array.isArray(entry.links) ? { links: entry.links } : {}),
-        uncertainty: Array.isArray(entry.uncertainty) ? entry.uncertainty : [],
-        warnings: Array.isArray(entry.warnings) ? entry.warnings : [],
       };
     },
   });
@@ -890,10 +745,6 @@ function toServeRequest(args: string[]): Bag | undefined {
     return params;
   };
 
-  const url = flag('-u', '--url');
-  if (url !== undefined) {
-    return { endpoint: '/v1/read-page', params: withBudgets(new URLSearchParams({ url })) };
-  }
   const query = flag('-q', '--query');
   if (query === undefined) return undefined;
   const params = withBudgets(
@@ -1091,47 +942,11 @@ function renderSearchEvidence(value: Bag): string {
   return lines.join('\n');
 }
 
-const RENDER_CONTENT_CAP = 20_000;
-const RENDER_LINK_CAP = 20;
-
-function renderFetchEvidence(value: Bag): string {
-  const lines: string[] = [value.summary];
-  const content = value.content?.trim();
-  if (content) {
-    lines.push(
-      '',
-      'Content:',
-      content.length > RENDER_CONTENT_CAP ? `${content.slice(0, RENDER_CONTENT_CAP)}…` : content,
-    );
-  }
-  const links = Array.isArray(value.links) ? value.links.slice(0, RENDER_LINK_CAP) : [];
-  if (links.length > 0) {
-    lines.push('', 'Links:');
-    for (const link of links) {
-      lines.push(`- ${link.text} — ${link.url}`);
-    }
-  }
-  const uncertainty = value.uncertainty ?? [];
-  if (uncertainty.length > 0) {
-    lines.push('', `Uncertain: ${uncertainty.join('; ')}`);
-  }
-  const warnings = value.warnings ?? [];
-  if (warnings.length > 0) {
-    lines.push('', `Warnings: ${warnings.join('; ')}`);
-  }
-  return lines.join('\n');
-}
-
 // ---------------------------------------------------------------------------
 // 设置卡片，宿主这一半：它读写 ~/.searchfuse/config.json，也就是 CLI 编辑的
 // 同一个文件，所以在浏览器里设的密钥，就是其他每个 harness 用的密钥。浏览器
 // 永远收不到密钥本身，只会收到「有没有存过」。
 // ---------------------------------------------------------------------------
-
-/** 本插件自己注册的工具名。MCP 服务器不得占用其中之一：一次静默覆盖会把
- * 内置工具替换成第三方服务器随便起的名字。
- */
-const BASE_TOOL_NAMES = ['x_search', 'read_page'];
 
 /** 配置提升为独立工具的每个引擎，按它们注册时的名字。每次新鲜读取，使保存的
  * 改动在下一次加载时生效。 */
@@ -1657,9 +1472,6 @@ function applyCardSettings(patch: Bag): void {
         throw new Error(
           `invalid tool name: ${name}. Use 1-64 characters of A-Z, a-z, 0-9, _ or -`,
         );
-      }
-      if (BASE_TOOL_NAMES.includes(name)) {
-        throw new Error(`tool name "${name}" belongs to a built-in tool`);
       }
       settings.toolName = name;
     }
@@ -2477,9 +2289,9 @@ function registerMcpTools(ctx: any): () => void {
         servers: Object.fromEntries(enabled),
         allowTools: collectMcpAllowLists(servers),
         toolNames: collectMcpToolNames(servers),
-        // 既有内置工具，也有用户提升为工具的任何引擎：这些名字已经在屏幕上
-        // 了，一个服务器悄悄占用其中一个，等于把一个能用的工具换成别人的。
-        reservedNames: [...BASE_TOOL_NAMES, ...engineToolNames()],
+        // 用户提升为工具的任何引擎：这些名字已经在屏幕上了，一个服务器
+        // 悄悄占用其中一个，等于把一个能用的工具换成别人的。
+        reservedNames: engineToolNames(),
       });
       result = registered;
     } catch (error) {
@@ -2654,7 +2466,7 @@ function registerEngineTools(ctx: any): () => void {
     disposeAll();
     lastSignature = signature;
 
-    const claimed = new Set(BASE_TOOL_NAMES);
+    const claimed = new Set<string>();
     // 遍历全部已知引擎，而不是只遍历配置文件里那些条目。
     //
     // 用户可以在卡片上给一个默认关闭的引擎（arXiv、antigravity-cli）打开

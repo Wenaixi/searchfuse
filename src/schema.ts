@@ -28,32 +28,6 @@ export const SEARCH_RESULT_SCHEMA = {
   required: ['summary', 'items', 'uncertainty'],
 } as const;
 
-export const FETCH_RESULT_SCHEMA = {
-  type: 'object',
-  properties: {
-    summary: { type: 'string' },
-    content: { type: 'string' },
-    links: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          text: { type: 'string' },
-          url: { type: 'string' },
-        },
-        required: ['text', 'url'],
-      },
-    },
-    uncertainty: { type: 'array', items: { type: 'string' } },
-    warnings: { type: 'array', items: { type: 'string' } },
-  },
-  required: ['summary', 'content', 'uncertainty'],
-} as const;
-
 export function searchResultSchemaJson(): string {
   return JSON.stringify(SEARCH_RESULT_SCHEMA);
-}
-
-export function fetchResultSchemaJson(): string {
-  return JSON.stringify(FETCH_RESULT_SCHEMA);
 }

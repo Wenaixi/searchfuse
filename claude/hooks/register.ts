@@ -565,60 +565,6 @@ export function register(on: HostOn, _options: unknown): void {
   })
     .catch((_$, e, next) => next(e));
 
-  // ── 额外能力：x_search / read_page ────────────────────────────────
-  //
-  // 这两个宿主原生没有，所以注册成新工具（宿主会补 `mcp__searchfuse__` 前缀）。
-  // 名字与 dsh / omp 侧保持一致：`x_search`、`read_page`。
-  on('session.start', async ($, e, next) => {
-    try {
-      await $.tool.register({
-        name: 'x_search',
-        description: '搜索 X（Twitter）上的帖子。与网页搜索分开走语料链路，返回帖子与其上下文。',
-        inputSchema: {
-          type: 'object',
-          properties: { query: { type: 'string', description: '要搜索的内容' } },
-          required: ['query'],
-        },
-        isDeferred: false,
-      });
-      await $.tool.register({
-        name: 'read_page',
-        description: '读取一个网页并返回它的正文摘要与链接。',
-        inputSchema: {
-          type: 'object',
-          properties: { url: { type: 'string', description: '要读取的页面地址' } },
-          required: ['url'],
-        },
-        isDeferred: false,
-      });
-    } catch {
-      // 注册失败不该让会话起不来。
-    }
-    return next(e);
-  })
-    .catch((_$, _e, next) => next(_e));
-
-  on('tool.call', { tool: 'mcp__searchfuse__x_search' }, async ($, e, next) => {
-    if (!(await isHostEnabled($, next))) return next(e);
-    const query = stringField(e, 'query');
-    const stdout = await fetchOrSpawn($, next, {
-      endpoint: '/v1/search',
-      params: { q: query, source: 'x' },
-      kernelArgs: ['--query', query, '--source', 'x'],
-    });
-    if (stdout === undefined) return { result: 'X 搜索失败（本地聚合器不可用）。' };
-    return { result: stdout };
-  }).catch((_$, _e, next) => next(_e));
-
-  on('tool.call', { tool: 'mcp__searchfuse__read_page' }, async ($, e, next) => {
-    if (!(await isHostEnabled($, next))) return next(e);
-    const url = stringField(e, 'url');
-    const stdout = await fetchOrSpawn($, next, {
-      endpoint: '/v1/read-page',
-      params: { url },
-      kernelArgs: ['--url', url],
-    });
-    if (stdout === undefined) return { result: '页面读取失败（本地聚合器不可用）。' };
-    return { result: stdout };
-  }).catch((_$, _e, next) => next(_e));
+  // WebSearch 之外的额外工具已全部移除：searchfuse 现在只做网页搜索，
+  // 由上面那条 WebSearch 钩子接管。
 }

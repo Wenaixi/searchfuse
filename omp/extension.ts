@@ -225,10 +225,6 @@ function toServeRequest(args: string[]): { endpoint: string; params: Record<stri
     const index = args.indexOf(name);
     return index === -1 ? undefined : args[index + 1];
   };
-  const url = flag('--url');
-  if (url !== undefined) {
-    return { endpoint: '/v1/read-page', params: { url } };
-  }
   const query = flag('--query');
   if (query === undefined) return undefined;
   const params: Record<string, string> = { q: query, source: flag('--source') ?? 'web' };
@@ -516,50 +512,4 @@ export default function searchfuse(pi: ExtensionAPI): void {
     },
   });
 
-  // x_search：X/Twitter 语料。与 web_search 同名不同源，dsh 与 Claude 侧
-  // 都有同一个能力，这里补齐以免 omp 成为唯一缺它的宿主。
-  pi.registerTool({
-    name: 'x_search',
-    label: 'X Search',
-    description: '搜索 X（Twitter）上的帖子。与网页搜索分开走语料链路。',
-    parameters: pi.zod.object({
-      query: pi.zod.string().describe('要搜索的内容'),
-    }),
-    loadMode: 'essential',
-    approval: 'read',
-    execute: async (_toolCallId, params, signal) => {
-      const query = requiredString(params, 'query');
-      if (query === undefined) {
-        return { content: [{ type: 'text', text: 'x_search 需要一个非空的 query 参数。' }], isError: true };
-      }
-      const raw = await fetchOrSpawn(['--query', query, '--source', 'x'], signal);
-      if (raw === undefined) {
-        return { content: [{ type: 'text', text: 'X 搜索暂时不可用。' }], isError: true };
-      }
-      return toToolResult(raw);
-    },
-  });
-
-  // read_page：抓取并消化一个页面（正文摘出来，不是原始 HTML）。
-  pi.registerTool({
-    name: 'read_page',
-    label: 'Read Page',
-    description: '读取一个网页并返回它的正文摘要与链接。',
-    parameters: pi.zod.object({
-      url: pi.zod.string().describe('要读取的页面地址'),
-    }),
-    loadMode: 'essential',
-    approval: 'read',
-    execute: async (_toolCallId, params, signal) => {
-      const url = requiredString(params, 'url');
-      if (url === undefined) {
-        return { content: [{ type: 'text', text: 'read_page 需要一个非空的 url 参数。' }], isError: true };
-      }
-      const raw = await fetchOrSpawn(['--url', url], signal);
-      if (raw === undefined) {
-        return { content: [{ type: 'text', text: '页面读取暂时不可用。' }], isError: true };
-      }
-      return toToolResult(raw);
-    },
-  });
 }
