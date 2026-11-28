@@ -11,7 +11,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-暂无。
+### Removed
+
+searchfuse 收窄为**只做网页搜索**。抓页与 X 搜索两条产品线整体移除，三端与
+CLI 一并如此。
+
+- **三端的 `x_search` 与 `read_page` 工具。** dsh 的 `registerXSearchTool` /
+  `registerReadPageTool`、omp 的两个 `pi.registerTool`、Claude Code 的
+  `session.start` 注册与 `tool.call` 处理器全部删除。抓页请用宿主自带的
+  `web_fetch`（dsh）/ `WebFetch`（Claude Code）。
+- **CLI 的抓页与 X 搜索。** 删掉 `-u` / `--url`、`-s` / `--source`，以及
+  `fetch` 模式。`searchfuse` 现在只接受 `-q`。
+- **引擎层的抓页能力。** 删 `local` 引擎（`httpFetch.ts`）与
+  `src/providers/http/`（SSRF 防护、HTML 正文抽取）、`limits.ts`；
+  `firecrawl` 与 `antigravity-cli` 的抓页分支拆掉，只保留 `search` 角色；
+  `grok-cli` 引擎整个删除。
+- **类型收窄。** `Role` 从 `search | fetch | social` 收成 `search`，
+  `RunMode` 只剩 `search`，`Source` 只剩 `web`。
+- **端点。** 删 `/v1/read-page`。
+- **配置项。** `keylessFetch` 不再可设置（老文件里的残留值会被忽略）。
+
+### Note
+
+`allowPrivateNetwork` 与 `keylessFetch` 的字段定义与迁移逻辑保留，老配置文件
+不会因为含这些键而报未知字段；但它们在搜索路径上已不起任何作用。
+
+状态：690 通过 / 23 跳过 / 零失败；四份类型门禁全绿。
 
 ## [0.1.2] - 2026-11-28
 

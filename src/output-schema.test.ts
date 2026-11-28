@@ -58,8 +58,8 @@ describe('output-schema reference stays in step with RunSearchResult', () => {
   const doc = envelopes(fs.readFileSync(DOC_URL, 'utf-8'));
   const BARE: NodeJS.ProcessEnv = { PATH: '/nonexistent' };
 
-  it('documents both a search and a fetch envelope', () => {
-    expect(Object.keys(doc).sort()).toEqual(['fetch', 'search']);
+  it('documents a search envelope', () => {
+    expect(Object.keys(doc).sort()).toEqual(['search']);
   });
 
   itSpawn('search envelope matches a real run', async () => {

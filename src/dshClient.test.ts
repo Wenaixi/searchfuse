@@ -131,8 +131,6 @@ const SUMMARY = {
     firecrawl: { baseURL: '', model: '', hasKey: false, keySource: null, enabled: true },
     keenable: { baseURL: '', model: '', hasKey: false, keySource: null, enabled: true },
     youcom: { baseURL: '', model: '', hasKey: false, keySource: null, enabled: true },
-    'grok-cli': { baseURL: '', model: '', hasKey: false, keySource: null, enabled: true },
-    local: { baseURL: '', model: '', hasKey: false, keySource: null, enabled: true },
   },
   keyed: ['tavily', 'exa', 'firecrawl', 'keenable'],
   models: ['antigravity-cli'],
@@ -404,8 +402,6 @@ describe('a save carries only what the save is about', () => {
         anysearch: true,
         youcom: true,
         searxng: true,
-        'grok-cli': true,
-        local: true,
       },
       // MCP 的编辑区：draft 现在也带着它，默认不指向任何 server。
       // 这是「保存能同时改 MCP」的必然结果——卡片只有一个 draft。
@@ -439,7 +435,6 @@ describe('a save carries only what the save is about', () => {
         'anysearch',
         'youcom',
         'searxng',
-        'grok-cli',
       ],
       aggregateMode: 'rrf',
       // 宿主开关的草稿初值：取自摘要里的生效值。测试摘要没有 hosts 段，
@@ -464,8 +459,6 @@ describe('a save carries only what the save is about', () => {
       const order = effectiveOrder(summary);
       expect(order.slice(0, 2)).toEqual(['tavily', 'youcom']);
       expect(order).toContain('firecrawl');
-      // local 只抓取交给它的一个 URL，不参与搜索排序。
-      expect(order).not.toContain('local');
     });
 
     it('ignores names in the file that are not engines any more', () => {
@@ -562,22 +555,6 @@ describe('a save carries only what the save is about', () => {
       const { nextDraft, isDirty } = card();
       expect(isDirty(SUMMARY, { ...nextDraft(SUMMARY, 'tavily'), aggregateMode: 'chain' })).toBe(true);
     });
-  });
-
-  it('leaves the file alone when a preference is switched away and back', () => {
-    // The chain shows no row for `local`, so nothing on screen says it is
-    // switched off. Selecting it back as the preference used to tick it
-    // silently, and the save then deleted an override the user never saw.
-    const { nextDraft, selectEngine, savePayload } = card();
-    const summary = {
-      ...SUMMARY,
-      engine: 'local',
-      engines: { ...SUMMARY.engines, local: { ...SUMMARY.engines.local, enabled: false } },
-    };
-    let draft = nextDraft(summary, 'local');
-    draft = selectEngine(summary, draft, 'tavily');
-    draft = selectEngine(summary, draft, 'local');
-    expect(savePayload(summary, draft)).toEqual({});
   });
 
   it('pins an engine the chain cannot show without switching it on behind the user', () => {
@@ -869,8 +846,6 @@ const READINESS = [
   { engine: 'tavily', ready: true, reason: 'API key present', keySource: 'file' },
   { engine: 'exa', ready: false, reason: 'no API key', keySource: null },
   { engine: 'firecrawl', ready: true, reason: 'keyless', keySource: null },
-  { engine: 'grok-cli', ready: false, reason: 'binary "grok" not found', keySource: null },
-  { engine: 'local', ready: true, reason: 'built in', keySource: null },
 ];
 
 describe('the SearXNG upstream section', () => {
@@ -981,7 +956,7 @@ describe('the automatic engine chain lists what this machine can actually search
   // The chain is a set of checkboxes, one per search engine the machine is
   // ready to run. An engine doctor cannot run here is not a row the user can
   // act on, so it is left out entirely rather than shown greyed with a reason
-  // beside it, and so is `local`, which fetches pages and never searches.
+  // beside it.
 
   it('lists every search engine, marking the ones doctor cannot run here', () => {
     // 隐藏一个本机暂时跑不了的引擎，会让用户既看不到它、也无法去修它。
@@ -996,7 +971,6 @@ describe('the automatic engine chain lists what this machine can actually search
       'anysearch',
       'youcom',
       'searxng',
-      'grok-cli',
     ]);
     // 就绪状态是行内的 12px 小字，不是筛掉引擎的理由。
     expect(view.texts.join(' ')).toMatch(/not ready/i);
@@ -1022,30 +996,6 @@ describe('the automatic engine chain lists what this machine can actually search
     expect(view.texts.some((text) => /binary "agy" not found/i.test(text))).toBe(true);
   });
 
-  it('leaves the page fetcher out of a row of search engines', () => {
-    // `local` reads a URL it is handed. It is in no search chain, so a tickbox
-    // among the search engines would only invite a decision that does nothing.
-    const view = render({ ...SUMMARY, readiness: READINESS });
-    expect(view.chain.map((row) => row.label).join(' ')).not.toContain('local');
-  });
-
-  it('marks grok-cli as the one that only searches X, where a reader hears it', () => {
-    // grok-cli serves the social role alone: it never joins web-search
-    // failover, and an unmarked tickbox in this row would promise it does. The
-    // note rides inside the label that names the checkbox, so it is announced
-    // rather than painted: an aria-label of just the engine name would hide it.
-    const view = render({
-      ...SUMMARY,
-      readiness: READINESS.map((entry) =>
-        entry.engine === 'grok-cli' ? { ...entry, ready: true } : entry,
-      ),
-    });
-    // 名字只写引擎名；「仅 X 搜索」是一个徽标，紧跟其后被读出来。
-    expect(view.chain.map((row) => row.label)).toContain('grok-cli');
-    const texts = view.texts.join(' ');
-    expect(texts).toContain('X search only');
-  });
-
   it('keeps a ready engine on screen after it was switched off', () => {
     // Hiding an unchecked engine would be a one-way door: the checkbox is the
     // only way back on, and dsh web users have no terminal to undo it with.
@@ -1064,7 +1014,7 @@ describe('the automatic engine chain lists what this machine can actually search
     // them would delete the override.
     const summary = {
       ...SUMMARY,
-      engines: { ...SUMMARY.engines, local: { ...SUMMARY.engines.local, enabled: false } },
+      engines: { ...SUMMARY.engines, exa: { ...SUMMARY.engines.exa, enabled: false } },
       readiness: READINESS,
     };
     const view = render(summary);
@@ -1094,8 +1044,6 @@ describe('the automatic engine chain lists what this machine can actually search
       'anysearch',
       'youcom',
       'searxng',
-      // 「仅 X 搜索」现在是徽标，不再拼进名字。
-      'grok-cli',
     ]);
     expect(view.texts.some((text) => /status is unavailable/i.test(text))).toBe(true);
   });
@@ -1105,11 +1053,6 @@ describe('the automatic engine chain lists what this machine can actually search
     // leaking into a Chinese card is invisible to every test that renders in
     // English, which is every other test here.
     const zh = (summary: Record<string, unknown>): string[] => render(summary, 'zh-CN').texts;
-    // 「仅 X 搜索」与就绪、密钥状态一起被拼进同一行的说明串，
-    // 所以按整串包含判断，而不是逐条精确相等。
-    expect(
-      zh({ ...SUMMARY, readiness: READINESS.map((e) => ({ ...e, ready: true })) }).join(' '),
-    ).toContain('仅 X 搜索');
     expect(zh({ ...SUMMARY, readiness: [] })).toContain('本机暂无就绪的引擎。');
     expect(zh(SUMMARY)).toContain('暂时读不到引擎状态，所以列出全部引擎。');
     expect(zh({ ...SUMMARY, engine: 'firecrawl', readiness: READINESS })).toContain(
@@ -1287,9 +1230,8 @@ describe('the preference list offers only engines a preference can mean', () => 
   const values = (view: Rendered): unknown[] =>
     view.options.filter((option) => option.group === 'preference').map((option) => option.value);
 
-  it('leaves the page fetcher out of the list', () => {
-    // Pinning `local` would pin the page fetcher as the search engine, which
-    // searches nothing. The option was an invitation to break search.
+  it('lists only the engines a preference can mean', () => {
+    // 只有真正能搜索的引擎才应出现在这份偏好名单里。
     expect(values(render(SUMMARY))).toEqual([
       '',
       'antigravity-cli',
@@ -1300,17 +1242,7 @@ describe('the preference list offers only engines a preference can mean', () => 
       'anysearch',
       'youcom',
       'searxng',
-      'grok-cli',
     ]);
-  });
-
-  it('keeps the page fetcher listed while the config still pins it', () => {
-    // A CLI-set `engine: local` is the state of the file. Dropping the option
-    // would leave the select showing some other engine as the preference, which
-    // is the card lying about what is configured.
-    const view = render({ ...SUMMARY, engine: 'local' });
-    expect(values(view)).toContain('local');
-    expect(view.draft.engine).toBe('local');
   });
 
   it('marks firecrawl as the one that needs no signup', () => {

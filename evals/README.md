@@ -35,7 +35,7 @@ Each file in `cases/` default-exports one object:
 | :-- | :-- |
 | `id` | Short slug, also the artifact filename |
 | `title` | One line describing what is being checked |
-| `requirement` | `none`, `fetch`, `search`, or `search-no-social`. Decides when the case is skipped |
+| `requirement` | `none` or `search`. Decides when the case is skipped |
 | `args` | The CLI arguments, e.g. `['-q', 'current Node.js LTS version']` |
 | `expectError` | `true` when a non-zero exit is the expected outcome (the SSRF case) |
 | `expectation` | Plain-language statement of what a correct run looks like |
@@ -49,7 +49,6 @@ Each file in `cases/` default-exports one object:
   A network failure is recorded as a fail with the error.
 - `search` — runs when doctor resolves the search role. A normal installation
   resolves at least Firecrawl's keyless endpoint.
-- `search-no-social` — runs only when search is set up **and** Grok is not, since
   the point is to observe the degrade. Skipped where Grok is signed in.
 
 ## The evidence artifact
@@ -76,10 +75,7 @@ A skipped case writes a short artifact with `skipped: true` and the reason.
 
 | Case | What it proves |
 | :-- | :-- |
-| `ssrf-localhost` | A `localhost` URL is refused before any request goes out. Always runs |
-| `fetch-readme` | A real page (this repo's README) reads back with content |
 | `search-timely` | A time-sensitive answer carries a date and a source link |
-| `x-degrade` | With no Grok, an X query is answered by the web and says so |
 | `js-render` | A client-rendered page comes back thin and the result flags it |
 | `search-exa` | A forced `-e exa` search returns ranked results with links (when exa is keyed) |
 | `fetch-firecrawl` | A forced `-e firecrawl` fetch reads a page as markdown, keyless or keyed |
