@@ -53,10 +53,10 @@ CLI 向 stdout 打印一个 JSON 对象。顶层信封对每次运行都一样�
 | 字段 | 含义 |
 | :-- | :-- |
 | `source` | `web` 或 `x`，这条证据实际来自的语料 |
-| `requestedSource` | `web` 或 `x`，被请求的语料。运行降级时与 `source` 不同 |
+| `requestedSource` | 被请求的语料。当前恒为 `web` |
 | `engine` | 实际作答的引擎。融合模式下是逗号连接的多引擎列表（`firecrawl,keenable,anysearch,...`），因为一份融合答案来自多家；用 `-e` 钉住单个引擎时才是单个名字。语料不可达时为 `null` |
 | `model` | 使用的模型，引擎有模型时才有值（没有时是空字符串） |
-| `status` | `ok`、`degraded` 或 `unavailable`（见下文） |
+| `status` | `ok` 或 `unavailable`（见下文） |
 | `warnings` | 这个语料的路由与运行警告：一次回退、一条降级说明、一个配置笔误、本地引擎的「无综述」和「已放行私有网络」提示。说的是答案怎么产生的，不是答案里的事实。永远是数组，常为空 |
 | `attempts` | 这个语料按顺序发出的每次请求：`{ engine, keyIndex?, ok, error?, durationSeconds, cost?, credits? }`。同一引擎配置多个 key 时会带零基的 `keyIndex`。单 key 和免 key 请求维持原有结构，不出现该字段。`ok: false` 的条目带失败 `error`。会上报消耗的引擎会附 `cost`（exa，美元）或 `credits`（firecrawl）。两个字段都可选，不上报的引擎上没有。因运行的 `--deadline` 已用完而被跳过的引擎记为 `ok: false`，`error` 写明原因，`durationSeconds` 为 `null`。成功的运行末尾恰有一条 `ok: true` |
 | `durationSeconds` | 这一个语料花了多久，什么都没跑时为 `null` |
@@ -68,7 +68,7 @@ CLI 向 stdout 打印一个 JSON 对象。顶层信封对每次运行都一样�
 两个独立的列表，转述结果时这个区分很重要：
 
 - `uncertainty` 是引擎对**事实本身**的存疑：填不上的空缺、互相矛盾的来源、可能过期的数字、薄得不可信的页面。转述时把它们作为答案的保留意见。
-- `warnings` 说的是**答案怎么产生的**：一个引擎挂了由另一个顶上、X 请求由网页作答、配置 key 是个笔误、一次抓取跟了重定向或关了私有网络防护。当它影响对路由的信任（尤其是降级）时要转述，但它不是对事实的怀疑。
+- `warnings` 说的是**答案怎么产生的**：一个引擎挂了由另一个顶上、配置 key 是个笔误、某台引擎正在额度冷却。当它影响对路由的信任时要转述，但它不是对事实的怀疑。
 
 老版本把两者都塞在 `uncertainty` 里。曾从 `uncertainty` 里解析路由信息的消费者现在应改读 `warnings`。
 
@@ -77,25 +77,9 @@ CLI 向 stdout 打印一个 JSON 对象。顶层信封对每次运行都一样�
 `status` 告诉消费者这条结果把请求的语料服务得怎么样：
 
 - `ok`：请求的语料作了答。`source` 等于 `requestedSource`。
-- `degraded`：替补语料作了答。目前只有 X 会降级：Grok Build 缺失、未登录或故障时，由网页引擎回答 X 请求。此时条目是 `requestedSource: "x"`、`source: "web"`、`status: "degraded"`，`warnings` 解释网页数据看不到 X 内部。不要把降级条目当成 X 的覆盖来呈现。
 - `unavailable`：没有任何东西能服务这个语料。`engine` 为 `null`，`items` 为空，`attempts` 列出试过或被跳过的每个引擎（路由一个可试的引擎都没找到时为空），`durationSeconds` 为 `null`，`warnings` 说明原因。`--source web,x` 运行中 X 不可达时，X 槽位就是这样显式存在，而不是无声消失：
 
-```json
-{
-  "source": "x",
-  "requestedSource": "x",
-  "engine": null,
-  "status": "unavailable",
-  "summary": "",
-  "items": [],
-  "uncertainty": [],
-  "warnings": [
-    "X itself was not reachable here (Grok Build missing, signed out, or failing), so this came from the public web, which cannot see inside X."
-  ],
-  "attempts": [],
-  "durationSeconds": null
-}
-```
+
 
 ### attempt 上的引擎消耗
 
@@ -136,45 +120,6 @@ CLI 向 stdout 打印一个 JSON 对象。顶层信封对每次运行都一样�
 - `items` 的顺序就是相关性排序。没有数值型 `relevance` 分数：模型会编造它，顺序本身已经携带了相关性。
 - 融合模式下每条额外带 `score`（倒数排名融合得分）和 `foundIn`（返回过这个页面的引擎名列表）。`foundIn` 只在融合结果里出现；链式运行只由一个引擎作答，所以那里没有这个字段，而不是给一个长度为 1 的列表。
 - `items` 为空且 `uncertainty` 有内容，表示这次搜索没找到可靠的东西。
-
-## 抓取模式（`-u`）
-
-`items` 换成 `content` 加 `links`：
-
-```json
-{
-  "mode": "fetch",
-  "query": null,
-  "url": "https://nodejs.org/en/about",
-  "results": [
-    {
-      "source": "web",
-      "requestedSource": "web",
-      "engine": "antigravity-cli",
-      "model": "gemini-3.8-flash-low",
-      "status": "ok",
-      "durationSeconds": 8.1,
-      "summary": "About page for the Node.js project.",
-      "content": "# About Node.js\nNode.js is a JavaScript runtime...",
-      "links": [
-        { "text": "Downloads", "url": "https://nodejs.org/en/download" }
-      ],
-      "uncertainty": [],
-      "warnings": [],
-      "attempts": [
-        { "engine": "antigravity-cli", "ok": true, "durationSeconds": 8.1 }
-      ]
-    }
-  ],
-  "meta": {
-    "generatedAt": "2026-08-06T12:00:00.000Z",
-    "durationSeconds": 8.2
-  }
-}
-```
-
-- `content` 是页面主体内容，agy 给 markdown，本地引擎给原样文本（它不跑 JavaScript，也不做综述）。
-- `links` 是有用的外链，至多 20 条，可以为空。
 
 ## 备注
 

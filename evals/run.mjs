@@ -45,14 +45,14 @@ function runCli(args, { timeoutMs = RUN_TIMEOUT_MS } = {}) {
 async function readCapabilities() {
   const { stdout, code } = await runCli(['doctor', '--json'], { timeoutMs: 20_000 });
   if (code !== 0) {
-    return { search: false, social: false };
+    return { search: false };
   }
   try {
     const report = JSON.parse(stdout);
     const resolved = (name) => Boolean(report.roles?.find((r) => r.role === name)?.resolved);
-    return { search: resolved('search'), social: resolved('social') };
+    return { search: resolved('search') };
   } catch {
-    return { search: false, social: false };
+    return { search: false };
   }
 }
 
@@ -60,14 +60,9 @@ async function readCapabilities() {
 function skipReason(requirement, caps) {
   switch (requirement) {
     case 'none':
-    case 'fetch':
       return null;
     case 'search':
       return caps.search ? null : 'doctor could not resolve a search engine';
-    case 'search-no-social':
-      if (!caps.search) return 'no search engine is set up to answer the degraded query';
-      if (caps.social) return 'Grok is signed in here, so there is nothing to degrade';
-      return null;
     default:
       return `unknown requirement "${requirement}"`;
   }

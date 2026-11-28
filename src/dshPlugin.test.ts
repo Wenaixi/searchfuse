@@ -895,21 +895,19 @@ describe('dsh settings card route', () => {
         engines: {
           tavily: { apiKey: 'tvly-secret', enabled: false },
           exa: { apiKey: 'exa-secret' },
-          local: { enabled: false },
           firecrawl: { keylessFetch: false },
         },
       },
       async (handler, file) => {
         const { status } = await callRoute(
           handler,
-          postOf({ enabled: { tavily: true, exa: false, local: true } }),
+          postOf({ enabled: { tavily: true, exa: false } }),
         );
         expect(status).toBe(200);
         const saved = JSON.parse(fs.readFileSync(file, 'utf-8'));
         expect(saved.engine).toBe('tavily');
         expect(saved.engines.tavily).toEqual({ apiKey: 'tvly-secret' });
         expect(saved.engines.exa).toEqual({ apiKey: 'exa-secret', enabled: false });
-        expect(saved.engines.local).toBeUndefined();
         expect(saved.engines.firecrawl).toEqual({ keylessFetch: false });
       },
     );
@@ -1214,10 +1212,6 @@ describe('dsh settings card route', () => {
               { engine: 'tavily', ready: false, reason: 'no API key', keySource: null },
             ],
           },
-          {
-            role: 'social',
-            candidates: [{ engine: 'grok-cli', ready: false, reason: 'binary not found' }],
-          },
         ],
       }));
     `);
@@ -1232,9 +1226,6 @@ describe('dsh settings card route', () => {
       );
       expect(readiness).toContainEqual(
         expect.objectContaining({ engine: 'tavily', ready: false, keySource: null }),
-      );
-      expect(readiness).toContainEqual(
-        expect.objectContaining({ engine: 'grok-cli', ready: false }),
       );
     });
 

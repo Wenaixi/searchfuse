@@ -23,7 +23,7 @@ The whole install is four steps:
 dsh already has a native `web_search` tool, wired to its own default search
 provider. A skill cannot replace that tool, so a searchfuse skill in dsh mostly
 goes unused. The plugin does replace it: it points `web_search` at the
-searchfuse engine chain and adds `x_search` and `read_page`. In dsh, install the
+searchfuse engine chain. In dsh, install the
 plugin and skip Steps 1 to 4. Do not also install the skill.
 
 You are in dsh if `echo $DSH_SHELL` prints `1`. dsh sets it in every shell call,
@@ -171,18 +171,15 @@ your harness's skill directory): fall back to Path A, which needs only git.
 
 ## Step 3 (optional): Add more engines
 
-searchfuse does three jobs, and none of them blocks on setup:
+searchfuse does one job, and nothing blocks on setup:
 
-- **Web search and page fetch (`-q`, `-u`) work as installed.** The default
+- **Web search (`-q`) works as installed.** The default
   engine is Firecrawl's keyless tier: 1,000 free credits/month, no account, no
   key. Keenable's keyless search (1,000 requests/hour per IP, no signup) backs
   it up, then AnySearch's anonymous tier (rate-limited per IP, a free key lifts
   it), then You.com's keyless search (100 searches/day per IP, no signup), and
-  the bundled SearXNG instance needs no key at all. A dependency-free local
-  fetcher backs page fetch as the floor. If the user wants nothing more, skip to
-  Step 4.
-- **X (Twitter) search needs Grok Build** (SuperGrok or X Premium), installed and
-  signed in. Set it up only if the user wants X. It needs no key beyond that login.
+  the bundled SearXNG instance needs no key at all. If the user wants nothing
+  more, skip to Step 4.
 - **More engines mean more quota and better failover.** Add them below when the
   user asked for one or handed you a key.
 
@@ -258,7 +255,7 @@ bash ~/.claude/skills/searchfuse/scripts/run.sh config set anysearch.apiKey <key
 - Not sure an engine is set up? Step 4 reports exactly which engines are ready.
 
 > **Windows:** the `curl | bash` installer is for macOS and Linux. On Windows,
-> agy and grok are usable only if the tool ships a native Windows build on PATH
+> agy is usable only if the tool ships a native Windows build on PATH
 > (see "Platform support" in the README). The HTTP engines (Tavily, Exa, Firecrawl,
 > Keenable, AnySearch, You.com, SearXNG) work the same on Windows.
 
@@ -302,15 +299,7 @@ search (search the web)
   - youcom           READY    keyless: works with no key and no signup (100 searches/day, shared by everyone on this IP).
   - searxng          READY    built in, needs nothing installed
 
-fetch (fetch a page)
   resolved: firecrawl
-  - firecrawl        READY    keyless fetch (default): public pages are read by a cloud browser ...
-  - local            READY    built in, needs nothing installed
-
-social (search X)
-  resolved: (none available)
-  - grok-cli         not set  binary "grok" found; login file ...\auth.json missing
-      fix: curl -fsSL https://x.ai/cli/install.sh | bash && grok
 ```
 
 How to read it:
@@ -322,10 +311,6 @@ How to read it:
   it when present. If it reads `(none available)`, the installation is
   inconsistent: reinstall this exact release before adding credentials. Each
   not-ready engine prints a `fix:` line when setup can help.
-- **`fetch resolved: <engine>`** means page fetch is ready. This is always true:
-  keyless Firecrawl leads and the built-in `local` engine is the floor.
-- **`social`** is only relevant if the user wants X. `(none available)` just means
-  Grok Build is not installed.
 
 Then run one real search to confirm the whole path end to end:
 
