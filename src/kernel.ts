@@ -7,9 +7,8 @@
 //
 // I/O 契约（三宿主与 CLI 共用）：
 //
-//   node dist/kernel.js --query <text> [--source web|x] [--max-results N]
+//   node dist/kernel.js --query <text> [--max-results N]
 //                       [--timeout MS] [--deadline MS] [--engine NAME]
-//   node dist/kernel.js --url <url> [-q <focus>]      # 抓单页，不搜索
 //
 //   stdout  单行 JSON = RunSearchResult
 //   退出码   0 = 有结果；1 = 无结果/全部引擎失败；2 = 参数错误
@@ -17,17 +16,8 @@
 //
 // `-q` 与 `--query` 都接受，因为 dsh 已经在传 `-q`，而新调用方习惯用长选项。
 // 两者等价，不为迁就任何一方去改已验证的代码。
-//
-// 为什么 `--url` 必须能单独用：Claude 与 omp 两处的 `read_page` 都只传
-// `--url`，早先 kernel 强求非空 `--query`，于是两边的 read_page 一律
-// exit 2——工具注册得成功，调用必败，且失败信息还指向「参数错误」而不是
-// 「不支持」。`--url` 单独用与 CLI 的 `-u` 语义相同。
 
-import {
-  allowsPrivateNetwork,
-  currentConfigPath,
-  loadConfigFile,
-} from './config.ts';
+import { currentConfigPath, loadConfigFile } from './config.ts';
 import { buildCooldownController } from './cooldown.ts';
 import { runSearch } from './search.ts';
 
@@ -97,35 +87,25 @@ function takeNumber(args: string[], ...names: string[]): number | undefined {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
 
-  // 两种模式：搜索（要 --query）与抓页（要 --url，可附 -q 作关注点）。
   // 判定放在这里而不是靠 runSearch 内部，是因为「参数缺失」要退 2，
   // 而 runSearch 的失败会退 1——调用方按退出码区分「重试」与「别重试」。
   const query = takeOption(args, '-q', '--query');
-  // `-u` 必须和 `--url` 一起认：dsh 侧的 read_page 传的就是 `-u`。
-  // 只认长选项会让它退 2「nothing to do」——工具注册成功、调用必败。
-  const url = takeOption(args, '-u', '--url');
 
-  const hasQuery = query !== undefined && query.trim() !== '';
-  const hasUrl = url !== undefined && url.trim() !== '';
-
-  if (!hasQuery && !hasUrl) {
-    fail('nothing to do: give --query (or -q) to search, or --url to fetch a page');
+  if (query === undefined || query.trim() === '') {
+    fail('nothing to do: give --query (or -q) to search');
   }
 
   const config = loadConfigFile(currentConfigPath());
   const result = await runSearch({
     query,
-    url,
-    // 短选项与 CLI 对齐：Claude Code 与 omp 侧的调用方按 CLI 手册传 `-e`
-    // 与 `-s`，只认长选项会让它们被静默忽略（见 takeOption 的注释）。
+    // 短选项与 CLI 对齐：Claude Code 与 omp 侧的调用方按 CLI 手册传 `-e`，
+    // 只认长选项会让它们被静默忽略（见 takeOption 的注释）。
     engine: takeOption(args, '-e', '--engine'),
-    sources: takeOption(args, '-s', '--source'),
     timeoutMs: takeNumber(args, '--timeout') ?? DEFAULT_TIMEOUT_MS,
     deadlineMs: takeNumber(args, '--deadline'),
     // 从进程启动开始算，这样 Node 启动与配置加载都从调用方的预算里扣。
     deadlineStartedAt: performance.timeOrigin,
     maxResults: takeNumber(args, '--max-results'),
-    allowPrivateNetwork: allowsPrivateNetwork(config),
     config,
     // 冷却控制器：没有它，被额度耗尽的引擎每跑一次都会被重新撞一遍。
     // **kernel 是三端真正跑搜索的入口**（dsh、claude hook、omp 扩展全走它），

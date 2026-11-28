@@ -14,9 +14,9 @@ import { maskUrlCredentials, redactSecrets } from './util/redact.ts';
 // 缺省即视为启用。其余一切由引擎自身能力决定。凭据与可执行文件路径也放在
 // `engines` 下面。
 
-export type Role = 'search' | 'fetch' | 'social';
+export type Role = 'search';
 
-export const ROLES: Role[] = ['search', 'fetch', 'social'];
+export const ROLES: Role[] = ['search'];
 
 /** 首选引擎存放在顶层字段的那个角色。 */
 export const CONFIGURED_ROLE: Role = 'search';
@@ -422,7 +422,6 @@ const SETTABLE_ENGINE_FIELDS: Array<keyof EngineSettings> = [
   'bin',
   'enabled',
   'baseURL',
-  'keylessFetch',
   'proxy',
   'toolName',
 ];
@@ -433,19 +432,12 @@ const LEGACY_ENGINE_ROLES: Record<string, Role> = {
   antigravity: 'search',
   agy: 'search',
   tavily: 'search',
-  'grok-cli': 'social',
-  grok: 'social',
-  http: 'fetch',
-  direct: 'fetch',
 };
 
 /** 注册表接受的别名，映射到设置实际存储时使用的名称。 */
 const CANONICAL_ENGINE: Record<string, string> = {
   antigravity: 'antigravity-cli',
   agy: 'antigravity-cli',
-  grok: 'grok-cli',
-  http: 'local',
-  direct: 'local',
 };
 
 /**
@@ -471,7 +463,6 @@ interface LegacyConfig {
   /** v3.0-3.1：每个角色一个引擎。 */
   search?: LegacyRoleConfig;
   fetch?: LegacyRoleConfig;
-  social?: LegacyRoleConfig;
 }
 
 /** 把 'true'/'false'（大小写任意）或真正的布尔值转成布尔值，其余一律返回 undefined。 */
@@ -512,7 +503,7 @@ export function coerceBoolean(value: unknown): boolean | undefined {
 const SEEN_API_KEYS = new WeakMap<ModsearchConfig, string[]>();
 
 export function migrateLegacyConfig(raw: ModsearchConfig & LegacyConfig): ModsearchConfig {
-  const hasLegacy = Boolean(raw.providers || raw.provider || raw.search || raw.fetch || raw.social);
+  const hasLegacy = Boolean(raw.providers || raw.provider || raw.search || raw.fetch);
   const seenApiKeys = new Set<string>();
 
   // 顶层的字符串形式（"true"/"false"）也在这里一并转换。

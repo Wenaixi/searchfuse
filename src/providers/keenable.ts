@@ -32,9 +32,6 @@ interface KeenableResponse {
 }
 
 export async function executeKeenableSearch(options: EngineRequest): Promise<EngineOutput> {
-  if (options.mode === 'fetch') {
-    throw new Error('The keenable engine does not support page fetch (-u). It searches only.');
-  }
   if (!options.query) {
     throw new Error('Search mode requires a query.');
   }

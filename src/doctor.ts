@@ -6,7 +6,6 @@ import * as fs from 'fs';
 import {
   aggregateDeadlineMs,
   aggregateMode,
-  allowsPrivateNetwork,
   chosenEngine,
   cooldownEnabled,
   currentConfigPath,
@@ -26,7 +25,6 @@ import {
   parseCooldownStateKey,
 } from './cooldown.ts';
 import { isServerNameValid } from './mcp/protocol.ts';
-import { grokAuthFile } from './providers/grok.ts';
 import {
   allEngines,
   enginesForRole,
@@ -101,7 +99,6 @@ export interface DoctorReport {
     /** 文件存在但无法读取或解析时设置。 */
     problem?: string;
   };
-  allowPrivateNetwork: { enabled: boolean; source: 'file' | 'default' };
   /** 配额冷却：开关状态，以及此刻正在冷却的每个引擎。 */
   cooldown: { enabled: boolean; statePath: string; engines: CooldownDiagnosis[] };
   /**
@@ -150,12 +147,9 @@ export interface DoctorOptions {
 
 const ROLE_JOB: Record<Role, string> = {
   search: 'search the web',
-  fetch: 'fetch a page',
-  social: 'search X',
 };
 
 const INSTALL_AGY = 'curl -fsSL https://antigravity.google/cli/install.sh | bash && agy';
-const INSTALL_GROK = 'curl -fsSL https://x.ai/cli/install.sh | bash && grok';
 
 function configuredApiKeys(
   fromEnv: string | undefined,
@@ -317,24 +311,6 @@ function diagnoseEngine(
     };
   }
 
-  if (engine.name === 'grok-cli') {
-    const bin = settings.bin || 'grok';
-    const binPresent = commandOnPath(bin, env);
-    const authPath = grokAuthFile();
-    const authPresent = fs.existsSync(authPath);
-    const ready = binPresent && authPresent;
-    const parts: string[] = [];
-    parts.push(binPresent ? `binary "${bin}" found` : `binary "${bin}" not found on PATH`);
-    parts.push(authPresent ? `login file ${authPath} present` : `login file ${authPath} missing`);
-    return {
-      engine: engine.name,
-      enabled,
-      ready,
-      reason: parts.join('; '),
-      ...(ready ? {} : { fix: INSTALL_GROK }),
-    };
-  }
-
   // 本地引擎以及其他一切无需配置的东西。
   const ready = engine.isAvailable(settings, env, role);
   return {
@@ -476,8 +452,6 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     return { role, job: ROLE_JOB[role], candidates, resolved };
   });
 
-  const allowPrivate = allowsPrivateNetwork(config);
-
   return {
     node: {
       version: nodeVersion,
@@ -500,10 +474,6 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
         : { note: `group/world can read this file. Run: chmod 600 ${configPath}` }),
       readable,
       ...(configProblem ? { problem: configProblem } : {}),
-    },
-    allowPrivateNetwork: {
-      enabled: allowPrivate,
-      source: allowPrivate ? 'file' : 'default',
     },
     cooldown: diagnoseCooldown(config, statePath, now),
     aggregate: diagnoseAggregate(config, env),
@@ -624,7 +594,6 @@ export function formatDoctorReport(report: DoctorReport): string {
     }
   }
   lines.push(
-    `  allowPrivateNetwork: ${report.allowPrivateNetwork.enabled ? 'on' : 'off'} (${report.allowPrivateNetwork.source})`,
   );
   lines.push('');
 

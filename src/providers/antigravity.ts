@@ -1,6 +1,6 @@
 import * as path from 'path';
-import { buildFetchPrompt, buildSearchPrompt } from '../prompt.ts';
-import { fetchResultSchemaJson, searchResultSchemaJson } from '../schema.ts';
+import { buildSearchPrompt } from '../prompt.ts';
+import { searchResultSchemaJson } from '../schema.ts';
 import { commandOnPath } from '../system.ts';
 import type { EngineRequest, ProviderInvocation, EngineOutput, SearchEngine } from './index.ts';
 
@@ -20,30 +20,15 @@ interface AgyPrintEnvelope {
 }
 
 export function buildAntigravityInvocation(options: EngineRequest): ProviderInvocation {
-  let prompt: string;
-  let schemaJson: string;
-
-  if (options.mode === 'fetch') {
-    if (!options.url) {
-      throw new Error('Fetch mode requires a URL.');
-    }
-    prompt = buildFetchPrompt({
-      url: options.url,
-      query: options.query,
-      extraPrompt: options.extraPrompt,
-    });
-    schemaJson = fetchResultSchemaJson();
-  } else {
-    if (!options.query) {
-      throw new Error('Search mode requires a query.');
-    }
-    prompt = buildSearchPrompt({
-      query: options.query,
-      maxResults: options.maxResults ?? DEFAULT_MAX_RESULTS,
-      extraPrompt: options.extraPrompt,
-    });
-    schemaJson = searchResultSchemaJson();
+  if (!options.query) {
+    throw new Error('Search mode requires a query.');
   }
+  const prompt = buildSearchPrompt({
+    query: options.query,
+    maxResults: options.maxResults ?? DEFAULT_MAX_RESULTS,
+    extraPrompt: options.extraPrompt,
+  });
+  const schemaJson = searchResultSchemaJson();
 
   const printTimeout = `${Math.max(1, Math.ceil(options.timeoutMs / 1000))}s`;
 
@@ -132,7 +117,7 @@ function tryParseJson(text: string): unknown | null {
 
 export const antigravityCliProvider: SearchEngine = {
   name: 'antigravity-cli',
-  roles: ['search', 'fetch'],
+  roles: ['search'],
   requirement: 'install Antigravity CLI and sign in once (free, no key)',
   isAvailable: (settings, env) => commandOnPath(settings.bin || 'agy', env),
   defaultModel: DEFAULT_MODEL,

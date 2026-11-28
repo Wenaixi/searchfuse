@@ -76,20 +76,15 @@ const program = new Command();
 program
   .name('searchfuse')
   .description(
-    'Plug-in web search and page fetch for models without native web access: query or URL in, structured JSON evidence out',
+    'Plug-in web search for models without native web access: query in, structured JSON evidence out',
   )
   .version(__APP_VERSION__);
 
 program
   .command('search', { isDefault: true })
-  .description('Search the web or X, or fetch a page (default command)')
-  .option('-q, --query <text>', 'Search query (or answer focus when combined with -u)')
-  .option('-u, --url <url>', 'Fetch this web page instead of searching')
+  .description('Search the web (default command)')
+  .option('-q, --query <text>', 'Search query')
   .option('-o, --output <path>', 'Write result JSON to a file')
-  .option(
-    '-s, --source <list>',
-    'Where to search: web, x, or web,x (default: web, or x when the query is about X)',
-  )
   .option(
     '-e, --engine <name>',
     // 从注册表生成而不是手写一份清单：手写的那份在新增 arXiv 引擎时漏了一项，
@@ -135,9 +130,7 @@ program
       const config = loadConfigFile();
       const result = await runSearch({
         query: options.query,
-        url: options.url,
         engine: options.engine,
-        sources: options.source,
         model: options.model,
         prompt: options.prompt,
         timeoutMs,
@@ -147,7 +140,6 @@ program
         deadlineStartedAt: performance.timeOrigin,
         maxResults,
         workdir: options.workdir,
-        allowPrivateNetwork: options.allowPrivateNetwork,
         config,
         cooldown: buildCooldownController(config),
       });
@@ -226,7 +218,7 @@ config
           '  searchfuse config set <engine>.<apiKey|bin|model|baseURL|keylessFetch> <value>   engine settings',
           '  searchfuse config set cooldown <on|off>   quota cooldown failover (default on)',
           '  searchfuse config set allowPrivateNetwork <true|false>   reach reserved/private ranges (default false)',
-          'Search, page fetch, and X need no settings at all: keyless Firecrawl works out of the box.',
+          'Search needs no settings at all: keyless Firecrawl works out of the box.',
           '',
         ].join('\n'),
       );

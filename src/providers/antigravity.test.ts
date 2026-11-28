@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { agyQuotaEnvelope } from '../fixtures/index.ts';
-import { FETCH_RESULT_SCHEMA, SEARCH_RESULT_SCHEMA } from '../schema.ts';
+import { SEARCH_RESULT_SCHEMA } from '../schema.ts';
 import {
   buildAntigravityInvocation,
   parseAntigravityOutput,
@@ -40,35 +40,6 @@ describe('buildAntigravityInvocation (search mode)', () => {
     expect(() =>
       buildAntigravityInvocation({ mode: 'search', timeoutMs: 1000, settings: {} }),
     ).toThrow('Search mode requires a query.');
-  });
-});
-
-describe('buildAntigravityInvocation (fetch mode)', () => {
-  it('builds agy print invocation with the fetch schema and query focus', () => {
-    const invocation = buildAntigravityInvocation({
-      mode: 'fetch',
-      url: 'https://example.com/docs',
-      query: 'rate limits',
-      timeoutMs: 180_000,
-      settings: {},
-    });
-
-    expect(invocation.args).toContain(DEFAULT_MODEL);
-
-    const schemaArg = invocation.args[invocation.args.indexOf('--json-schema') + 1] as string;
-    expect(JSON.parse(schemaArg)).toEqual(FETCH_RESULT_SCHEMA);
-
-    const prompt = invocation.args[invocation.args.indexOf('-p') + 1] as string;
-    expect(prompt).toContain(
-      'Fetch this web page and convert it into structured evidence: https://example.com/docs',
-    );
-    expect(prompt).toContain('rate limits');
-  });
-
-  it('requires a url', () => {
-    expect(() =>
-      buildAntigravityInvocation({ mode: 'fetch', timeoutMs: 1000, settings: {} }),
-    ).toThrow('Fetch mode requires a URL.');
   });
 });
 

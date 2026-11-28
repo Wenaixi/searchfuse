@@ -11,7 +11,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { allowsPrivateNetwork, currentConfigPath, loadConfigFile } from './config.ts';
+import { currentConfigPath, loadConfigFile } from './config.ts';
 import { buildCooldownController } from './cooldown.ts';
 import { runSearch } from './search.ts';
 import { identityOf } from './serveIdentity.ts';
@@ -286,52 +286,33 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
 
     // ── 三宿主共用的完整端点 ─────────────────────────────────────
     //
-    // `/search` 是给 omp 的 SearXNG 壳；下面这两个是给 dsh / Claude Code /
+    // `/search` 是给 omp 的 SearXNG 壳；下面是给 dsh / Claude Code /
     // omp 扩展的**原生形状**：它们要的是 RunSearchResult（含 attempts、
     // durationSeconds、summary），而不是被压扁成 SearXNG 的样子。
-    if (url.pathname === '/v1/search' || url.pathname === '/v1/read-page') {
+    if (url.pathname === '/v1/search') {
       inFlight += 1;
       scheduleIdleExit();
       const config = loadConfigFile(currentConfigPath());
-      const isReadPage = url.pathname === '/v1/read-page';
       const query = url.searchParams.get('q') ?? '';
-      const targetUrl = url.searchParams.get('url') ?? '';
-      if (isReadPage && targetUrl === '') {
-        inFlight -= 1;
-        res.writeHead(400, JSON_HEADERS);
-        res.end(JSON.stringify({ error: 'missing url' }));
-        return;
-      }
-      if (!isReadPage && query === '') {
+      if (query === '') {
         inFlight -= 1;
         res.writeHead(400, JSON_HEADERS);
         res.end(JSON.stringify({ error: 'missing q' }));
         return;
       }
-      const options = isReadPage
-        ? {
-            url: targetUrl,
-            allowPrivateNetwork: allowsPrivateNetwork(config),
-            config,
-            // 抓页也要跑引擎（firecrawl 会撞额度墙），不传控制器就既不记
-            // 冷却也不清除。omp 的 read_page 走的正是这条分支。
-            cooldown: buildCooldownController(config),
-          }
-        : {
-            query,
-            sources: url.searchParams.get('source') ?? 'web',
-            maxResults: Number(url.searchParams.get('max') ?? '') || undefined,
-            // 客户端带过来的预算：插件按自己的宿主预算计算，配置里的
-            // aggregate.deadlineMs 也经这里下发。不传就退回服务端默认值，
-            // 于是这些设置不会变成哑设置。
-            timeoutMs: Number(url.searchParams.get('timeout') ?? '') || undefined,
-            deadlineMs: Number(url.searchParams.get('deadline') ?? '') || undefined,
-            allowPrivateNetwork: allowsPrivateNetwork(config),
-            config,
-            // 冷却控制器：服务是三端（含 omp）跑搜索的路径之一，不传它
-            // 被额度耗尽的引擎就永远不会被跳过（见 kernel.ts 同一处注释）。
-            cooldown: buildCooldownController(config),
-          };
+      const options = {
+        query,
+        maxResults: Number(url.searchParams.get('max') ?? '') || undefined,
+        // 客户端带过来的预算：插件按自己的宿主预算计算，配置里的
+        // aggregate.deadlineMs 也经这里下发。不传就退回服务端默认值，
+        // 于是这些设置不会变成哑设置。
+        timeoutMs: Number(url.searchParams.get('timeout') ?? '') || undefined,
+        deadlineMs: Number(url.searchParams.get('deadline') ?? '') || undefined,
+        config,
+        // 冷却控制器：服务是三端（含 omp）跑搜索的路径之一，不传它
+        // 被额度耗尽的引擎就永远不会被跳过（见 kernel.ts 同一处注释）。
+        cooldown: buildCooldownController(config),
+      };
       void search(options as Parameters<typeof search>[0])
         .then((result) => {
           if (result.results.some((entry) => entry.status !== 'unavailable')) hits += 1;
@@ -357,8 +338,6 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
       const config = loadConfigFile(currentConfigPath());
       void search({
         query,
-        sources: 'web',
-        allowPrivateNetwork: allowsPrivateNetwork(config),
         config,
         cooldown: buildCooldownController(config),
       })

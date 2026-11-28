@@ -35,16 +35,6 @@ describe('tavily provider', () => {
     expect(engine.buildInvocation).toBeUndefined();
   });
 
-  it('rejects fetch mode', async () => {
-    await expect(
-      executeTavilySearch({
-        mode: 'fetch',
-        url: 'https://example.com',
-        timeoutMs: 1000,
-        settings: {},
-      }),
-    ).rejects.toThrow(/does not support page fetch/);
-  });
 
   it('requires an API key', async () => {
     await expect(

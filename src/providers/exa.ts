@@ -28,9 +28,6 @@ interface ExaResponse {
 }
 
 export async function executeExaSearch(options: EngineRequest): Promise<EngineOutput> {
-  if (options.mode === 'fetch') {
-    throw new Error('The exa engine does not support page fetch (-u). It searches only.');
-  }
   if (!options.query) {
     throw new Error('Search mode requires a query.');
   }

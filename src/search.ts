@@ -18,18 +18,15 @@ import {
   type SearchEngine,
   type Source,
 } from './providers/index.ts';
-import { parseSources, planRun, SOURCE_ROLE, type SourcePlan } from './router.ts';
+import { planRun, type SourcePlan } from './router.ts';
 import { runCommand } from './subprocess.ts';
 import { isApiKeyFailure, splitApiKeys } from './util/apiKeys.ts';
 import { redactSecrets } from './util/redact.ts';
 
 export interface RunSearchOptions {
   query?: string;
-  url?: string;
   /** 本次运行指定使用的引擎，例如 `tavily`。 */
   engine?: string;
-  /** 来源列表，例如 `web,x`。不传时由查询内容决定。 */
-  sources?: string;
   model?: string;
   prompt?: string;
   /** 单个引擎的预算：每次尝试最多可以跑这么久。 */
@@ -48,8 +45,6 @@ export interface RunSearchOptions {
   deadlineStartedAt?: number;
   maxResults?: number;
   workdir?: string;
-  /** 针对本次运行、一次性覆盖本地引擎私网防护的开关。 */
-  allowPrivateNetwork?: boolean;
   /** 注入的配置，测试用。否则从 ~/.searchfuse/config.json 加载。 */
   config?: ModsearchConfig;
   env?: NodeJS.ProcessEnv;
@@ -127,7 +122,6 @@ export interface SourceResult {
 export interface RunSearchResult {
   mode: RunMode;
   query: string | null;
-  url: string | null;
   /** 永远是数组，每个来源一条，保证结构始终不变。 */
   results: SourceResult[];
   meta: {
@@ -176,30 +170,10 @@ function failedSourceEntry(plan: SourcePlan, error: unknown): SourceResult {
   };
 }
 
-export function resolveMode(query?: string, url?: string): RunMode {
-  const hasQuery = Boolean(query?.trim());
-  const hasUrl = Boolean(url?.trim());
-
-  if (!hasQuery && !hasUrl) {
-    throw new Error('Provide a search query (-q) or a URL to fetch (-u).');
-  }
-
-  return hasUrl ? 'fetch' : 'search';
-}
-
-export function validateUrl(url: string): string {
-  const trimmed = url.trim();
-  if (!/^https?:\/\//i.test(trimmed)) {
-    throw new Error(`Fetch URL must start with http:// or https://, got: ${trimmed}`);
-  }
-  return trimmed;
-}
-
 export async function runSearch(options: RunSearchOptions): Promise<RunSearchResult> {
   const startedAt = Date.now();
   const query = options.query?.trim() || undefined;
-  const url = options.url?.trim() ? validateUrl(options.url) : undefined;
-  const mode = resolveMode(query, url);
+  const mode: RunMode = 'search';
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const env = options.env ?? process.env;
   const config = options.config ?? loadConfigFile();
@@ -209,7 +183,6 @@ export async function runSearch(options: RunSearchOptions): Promise<RunSearchRes
     query,
     config,
     requestedEngine: options.engine,
-    requestedSources: options.sources === undefined ? undefined : parseSources(options.sources),
     env,
     cooldown: options.cooldown
       ? { state: options.cooldown.state, now: options.cooldown.now }
@@ -223,7 +196,7 @@ export async function runSearch(options: RunSearchOptions): Promise<RunSearchRes
           at: (options.deadlineStartedAt ?? startedAt) + options.deadlineMs,
           ms: options.deadlineMs,
         };
-  const context = { mode, query, url, timeoutMs, deadline, config, env, options };
+  const context = { mode, query, timeoutMs, deadline, config, env, options };
 
   // 融合模式并发跑所有合格引擎，再把它们的列表融合起来。
   // 链式模式是原有行为，保持逐字节不变。
@@ -264,7 +237,6 @@ export async function runSearch(options: RunSearchOptions): Promise<RunSearchRes
   return {
     mode,
     query: query ?? null,
-    url: url ?? null,
     // 融合答案占据最前面的 web 槽位；其余每个来源
     // 保留链式为它产出的东西。没有融合时，这份列表就完全
     // 是链式自己那份。
@@ -302,7 +274,7 @@ async function runFused(
   if (query === undefined || options.engine !== undefined) {
     return undefined;
   }
-  if (options.sources !== undefined && !parseSources(options.sources).includes('web')) {
+  if (options.engine !== undefined) {
     return undefined;
   }
 
@@ -364,7 +336,6 @@ async function runFused(
     maxResults: options.maxResults,
     timeoutMs,
     settings: {},
-    allowPrivateNetwork: options.allowPrivateNetwork === true || config.allowPrivateNetwork === true,
   };
   const budgetMs = aggregateDeadlineMs(config);
   // 不再有融合结果缓存：曾有一份短期磁盘缓存，把重复查询变成一次磁盘读取，
@@ -520,9 +491,9 @@ function buildFusedResult(input: {
 
 async function runOneSource(
   plan: SourcePlan,
-  context: {    mode: RunMode;
+  context: {
+    mode: RunMode;
     query?: string;
-    url?: string;
     timeoutMs: number;
     deadline?: RunDeadline;
     config: ModsearchConfig;
@@ -530,7 +501,7 @@ async function runOneSource(
     options: RunSearchOptions;
   },
 ): Promise<SourceResult> {
-  const { mode, query, url, timeoutMs, deadline, config, env, options } = context;
+  const { mode, query, timeoutMs, deadline, config, env, options } = context;
 
   // 这个来源被请求了，但没有任何东西能服务它。返回一条显式的
   // 空条目，而不是把这个槽位丢掉，这样调用方能看到它确实被请求过，
@@ -555,7 +526,7 @@ async function runOneSource(
   const candidates = [plan.engine, ...plan.fallbacks].filter(Boolean) as SearchEngine[];
 
   if (candidates.length === 0) {
-    const base = noEngineMessage(SOURCE_ROLE[plan.source] === 'social' ? 'social' : mode);
+    const base = noEngineMessage(mode);
     // --engine 拼错了才是真正的问题：不要把它埋进泛泛的安装建议里。
     throw new SourceRunError(plan.notes.length > 0 ? `${plan.notes.join(' ')}\n${base}` : base, []);
   }
@@ -563,10 +534,6 @@ async function runOneSource(
   const controller = options.cooldown;
   const failures: string[] = [];
   const attempts: EngineAttempt[] = [];
-  // 这次运行的全局网络策略：配置里的顶层开关，或者
-  // --allow-private-network 这个仅对本次运行生效的一次性覆盖。
-  const allowPrivateNetwork =
-    options.allowPrivateNetwork === true || config.allowPrivateNetwork === true;
   // 关于本次运行中撞上配额墙的引擎的说明，挂在最终作答的那个来源上，
   // 让读者看到谁现在在冷却、冷却到什么时候。
   const cooldownNotes: string[] = [];
@@ -615,7 +582,6 @@ async function runOneSource(
           {
             mode,
             query,
-            url,
             model,
             maxResults: options.maxResults,
             extraPrompt: options.prompt,
@@ -623,7 +589,6 @@ async function runOneSource(
             timeoutMs: budget.engineTimeoutMs,
             settings: { ...settings, apiKey: keyRun.apiKey },
             apiKeySecrets: apiKeys,
-            allowPrivateNetwork,
             searxng: config.searxng,
           },
           budget.killAfterMs,
@@ -696,24 +661,9 @@ async function runOneSource(
           ? `Rotated to ${engine.name} API key ${successfulKeyIndex + 1} after: ${failures.join(' | ')}`
           : `Fell back to ${engine.name} after: ${failures.join(' | ')}`,
       );
-      // 网页引擎应答一个 X 请求时，无论 X 引擎是不存在还是运行中死掉，
-      // 这份证据都是二手的。
-      if (plan.degradeNote && !engine.roles.includes('social')) {
-        warnings.push(plan.degradeNote);
-      }
     }
 
-    // 这个答案真正来自哪个语料库。一个由网页引擎服务的 X 计划
-    // （Grok 缺失或已死）属于二手网页数据：标成 `web`，并给出
-    // `status: "degraded"`，免得有人把它当成对 X 的覆盖。由社交引擎
-    // 应答一个 X 计划，那才是真东西。
     const requestedSource = plan.source;
-    let actualSource: Source = plan.source;
-    let status: SourceStatus = 'ok';
-    if (plan.source === 'x' && !engine.roles.includes('social')) {
-      actualSource = 'web';
-      status = 'degraded';
-    }
 
     const body =
       output.result && typeof output.result === 'object'
@@ -740,11 +690,11 @@ async function runOneSource(
 
     return {
       ...body,
-      source: actualSource,
+      source: requestedSource,
       requestedSource,
       engine: engine.name,
       model,
-      status,
+      status: 'ok' as SourceStatus,
       warnings: [...warnings, ...engineWarnings],
       attempts,
       durationSeconds,
@@ -832,10 +782,9 @@ async function withinTime<T>(engineName: string, work: Promise<T>, ms: number): 
  * 这台机器上没有任何东西能干这件事。说清怎么才能修好，每个引擎一行，
  * 而不是只点名某一个依赖，仿佛它是必需的。
  */
-export function noEngineMessage(role: 'search' | 'fetch' | 'social'): string {
+export function noEngineMessage(role: 'search'): string {
   const options = enginesForRole(role)
     .map((engine) => `  - ${engine.name}: ${engine.requirement}`)
     .join('\n');
-  const job = role === 'fetch' ? 'fetch a page' : role === 'social' ? 'search X' : 'search the web';
-  return `No engine on this machine can ${job}. Any one of these enables it:\n${options}`;
+  return `No engine on this machine can search the web. Any one of these enables it:\n${options}`;
 }

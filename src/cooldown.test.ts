@@ -57,13 +57,13 @@ describe('cooldown state file', () => {
     expect(Object.keys(state.engineCooldowns)).toEqual(['tavily']);
   });
 
-  it('folds a legacy engine key (http) onto its canonical name (local) on read', () => {
+  it('folds a legacy engine key (agy) onto its canonical name (antigravity-cli) on read', () => {
     const p = statePath();
     fs.writeFileSync(
       p,
       JSON.stringify({
         engineCooldowns: {
-          http: {
+          agy: {
             until: '2999-01-01T00:00:00.000Z',
             reason: 'x',
             observedAt: '2026-01-01T00:00:00.000Z',
@@ -77,7 +77,7 @@ describe('cooldown state file', () => {
       }),
     );
     const state = loadCooldownState(p);
-    expect(Object.keys(state.engineCooldowns).sort()).toEqual(['local', 'tavily']);
+    expect(Object.keys(state.engineCooldowns).sort()).toEqual(['antigravity-cli', 'tavily']);
   });
 
   it('applies a legacy engine-level cooldown to every configured key without dropping it', () => {

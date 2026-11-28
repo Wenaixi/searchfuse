@@ -1,30 +1,16 @@
-// Firecrawl（https://docs.firecrawl.dev）。单个文件承担两个角色：搜索与抓取。
-// 两者都用内置的 fetch 和超时即取消的 AbortController，直接与 Firecrawl v2
-// REST API 通信。搜索把排名结果映射成与其他 HTTP 引擎相同的形状。抓取才是
-// 这个引擎存在的意义：它在云端运行真实浏览器，所以 JavaScript 渲染的页面
-// 能带回本地引擎看不到的内容。
-//
-// 抓取路径先用网络模块校验目标。字面量私网目标、被云披露策略判定为私网的
-// 主机名，一律拒绝。自动链路随后可以改试本地引擎；强制运行时直接返回错误。
-// --allow-private-network 只授权本地访问，永不授权云披露。
+// Firecrawl（https://docs.firecrawl.dev）。搜索把排名结果映射成与其他
+// HTTP 引擎相同的形状，用内置的 fetch 和超时即取消的 AbortController，
+// 直接与 Firecrawl v2 REST API 通信。
 import { ApiKeyFailureError, isQuotaFailureMessage, splitApiKeys } from '../util/apiKeys.ts';
 import { safeHostname } from '../util/host.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
-import {
-  type CloudDisclosureInspection,
-  inspectCloudDisclosureTarget,
-  isLiteralReservedTarget,
-  normalizeFetchUrl,
-} from './http/network.ts';
-import type { EngineRequest, EngineOutput, SearchEngine } from './index.ts';
 import { resolveEndpoint } from './endpoint.ts';
-import { MAX_CONTENT_CHARS } from './limits.ts';
+import type { EngineRequest, EngineOutput, SearchEngine } from './index.ts';
 
 const DEFAULT_LIMIT = 10;
 const FIRECRAWL_DEFAULT_BASE = 'https://api.firecrawl.dev';
-const MAX_LINKS = 20;
 // Firecrawl 文档规定的超时契约是 1000-300000 ms；两端都要夹取，
 // 免得调用方更紧的 --timeout 生成一个会被 Firecrawl 拒绝的请求。
 const TIMEOUT_CEILING_MS = 300_000;
@@ -61,7 +47,7 @@ interface FirecrawlScrapeResponse {
 }
 
 export async function executeFirecrawl(options: EngineRequest): Promise<EngineOutput> {
-  return options.mode === 'fetch' ? firecrawlFetch(options) : firecrawlSearch(options);
+  return firecrawlSearch(options);
 }
 
 /**
@@ -201,185 +187,11 @@ async function firecrawlSearch(options: EngineRequest): Promise<EngineOutput> {
   };
 }
 
-async function firecrawlFetch(options: EngineRequest): Promise<EngineOutput> {
-  if (!options.url) {
-    throw new Error('Fetch mode requires a URL.');
-  }
-  const apiKeys = splitApiKeys(options.settings.apiKey);
-  const apiKey = apiKeys[0] ?? null;
-  const apiKeySecrets = [...new Set([...apiKeys, ...(options.apiKeySecrets ?? [])])];
-  const target = normalizeFetchUrl(options.url);
-  // DNS 校验、请求和响应体共用同一个截止时间。
-  const deadline = AbortSignal.timeout(options.timeoutMs);
-
-  // 字面量私网目标绝不离开本机。仅基于 DNS 的分类对云披露只作参考：
-  // 标准 198.18/15 段的代理伪 IP 视为公网占位符，只要有一个真实公网答案，
-  // 该主机名即算公网。--allow-private-network 仅限本地，永不绕过这里。
-  if (isLiteralReservedTarget(target)) {
-    throw new Error(
-      `firecrawl does not fetch the private or reserved target ${target.hostname}. Use the local engine instead.`,
-    );
-  }
-  let disclosure: CloudDisclosureInspection;
-  try {
-    disclosure = await inspectCloudDisclosureTarget(target, deadline);
-  } catch (error) {
-    if (deadline.aborted) {
-      throw new Error(`firecrawl timed out after ${options.timeoutMs} ms.`);
-    }
-    throw error;
-  }
-  if (disclosure.reserved) {
-    const resolved =
-      disclosure.addresses.length > 0 ? ` -> ${disclosure.addresses.join(', ')}` : '';
-    throw new Error(
-      `firecrawl does not fetch the private or reserved target ${target.hostname}${resolved}. If a VPN or proxy on this machine uses fake-IP DNS, a public hostname may look reserved here. Use the local engine instead.`,
-    );
-  }
-
-  const startedAt = Date.now();
-  const data = await firecrawlPost<FirecrawlScrapeResponse>(
-    resolveEndpoint(options.settings.baseURL, FIRECRAWL_DEFAULT_BASE, '/v2/scrape'),
-    apiKey,
-    apiKeySecrets,
-    {
-      url: target.toString(),
-      formats: ['markdown', 'links'],
-      onlyMainContent: true,
-      // 始终现抓，不留痕迹。maxAge: 0 只是拒绝「读取」Firecrawl 的多天缓存
-      //（对一个全部意义在于取得即时信息的工具来说，过期内容是致命的）；
-      // storeInCache: false 阻止被抓的页面「写入」Firecrawl 的缓存和索引，
-      // 而上游 API 默认就会写。另外 skipTlsVerification 上游默认为 true，
-      // 这里显式把证书校验重新打开。
-      maxAge: 0,
-      storeInCache: false,
-      skipTlsVerification: false,
-      timeout: clampTimeout(options.timeoutMs),
-    },
-    deadline,
-    options.timeoutMs,
-    resolveExplicitProxy(options.settings.proxy),
-  );
-
-  const metadata = data.data?.metadata ?? {};
-  const statusCode = metadata.statusCode;
-  if (typeof statusCode === 'number' && (statusCode < 200 || statusCode >= 300)) {
-    throw new Error(`firecrawl fetched ${target.toString()} but the page returned ${statusCode}.`);
-  }
-
-  // 用与本地引擎相同的上限截断 markdown，这样无论哪个抓取引擎服务，
-  // 超大页面都无法把模型的上下文冲爆。
-  const rawContent = data.data?.markdown ?? '';
-  const truncated = rawContent.length > MAX_CONTENT_CHARS;
-  const content = truncated ? rawContent.slice(0, MAX_CONTENT_CHARS) : rawContent;
-  const links = normalizeLinks(data.data?.links);
-  const summary =
-    metadata.title ||
-    metadata.description ||
-    `${target.toString()} (Firecrawl scrape${typeof statusCode === 'number' ? `, ${statusCode}` : ''})`;
-
-  // 真实浏览器抓回来的页面近乎空白，属于对证据的实实在在的疑问，
-  // 所以放进 uncertainty。
-  const uncertainty: string[] = [];
-  if (content.length < 200) {
-    uncertainty.push(
-      looksLikeClientRenderedShell(content)
-        ? 'The page content is likely generated by browser-side JavaScript, but this fetch captured only the page shell. Missing content does not mean the page itself is empty.'
-        : 'Very little content came back from Firecrawl, so the page may be genuinely sparse.',
-    );
-  }
-
-  const warnings = [
-    'Fetched through Firecrawl in the cloud, which runs JavaScript. The content is Firecrawl markdown extraction, not the raw page as served.',
-  ];
-  if (truncated) {
-    warnings.push(`Content truncated at ${MAX_CONTENT_CHARS} characters.`);
-  }
-
-  return {
-    result: {
-      summary,
-      content,
-      links,
-      uncertainty,
-      warnings,
-    },
-    meta: {
-      conversationId: null,
-      durationSeconds: (Date.now() - startedAt) / 1000,
-      usage: { statusCode: statusCode ?? null },
-    },
-  };
-}
-
-/**
- * 请求的格式提供的是 markdown，而非 HTML 或水合数据。排除标题行之后，
- * 正文为零的链接暗示页面只剩骨架、内容没有渲染出来，与语言和站点无关。
- * 一个链接就足够，因为正文为零本身已是强条件。真正稀疏的页面通常有
- * 一些不带链接的正文，而不是有链接却没有正文。
- */
-export function looksLikeClientRenderedShell(markdown: string): boolean {
-  let linkCount = 0;
-
-  for (const rawLine of markdown.split('\n')) {
-    const line = rawLine.trim().replace(/^[-*+]\s+/, '');
-    if (/^#{1,6}(?:\s|$)/.test(line)) {
-      continue;
-    }
-    const remainder = line.replace(/\[([^\]]+)\](?:\([^)]*\))?/g, () => {
-      linkCount += 1;
-      return '';
-    });
-    if (!/^[\s|]*$/.test(remainder)) {
-      return false;
-    }
-  }
-
-  return linkCount >= 1;
-}
-
-/** Firecrawl 返回的链接是裸 URL 字符串；把它们映射成 {text, url} 形状。 */
-function normalizeLinks(raw: unknown): Array<{ text: string; url: string }> {
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-  const out: Array<{ text: string; url: string }> = [];
-  for (const entry of raw) {
-    let url: string | undefined;
-    let text: string | undefined;
-    if (typeof entry === 'string') {
-      url = entry;
-      text = entry;
-    } else if (entry && typeof entry === 'object') {
-      const record = entry as { url?: unknown; text?: unknown };
-      url = typeof record.url === 'string' ? record.url : undefined;
-      text = typeof record.text === 'string' && record.text ? record.text : url;
-    }
-    if (!url || !/^https?:/i.test(url)) {
-      continue;
-    }
-    out.push({ text: (text ?? url).slice(0, 100), url });
-    if (out.length >= MAX_LINKS) {
-      break;
-    }
-  }
-  return out;
-}
-
 export const firecrawlProvider: SearchEngine = {
   name: 'firecrawl',
-  roles: ['search', 'fetch'],
-  requirement:
-    'nothing: search and public-page fetch work keyless (free, no signup). Opt out of cloud fetch with firecrawl.keylessFetch false',
-  // 免密钥抓取默认开启，用显式 `keylessFetch: false` 关闭。这项检查刻意
-  // 严格：任何格式错误的值（配置归一化没能处理的手写字符串）都算作关闭，
-  // 这样损坏的配置会安全地回退到本地引擎，而不是凭猜测把 URL 发往云端。
-  // 已配置的密钥永远可以开启它。
-  isAvailable: (settings, env, role) =>
-    role === 'search' ||
-    splitApiKeys(settings.apiKey).length > 0 ||
-    splitApiKeys(env.FIRECRAWL_API_KEY).length > 0 ||
-    settings.keylessFetch === undefined ||
-    settings.keylessFetch === true,
+  roles: ['search'],
+  requirement: 'nothing: search works keyless (free, no signup)',
+  // 搜索没有抓页那种「要不要把 URL 发往云端」的顾虑：一个查询词而已。
+  isAvailable: () => true,
   execute: executeFirecrawl,
 };

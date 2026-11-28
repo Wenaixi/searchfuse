@@ -988,8 +988,6 @@ const CARD_ENGINES = [
   'anysearch',
   'youcom',
   'searxng',
-  'grok-cli',
-  'local',
 ];
 /** 需要 API 密钥的引擎。 */
 const KEYED_ENGINES = ['tavily', 'exa', 'firecrawl', 'keenable', 'anysearch'];
@@ -1021,9 +1019,6 @@ const DEFAULT_OFF_ENGINES = ['antigravity-cli'];
 const ENGINE_ALIASES = {
   antigravity: 'antigravity-cli',
   agy: 'antigravity-cli',
-  grok: 'grok-cli',
-  http: 'local',
-  direct: 'local',
 };
 /**
  * 按字段覆盖文件值的环境变量，与 src/config.ts 的 ENV_BINDINGS 对应。一张
@@ -1885,8 +1880,8 @@ function writeConfigFile(config: Bag): void {
  */
 const READINESS_TTL_MS = 60_000;
 const READINESS_TIMEOUT_MS = 20_000;
-/** 搜索角色优先：卡片讲的是搜索，而且这也是被配置的那个角色。 */
-const READINESS_ROLES = ['search', 'social', 'fetch'];
+/** 只做搜索。 */
+const READINESS_ROLES = ['search'];
 let readinessCache: { cli: string; at: number; value: Bag } | null = null;
 
 async function engineReadiness() {

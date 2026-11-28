@@ -1,28 +1,9 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import {
-  BARE_ENV as BARE,
-  cleanupTempDirs,
-  withTempHome,
-  envWithBinaries,
-  withSignedInGrok,
-} from './testing/helpers.ts';
+import { BARE_ENV as BARE, cleanupTempDirs, envWithBinaries } from './testing/helpers.ts';
 import type { ModsearchConfig } from './config.ts';
-import {
-  defaultSources,
-  isXQuery,
-  parseSources,
-  planRole,
-  planRun,
-  X_DEGRADE_NOTE,
-} from './router.ts';
+import { planRole, planRun } from './router.ts';
 
 const WITH_AGY = envWithBinaries('agy');
-
-/** agy plus a signed-in grok, since grok availability also checks ~/.grok. */
-function envWithGrok(): { env: NodeJS.ProcessEnv; restoreHome: () => void } {
-  const { env, restore } = withSignedInGrok();
-  return { env, restoreHome: restore };
-}
 
 afterAll(cleanupTempDirs);
 
@@ -31,36 +12,6 @@ const names = (engines: Array<{ name: string }>) => engines.map((engine) => engi
 function config(overrides: ModsearchConfig = {}): ModsearchConfig {
   return overrides;
 }
-
-describe('isXQuery', () => {
-  it.each([
-    'DeepSeek V4 Flash 在推特上的评价',
-    'what are people saying about deepseek on twitter',
-    'latest tweets about grok build',
-    'reactions on X to the launch',
-    '在 X 上搜一下 DeepSeek',
-  ])('matches %s', (query) => expect(isXQuery(query)).toBe(true));
-
-  it.each(['current Node.js LTS version', '在 OS X 上安装 node', 'xcode build failing', ''])(
-    'leaves %s alone',
-    (query) => expect(isXQuery(query)).toBe(false),
-  );
-});
-
-describe('source selection', () => {
-  it('sends X-flavored questions to X alone, sparing web quota', () => {
-    expect(defaultSources('推特上怎么说')).toEqual(['x']);
-    expect(defaultSources('node lts version')).toEqual(['web']);
-  });
-
-  it('parses explicit source lists and rejects nonsense', () => {
-    expect(parseSources('web,x')).toEqual(['web', 'x']);
-    expect(parseSources(' X ')).toEqual(['x']);
-    expect(parseSources('web,web')).toEqual(['web']);
-    expect(() => parseSources('bing')).toThrow('Unknown source');
-    expect(() => parseSources(' ')).toThrow('No sources given');
-  });
-});
 
 describe('engine chains per role', () => {
   it('leads search with keyless firecrawl, then agy, then tavily when keyed', () => {
@@ -99,16 +50,6 @@ describe('engine chains per role', () => {
       'tavily',
       'exa',
     ]);
-  });
-
-  it('leads the fetch chain with firecrawl, agy next, local as the floor', () => {
-    const keyed = config({ engines: { firecrawl: { apiKey: 'k' } } });
-    expect(names(planRole('fetch', keyed, undefined, WITH_AGY).chain)).toEqual([
-      'firecrawl',
-      'local',
-    ]);
-    // On a bare machine, firecrawl leads and local still floors.
-    expect(names(planRole('fetch', keyed, undefined, BARE).chain)).toEqual(['firecrawl', 'local']);
   });
 
   it('searches through the keyless engines on a bare machine', () => {
@@ -172,17 +113,6 @@ describe('engine chains per role', () => {
     ]);
   });
 
-  it('leaves the fetch chain in its base order, floor included', () => {
-    // fetch 链末尾是本地取页器这个地板，拖动它会让「外部抓不到就本地兜底」
-    // 的语义失效，所以顺序只作用于 search。
-    const ordered = config({ aggregate: { engineOrder: ['exa', 'firecrawl'] } });
-    expect(names(planRole('fetch', ordered, undefined, WITH_AGY).chain)).toEqual([
-      'firecrawl',
-      'local',
-    ]);
-  });
-
-
   it('does not treat comma-only API key settings as configured keys', () => {
     // Every engine that has no key to check is switched off here, so an empty
     // chain means the comma-only keys were correctly read as no keys at all.
@@ -199,72 +129,18 @@ describe('engine chains per role', () => {
       },
     });
     expect(planRole('search', commaOnly, undefined, BARE).chain).toEqual([]);
-
-    const firecrawlOptOut = config({
-      engines: { firecrawl: { apiKey: ',,', keylessFetch: false }, local: { enabled: false } },
-    });
-    expect(planRole('fetch', firecrawlOptOut, undefined, BARE).chain).toEqual([]);
   });
 
-  it('runs keyless cloud fetch by default and honors the keylessFetch opt-out', () => {
-    expect(names(planRole('fetch', config(), undefined, BARE).chain)).toEqual([
-      'firecrawl',
-      'local',
-    ]);
-    expect(names(planRole('fetch', config({ engine: 'tavily' }), undefined, BARE).chain)).toEqual([
-      'firecrawl',
-      'local',
-    ]);
-    // The explicit opt-out removes firecrawl from the automatic fetch chain.
-    expect(
-      names(
-        planRole(
-          'fetch',
-          config({ engines: { firecrawl: { keylessFetch: false } } }),
-          undefined,
-          BARE,
-        ).chain,
-      ),
-    ).toEqual(['local']);
-    // Choosing firecrawl as the engine is consent, even with the opt-out set.
-    expect(
-      names(
-        planRole(
-          'fetch',
-          config({ engine: 'firecrawl', engines: { firecrawl: { keylessFetch: false } } }),
-          undefined,
-          BARE,
-        ).chain,
-      ),
-    ).toEqual(['firecrawl', 'local']);
-    expect(names(planRole('fetch', config(), undefined, WITH_AGY).chain)).toEqual([
-      'firecrawl',
-      'local',
-    ]);
-  });
-
-  it('can remove the local fetch floor without blocking an explicit force', () => {
-    const disabled = config({
-      engines: { firecrawl: { enabled: false }, local: { enabled: false } },
-    });
-    expect(planRole('fetch', disabled, undefined, BARE).chain).toEqual([]);
-    expect(names(planRole('fetch', disabled, 'local', BARE).chain)).toEqual(['local']);
-  });
-
-  it('forces exactly the --engine given, with no floor and no other engine', () => {
-    // -e is a hard force: no http floor, no silent switch to another engine's
-    // quota. 无效或干不了这活的引擎直接抛错——原来这里期望「空链 + note，
-    // 由 search.ts 变成响亮的错误」，但 search.ts 从没做那一步，空链在上层
-    // 被当成「没有候选」退回自动链，实测 `-e nonsense` 会返回 6 台引擎的
-    // 真实结果。所以判据落在抛错上。
-    expect(() => planRole('fetch', config(), 'nonsense', BARE)).toThrow(/Unknown engine/);
-    expect(() => planRole('fetch', config(), 'tavily', BARE)).toThrow(/cannot fetch/);
-    // The http alias still forces the local engine.
-    expect(names(planRole('fetch', config(), 'http', BARE).chain)).toEqual(['local']);
+  it('forces exactly the --engine given, with no other engine', () => {
+    // -e 是硬指定：不静默换到别家引擎的额度上。无效的引擎名直接抛错——
+    // 原来这里期望「空链 + note，由 search.ts 变成响亮的错误」，但 search.ts
+    // 从没做那一步，空链在上层被当成「没有候选」退回自动链，实测
+    // `-e nonsense` 会返回 6 台引擎的真实结果。所以判据落在抛错上。
+    expect(() => planRole('search', config(), 'nonsense', BARE)).toThrow(/Unknown engine/);
     // A search force does not fall through to the other search engine.
     expect(names(planRole('search', config({}), 'tavily', WITH_AGY).chain)).toEqual(['tavily']);
     // No note when nothing is forced.
-    expect(planRole('fetch', config(), undefined, BARE).notes).toEqual([]);
+    expect(planRole('search', config(), undefined, BARE).notes).toEqual([]);
   });
 
   it('honors the engine chosen in the config file', () => {
@@ -287,109 +163,6 @@ describe('engine chains per role', () => {
   });
 });
 
-describe('run plans', () => {
-  it('keeps web and x separate when both are asked for and X is reachable', () => {
-    const { env, restoreHome } = envWithGrok();
-    try {
-      const plans = planRun({
-        mode: 'search',
-        query: 'anything',
-        config: config(),
-        requestedSources: ['web', 'x'],
-        env,
-      });
-      expect(plans.map((plan) => plan.source)).toEqual(['web', 'x']);
-      expect(plans[0].engine?.name).toBe('firecrawl');
-      expect(plans[1].engine?.name).toBe('grok-cli');
-    } finally {
-      restoreHome();
-    }
-  });
-
-  it('does not search the web twice, but keeps an explicit unavailable X slot', () => {
-    // Both sources asked for, no grok: the web entry covers its own ground, so
-    // no second identical query runs. The X slot is not dropped, though: it
-    // comes back as an explicit unavailable entry so the gap is visible.
-    const plans = planRun({
-      mode: 'search',
-      query: 'anything',
-      config: config(),
-      requestedSources: ['web', 'x'],
-      env: WITH_AGY,
-    });
-    expect(plans.map((plan) => plan.source)).toEqual(['web', 'x']);
-    // The web entry is a clean web answer, not a degraded one.
-    expect(plans[0].notes).not.toContain(X_DEGRADE_NOTE);
-    expect(plans[0].unavailable).toBeFalsy();
-    // The X entry runs nothing and carries the honest caveat.
-    expect(plans[1].unavailable).toBe(true);
-    expect(plans[1].engine).toBeUndefined();
-    expect(plans[1].notes).toContain(X_DEGRADE_NOTE);
-  });
-
-  it('carries the degrade note on the plan so a mid-run grok failure is flagged', () => {
-    const { env, restoreHome } = envWithGrok();
-    try {
-      const [plan] = planRun({ mode: 'search', query: '推特上怎么说', config: config(), env });
-      expect(plan.engine?.name).toBe('grok-cli');
-      expect(plan.degradeNote).toBe(X_DEGRADE_NOTE);
-      expect(plan.fallbacks.length).toBeGreaterThan(0);
-    } finally {
-      restoreHome();
-    }
-  });
-
-  it('degrades an X request to the web with an honest note when grok is missing', () => {
-    // An empty HOME, so a real ~/.grok on the dev machine cannot make this pass.
-    const { restore } = withTempHome();
-    const [plan] = planRun({
-      mode: 'search',
-      query: '推特上怎么说',
-      config: config(),
-      env: WITH_AGY,
-    });
-    restore();
-    expect(plan.source).toBe('x');
-    expect(plan.engine?.name).toBe('firecrawl');
-    expect(plan.notes).toContain(X_DEGRADE_NOTE);
-  });
-
-  it('fetch mode ignores sources and always plans a fetch chain', () => {
-    const [plan] = planRun({ mode: 'fetch', config: config(), env: BARE });
-    expect(plan.engine?.name).toBe('firecrawl');
-    expect(plan.fallbacks.map((engine) => engine.name)).toContain('local');
-    expect(plan.source).toBe('web');
-  });
-});
-
-describe('fetch follows the chosen engine without being configured', () => {
-  it('uses the search engine for fetching when that engine can fetch', () => {
-    const chain = planRole('fetch', config({ engine: 'antigravity-cli' }), undefined, WITH_AGY);
-    expect(names(chain.chain)).toEqual(['antigravity-cli', 'firecrawl', 'local']);
-    expect(chain.notes).toEqual([]);
-  });
-
-  it('falls through the default fetch chain when the search engine cannot fetch', () => {
-    // Choosing Tavily is a normal setup, not a mistake, so it earns no warning.
-    const chain = planRole('fetch', config({ engine: 'tavily' }), undefined, WITH_AGY);
-    expect(names(chain.chain)).toEqual(['firecrawl', 'local']);
-    expect(chain.notes).toEqual([]);
-  });
-
-  it('still fetches with nothing installed at all', () => {
-    expect(names(planRole('fetch', config({ engine: 'tavily' }), undefined, BARE).chain)).toEqual([
-      'firecrawl',
-      'local',
-    ]);
-  });
-
-  it('complains and refuses to fall back when --engine names something that cannot fetch', () => {
-    // 抛错而不是返回空链。空链会被上层当成「没有候选」而退回自动链，
-    // 于是 `-e tavily -u <url>` 会静默换成 agy 或 local 去抓——那是
-    // 悄悄花掉别家的额度，而 planRole 自己的注释写明这种情况要 fail loudly。
-    expect(() => planRole('fetch', config(), 'tavily', BARE)).toThrow(/cannot fetch/);
-  });
-});
 
 describe('cooldown reorders the chain without changing the base order', () => {
   const now = new Date('2026-08-06T00:00:00.000Z');
@@ -487,18 +260,6 @@ describe('cooldown reorders the chain without changing the base order', () => {
       'tavily',
       'exa',
     ]);
-  });
-
-  it('demotes a cooling firecrawl below the local floor on fetch', () => {
-    const keyedFetch = config({ engines: { firecrawl: { apiKey: 'f' } } });
-    const { chain } = planRole(
-      'fetch',
-      keyedFetch,
-      undefined,
-      WITH_AGY,
-      cooling({ firecrawl: FUTURE }),
-    );
-    expect(names(chain)).toEqual(['local', 'firecrawl']);
   });
 
   it('ignores cooldown entirely under a forced --engine', () => {
