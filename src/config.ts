@@ -609,6 +609,14 @@ export function migrateLegacyConfig(raw: ModsearchConfig & LegacyConfig): Modsea
   if (raw.mcp !== undefined) {
     config.mcp = raw.mcp;
   }
+  // 第三个实例，也是踩得最久的一个：`searxng` 这一段的 `embedded` 决定随包
+  // 实例开不开。它被吞掉时，`engineSettings` 里那句 `config.searxng?.embedded
+  // !== false` 会读成 undefined、进而**误判成开启**，于是 doctor 报 READY 而
+  // 真实搜索报「needs either baseURL or embedded: true」——诊断与行为互相
+  // 矛盾，而且只在用户显式关掉随包实例时出现。
+  if (raw.searxng !== undefined) {
+    config.searxng = raw.searxng;
+  }
   // 三宿主改造新增的两段。放在这里而不是各写一个 if，是因为这个函数的
   // 陷阱没有尽头：每加一个顶层段就要记得补一行，漏了不报错。清单放在
   // config-schema.ts 里，dsh 侧（手写 JS，够不到 TS 源码）通过

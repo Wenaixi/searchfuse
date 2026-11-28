@@ -961,6 +961,76 @@ describe('dsh settings card route', () => {
     });
   });
 
+  // 卡片上「SearXNG 运行方式」那个三态。它在前端被拆成 `searxngEmbedded`
+  // 一个布尔字段发出来（见 dsh/client.ts 的保存分支），所以这里按真实的
+  // 请求形态断言，而不是卡片上的标签。
+  it('stores each SearXNG mode as an explicit embedded flag', async () => {
+    await withConfig({ engine: '', engines: {} }, async (handler, file) => {
+      for (const [mode, expected] of [
+        [true, true],
+        [false, false],
+      ] as const) {
+        const { status } = await callRoute(handler, postOf({ searxngEmbedded: mode }));
+        expect(status).toBe(200);
+        const saved = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        // 必须落成字面布尔：删键会被读回「默认开启」，与「关闭」的意图相反。
+        expect(saved.searxng?.embedded).toBe(expected);
+      }
+    });
+  });
+
+  // 前端有一条「模式没变、只改了代理」的保存分支，它只发
+  // `searxngExternalProxy`。早先整个代理处理挂在外层
+  // `searxngExternalURL !== undefined` 之下，于是这条请求什么都不写、
+  // 非法代理也不会被拒——用户改了、界面显示改了、磁盘上没变。
+  it('stores a proxy submitted on its own, without a base URL alongside it', async () => {
+    await withConfig(
+      { engine: '', engines: { searxng: { baseURL: 'http://127.0.0.1:8888' } } },
+      async (handler, file) => {
+        const { status } = await callRoute(
+          handler,
+          postOf({ searxngExternalProxy: 'http://127.0.0.1:7891' }),
+        );
+        expect(status).toBe(200);
+        const saved = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        expect(saved.engines.searxng.baseURL).toBe('http://127.0.0.1:8888');
+        expect(saved.engines.searxng.proxy).toBe('http://127.0.0.1:7891');
+      },
+    );
+  });
+
+  it('rejects an invalid proxy submitted on its own', async () => {
+    await withConfig(
+      { engine: '', engines: { searxng: { baseURL: 'http://127.0.0.1:8888' } } },
+      async (handler, file) => {
+        const { status } = await callRoute(
+          handler,
+          postOf({ searxngExternalProxy: 'not-a-proxy' }),
+        );
+        expect(status).not.toBe(200);
+        // 被拒的请求不能留下任何改动。
+        const saved = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        expect(saved.engines.searxng.proxy).toBeUndefined();
+      },
+    );
+  });
+
+  it('clears the proxy when the card submits an empty field', async () => {
+    await withConfig(
+      {
+        engine: '',
+        engines: { searxng: { baseURL: 'http://127.0.0.1:8888', proxy: 'http://127.0.0.1:7891' } },
+      },
+      async (handler, file) => {
+        const { status } = await callRoute(handler, postOf({ searxngExternalProxy: '' }));
+        expect(status).toBe(200);
+        const saved = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        expect(saved.engines.searxng.baseURL).toBe('http://127.0.0.1:8888');
+        expect(saved.engines.searxng.proxy).toBeUndefined();
+      },
+    );
+  });
+
   it('stores only disabled engine overrides and removes them when re-enabled', async () => {
     await withConfig(
       {

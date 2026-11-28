@@ -17,6 +17,7 @@ import {
   renderEffectiveConfig,
   setConfigValue,
 } from './config.ts';
+import { searxngProvider } from './providers/searxng.ts';
 import { cleanupTempDirs, expectPosixMode, tempConfigPath, withTempHome } from './testing/helpers.ts';
 
 describe('config file', () => {
@@ -296,6 +297,43 @@ describe('config file', () => {
   it('omits the aggregate section when the file never had one', () => {
     const migrated = migrateLegacyConfig({});
     expect(migrated.aggregate).toBeUndefined();
+  });
+
+  // 同一个白名单陷阱的第三个实例（0.1.2 已发布版本里的真缺陷）：`searxng`
+  // 段没被搬运，于是 `engineSettings` 里那句 `config.searxng?.embedded !== false`
+  // 读成 undefined、误判成「开启」，doctor 报 READY 而真实搜索报
+  // 「needs either baseURL or embedded: true」——诊断与行为互相矛盾，且只在
+  // 用户显式关掉随包实例时出现。
+  it('carries the searxng section through migration', () => {
+    const migrated = migrateLegacyConfig({ searxng: { embedded: false } });
+    expect(migrated.searxng).toEqual({ embedded: false });
+  });
+
+  it('turns the bundled searxng instance off when the file says embedded: false', () => {
+    // 这条钉住的是「配置 → isAvailable」这条链，不是搬运本身：搬运丢了
+    // 会让 embedded 变成「未设」，而「未设」的语义是**默认开启**，正好与
+    // 用户显式关掉的意图相反。
+    const off = engineSettings(
+      'searxng',
+      migrateLegacyConfig({ searxng: { embedded: false } }),
+      {},
+    );
+    expect(off.embedded).toBeUndefined();
+    expect(searxngProvider.isAvailable(off, {}, 'search')).toBe(false);
+  });
+
+  it('keeps the bundled searxng instance on by default and when embedded: true', () => {
+    const dflt = engineSettings('searxng', migrateLegacyConfig({}), {});
+    expect(dflt.embedded).toBe(true);
+    expect(searxngProvider.isAvailable(dflt, {}, 'search')).toBe(true);
+
+    const on = engineSettings(
+      'searxng',
+      migrateLegacyConfig({ searxng: { embedded: true } }),
+      {},
+    );
+    expect(on.embedded).toBe(true);
+    expect(searxngProvider.isAvailable(on, {}, 'search')).toBe(true);
   });
 
   it('keeps a hand-written __proto__ entry as data, never as the prototype', () => {
