@@ -3,17 +3,15 @@ import { antigravityCliProvider } from './antigravity.ts';
 import { anysearchProvider } from './anysearch.ts';
 import { exaProvider } from './exa.ts';
 import { firecrawlProvider } from './firecrawl.ts';
-import { grokCliProvider } from './grok.ts';
-import { httpFetchProvider } from './httpFetch.ts';
 import { keenableProvider } from './keenable.ts';
 import { tavilyProvider } from './tavily.ts';
 import { youcomProvider } from './youcom.ts';
 import { searxngProvider } from './searxng.ts';
 
-export type RunMode = 'search' | 'fetch';
+export type RunMode = 'search';
 
-/** 证据来自哪里。`web` 是公开索引，`x` 是 X/Twitter。 */
-export type Source = 'web' | 'x';
+/** 证据来自哪里。只剩公开网页索引：X 语料随 x_search 一并移除。 */
+export type Source = 'web';
 
 export interface ProviderInvocation {
   command: string;
@@ -97,13 +95,6 @@ const ENGINES: Record<string, SearchEngine> = {
   anysearch: anysearchProvider,
   youcom: youcomProvider,
   searxng: searxngProvider,
-  'grok-cli': grokCliProvider,
-  grok: grokCliProvider,
-  // 内置直连抓取器，规范名是 `local`。`http` 和 `direct` 保留为别名，
-  // 让旧的命令行参数与配置仍能解析到它。
-  local: httpFetchProvider,
-  http: httpFetchProvider,
-  direct: httpFetchProvider,
 };
 
 /**
@@ -135,15 +126,7 @@ export const ROLE_PREFERENCE: Record<Role, string[]> = {
     'tavily',
     'exa',
   ],
-  // Firecrawl 会为 JS 重的页面起云端浏览器，默认免密钥（用
-  // firecrawl.keylessFetch 设 false 可退出）。agy 能抽取到指定焦点。
-  // local 无需任何配置、原样返回页面，所以除非用户主动禁用它，
-  // 它始终是兜底。
-  fetch: ['firecrawl', 'antigravity-cli', 'local'],
 };
-
-/** 永远不需要配置、作为页面抓取默认兜底的引擎。 */
-export const FETCH_FLOOR = 'local';
 
 export function resolveEngine(engineName: string): SearchEngine {
   const engine = findEngine(engineName);

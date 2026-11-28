@@ -31,9 +31,6 @@ interface SearxngResponse {
 }
 
 export async function executeSearxngSearch(options: EngineRequest): Promise<EngineOutput> {
-  if (options.mode === 'fetch') {
-    throw new Error('The searxng engine does not support page fetch (-u). It searches only.');
-  }
   if (!options.query) {
     throw new Error('Search mode requires a query.');
   }

@@ -92,26 +92,4 @@ describe('output-schema reference stays in step with RunSearchResult', () => {
     });
     expect(shapeOf(real)).toEqual(shapeOf(doc.search));
   }, 30_000);
-
-  itSpawn('fetch envelope matches a real run', async () => {
-    const bin = fakeEngine({
-      name: 'agy',
-      stdout: JSON.stringify({
-        status: 'SUCCESS',
-        structured_output: {
-          summary: 's',
-          content: 'c',
-          links: [{ text: 'l', url: 'https://e/y' }],
-          uncertainty: [],
-        },
-      }),
-    });
-    const real = await runSearch({
-      url: 'https://example.com/x',
-      config: { engine: 'antigravity-cli', engines: { 'antigravity-cli': { bin } } },
-      env: BARE,
-      timeoutMs: 20_000,
-    });
-    expect(shapeOf(real)).toEqual(shapeOf(doc.fetch));
-  }, 30_000);
 });

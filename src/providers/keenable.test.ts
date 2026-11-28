@@ -46,16 +46,6 @@ describe('keenable provider', () => {
     expect(engine.execute).toBeTypeOf('function');
   });
 
-  it('rejects fetch mode', async () => {
-    await expect(
-      executeKeenableSearch({
-        mode: 'fetch',
-        url: 'https://example.com',
-        timeoutMs: 1000,
-        settings: {},
-      }),
-    ).rejects.toThrow(/does not support page fetch/);
-  });
 
   it('calls the keyless endpoint with the app identifier when no key is set', async () => {
     const calls = mockFetchJson({ results: [] });

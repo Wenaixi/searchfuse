@@ -120,11 +120,6 @@ describe('searxng search', () => {
     await expect(executeSearxngSearch(request())).rejects.toThrow(/500/);
   });
 
-  it('refuses page fetch, which SearXNG cannot do', async () => {
-    await expect(executeSearxngSearch(request({ mode: 'fetch' }))).rejects.toThrow(
-      /does not support page fetch/,
-    );
-  });
 
   it('requires a query in search mode', async () => {
     await expect(executeSearxngSearch(request({ query: undefined }))).rejects.toThrow(/query/);

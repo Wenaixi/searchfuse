@@ -37,12 +37,12 @@ describe('config file', () => {
     const p = tempConfigPath();
     setConfigValue('engine', 'tavily', p);
     setConfigValue('tavily.apiKey', 'tvly-secret-123456', p);
-    setConfigValue('engines.grok-cli.bin', '/opt/grok', p);
+    setConfigValue('engines.antigravity-cli.bin', '/opt/agy', p);
 
     const config = loadConfigFile(p);
     expect(chosenEngine(config)).toBe('tavily');
     expect(config.engines?.tavily?.apiKey).toBe('tvly-secret-123456');
-    expect(config.engines?.['grok-cli']?.bin).toBe('/opt/grok');
+    expect(config.engines?.['antigravity-cli']?.bin).toBe('/opt/agy');
     expectPosixMode(p, 0o600);
   });
 
@@ -423,19 +423,6 @@ describe('config file', () => {
     expect(() => setConfigValue('allowPrivateNetwork', 'maybe', p)).toThrow('Use true or false');
   });
 
-  it('sets keyless Firecrawl fetch as an explicit boolean opt-in', () => {
-    const p = tempConfigPath();
-    setConfigValue('firecrawl.keylessFetch', 'true', p);
-    expect(loadConfigFile(p).engines?.firecrawl?.keylessFetch).toBe(true);
-    setConfigValue('firecrawl.keylessFetch', 'false', p);
-    const config = loadConfigFile(p);
-    expect(config.engines?.firecrawl?.keylessFetch).toBe(false);
-    expect(JSON.parse(renderEffectiveConfig(config, {})).engines.firecrawl.keylessFetch).toBe(
-      'false (file)',
-    );
-    expect(() => setConfigValue('firecrawl.keylessFetch', 'maybe', p)).toThrow('Use true or false');
-  });
-
   it('stores an engine enabled override as a boolean and rejects other values', () => {
     const p = tempConfigPath();
     setConfigValue('tavily.enabled', 'false', p);
@@ -582,15 +569,13 @@ describe('config file', () => {
     const rendered = renderEffectiveConfig(
       {
         engine: 'agy',
-        engines: { agy: { bin: '/opt/agy' }, grok: { bin: '/opt/grok' }, direct: { model: 'm' } },
+        engines: { agy: { bin: '/opt/agy' }, tavily: { apiKey: 'k' } },
       },
       {} as NodeJS.ProcessEnv,
     );
     const parsed = JSON.parse(rendered);
-    expect(Object.keys(parsed.engines).sort()).toEqual(['antigravity-cli', 'grok-cli', 'local']);
+    expect(Object.keys(parsed.engines).sort()).toEqual(['antigravity-cli', 'tavily']);
     expect(parsed.engines['antigravity-cli'].bin).toBe('/opt/agy (file)');
-    expect(parsed.engines['grok-cli'].bin).toBe('/opt/grok (file)');
-    expect(parsed.engines.local.model).toBe('m (file)');
     expect(parsed.engine).toBe('agy (file)');
   });
 });

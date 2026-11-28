@@ -125,17 +125,12 @@ hostWindow.__ModuleLoader__.load({
       'anysearch',
       'youcom',
       'searxng',
-      'grok-cli',
-      'local',
     ];
 
     // 既不需要密钥、也不需要注册就能搜索的引擎。
     var KEYLESS_ENGINES = ['firecrawl', 'keenable', 'anysearch', 'youcom', 'searxng'];
 
-    // 故障转移链是一排搜索引擎，所以取页器不在其中。`local` 只读取交给它
-    // 的一个 URL，本身不做任何搜索；在这一排里给它一个勾选框，只会招来一个
-    // 不改变任何搜索的决定。
-    var CHAIN_ENGINES = ENGINES.filter((name) => name !== 'local');
+    var CHAIN_ENGINES = ENGINES;
 
     // 插件页按 npm 包名把配置分派给对应的 bundle。
     var PACKAGE_NAME = '@wenaixi/searchfuse';
@@ -712,8 +707,6 @@ hostWindow.__ModuleLoader__.load({
       var known: string[] = [];
       var rest: string[] = [];
       ENGINES.forEach((name) => {
-        // `local` 只抓取交给它的一个 URL，不参与搜索排序，所以不出现在这里。
-        if (name === 'local') return;
         if (rank[name] !== undefined) known.push(name);
         else rest.push(name);
       });
@@ -1149,16 +1142,8 @@ hostWindow.__ModuleLoader__.load({
 
     /**
      * 偏好列表提供的引擎。`local` 不在其中：它只抓取交给它的一个 URL，
-     * 把它固定成搜索引擎，固定的是一个什么也搜不到的东西。
-     *
-     * 只要配置文件里还写着它，它就继续留在列表里，因为下拉框必须显示出
-     * 实际配置的内容。把这一项去掉，别的引擎就会看似偏好地停在框里，
-     * 那便是卡片对它正在编辑的文件撒谎。
      */
-    function preferable(summary: EngineSummary, draft: CardDraft): string[] {
-      if (summary.engine === 'local' || draft.engine === 'local') {
-        return ENGINES;
-      }
+    function preferable(_summary: EngineSummary, _draft: CardDraft): string[] {
       return CHAIN_ENGINES;
     }
 
@@ -2329,7 +2314,7 @@ hostWindow.__ModuleLoader__.load({
               }
               // CLI 引擎的登录状态由 doctor 给出（readiness 里的 ready），
               // 与「本机能不能跑」是同一个探测结果，所以不再单独问一次。
-              if (name === 'grok-cli' || name === 'antigravity-cli') {
+              if (name === 'antigravity-cli') {
                 badges.push(
                   isReady === true
                     ? h('span', { key: 'b-login', className: 'sf-badge' }, t.badgeLoggedIn)
@@ -2337,12 +2322,6 @@ hostWindow.__ModuleLoader__.load({
                       ? h('span', { key: 'b-logout', className: 'sf-badge sf-badge-muted' }, t.badgeLoggedOut)
                       : null,
                 );
-              }
-              // grok-cli 只能搜 X，不能搜网页。这不是一句可有可无的补充：
-              // 用户把它拖到第一位、期望它回答一般问题时，这条徽章正是
-              // 那个「为什么答案不对」的答案。
-              if (name === 'grok-cli') {
-                badges.push(h('span', { key: 'b-social', className: 'sf-badge' }, t.socialOnly));
               }
               if (isReady === false) {
                 badges.push(
@@ -2451,13 +2430,11 @@ hostWindow.__ModuleLoader__.load({
                       : h(
                           'p',
                           { key: 'keyless-' + name, className: 'sf-hint' },
-                          name === 'local'
-                            ? t.localNote
-                            : name === 'youcom'
-                              ? t.youcomNote
-                              : name === 'antigravity-cli' || name === 'grok-cli'
-                                ? t.cliNote
-                                : t.keylessTier,
+                          name === 'youcom'
+                            ? t.youcomNote
+                            : name === 'antigravity-cli'
+                              ? t.cliNote
+                              : t.keylessTier,
                         ),
                     // 未就绪时把 doctor 现成的原因与修法直接摆出来，
                     // 这是把技术设置页变「人性化」性价比最高的一步。

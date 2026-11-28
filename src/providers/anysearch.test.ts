@@ -78,16 +78,6 @@ describe('anysearch provider', () => {
     expect(engine.execute).toBeTypeOf('function');
   });
 
-  it('rejects fetch mode', async () => {
-    await expect(
-      executeAnySearch({
-        mode: 'fetch',
-        url: 'https://example.com',
-        timeoutMs: 1000,
-        settings: {},
-      }),
-    ).rejects.toThrow(/does not support page fetch/);
-  });
 
   it('calls the search endpoint with no auth header when no key is set', async () => {
     const calls = mockFetch(relevantResults());

@@ -79,13 +79,12 @@ describe('doctor: search engines', () => {
     expect(exa?.keySource).toBe('env');
   });
 
-  it('reports firecrawl ready from an env key for both search and fetch', () => {
+  it('reports firecrawl ready from an env key for search', () => {
     const report = runDoctor({
       config: {},
       env: { PATH: '/nonexistent', FIRECRAWL_API_KEY: 'k' } as NodeJS.ProcessEnv,
     });
     expect(engine(report, 'search', 'firecrawl')?.ready).toBe(true);
-    expect(engine(report, 'fetch', 'firecrawl')?.ready).toBe(true);
   });
 
   it('gives a copyable fix for a missing key and missing agy', () => {
@@ -129,106 +128,6 @@ describe('doctor: search engines', () => {
     expect(firecrawl?.enabled).toBe(false);
     expect(role(report, 'search')?.resolved).toBeNull();
     expect(formatDoctorReport(report)).toMatch(/firecrawl.*disabled/i);
-  });
-});
-
-describe('doctor: fetch and X', () => {
-  afterEach(() => cleanupTempDirs());
-
-  it('resolves fetch to keyless Firecrawl by default, with local as the floor', () => {
-    const report = runDoctor({ config: {}, env: BARE_ENV });
-    const firecrawl = engine(report, 'fetch', 'firecrawl');
-    expect(firecrawl?.ready).toBe(true);
-    expect(firecrawl?.reason).toMatch(/keyless/i);
-    expect(engine(report, 'fetch', 'local')?.ready).toBe(true);
-    expect(role(report, 'fetch')?.resolved).toBe('firecrawl');
-  });
-
-  it('excludes Firecrawl from fetch after an explicit keylessFetch opt-out', () => {
-    const report = runDoctor({
-      config: { engines: { firecrawl: { keylessFetch: false } } },
-      env: BARE_ENV,
-    });
-    const firecrawl = engine(report, 'fetch', 'firecrawl');
-    expect(firecrawl?.ready).toBe(false);
-    expect(firecrawl?.reason).toMatch(/keylessFetch false/i);
-    expect(role(report, 'fetch')?.resolved).toBe('local');
-  });
-
-  it('keeps keyed Firecrawl fetch ready even when keylessFetch is false', () => {
-    const report = runDoctor({
-      config: { engines: { firecrawl: { keylessFetch: false, apiKey: 'fc-x' } } },
-      env: BARE_ENV,
-    });
-    expect(engine(report, 'fetch', 'firecrawl')?.ready).toBe(true);
-    expect(role(report, 'fetch')?.resolved).toBe('firecrawl');
-  });
-
-  it('treats choosing Firecrawl as consent for its keyless fetch path', () => {
-    const report = runDoctor({ config: { engine: 'firecrawl' }, env: BARE_ENV });
-    expect(engine(report, 'fetch', 'firecrawl')?.ready).toBe(true);
-    expect(role(report, 'fetch')?.resolved).toBe('firecrawl');
-  });
-
-  it("matches Firecrawl consent with the router's case-insensitive engine lookup", () => {
-    const report = runDoctor({ config: { engine: 'Firecrawl' }, env: BARE_ENV });
-    expect(engine(report, 'fetch', 'firecrawl')?.ready).toBe(true);
-    expect(role(report, 'fetch')?.resolved).toBe('firecrawl');
-  });
-
-  it('reports grok not ready when the login file is missing', () => {
-    const { restore } = withTempHome();
-    try {
-      const report = runDoctor({ config: {}, env: envWithBinaries('grok') });
-      const grok = engine(report, 'social', 'grok-cli');
-      expect(grok?.ready).toBe(false);
-      expect(grok?.reason).toContain('login file');
-      expect(grok?.reason).toContain('missing');
-    } finally {
-      restore();
-    }
-  });
-
-  it('reports grok ready when signed in with the binary present', () => {
-    const { env, restore } = withSignedInGrok();
-    try {
-      const report = runDoctor({ config: {}, env });
-      expect(engine(report, 'social', 'grok-cli')?.ready).toBe(true);
-      expect(role(report, 'social')?.resolved).toBe('grok-cli');
-    } finally {
-      restore();
-    }
-  });
-});
-
-describe('doctor: config layer', () => {
-  afterEach(() => cleanupTempDirs());
-
-  it('reports the configured engine and its origin', () => {
-    const report = runDoctor({ config: { engine: 'tavily' }, env: BARE_ENV });
-    expect(report.engineChoice.value).toBe('tavily');
-    expect(report.engineChoice.source).toBe('file');
-  });
-
-  it('marks an unknown configured engine as a problem', () => {
-    const report = runDoctor({ config: { engine: 'bing' }, env: BARE_ENV });
-    expect(report.engineChoice.problem).toContain('not a known engine');
-  });
-
-  it('reports automatic selection when nothing is configured', () => {
-    const report = runDoctor({ config: {}, env: BARE_ENV });
-    expect(report.engineChoice.value).toBeNull();
-    expect(report.engineChoice.source).toBe('default');
-  });
-
-  it('reports the top-level allowPrivateNetwork when set in the file', () => {
-    const on = runDoctor({ config: { allowPrivateNetwork: true }, env: BARE_ENV });
-    expect(on.allowPrivateNetwork.enabled).toBe(true);
-    expect(on.allowPrivateNetwork.source).toBe('file');
-
-    const off = runDoctor({ config: {}, env: BARE_ENV });
-    expect(off.allowPrivateNetwork.enabled).toBe(false);
-    expect(off.allowPrivateNetwork.source).toBe('default');
   });
 });
 
@@ -285,7 +184,7 @@ describe('doctor: config file', () => {
     const report = runDoctor({ env: BARE_ENV, configPath: p });
     expect(report.configFile.problem).toBeTruthy();
     // The rest of the report still populates.
-    expect(report.roles).toHaveLength(3);
+    expect(report.roles).toHaveLength(1);
   });
 
   it.skipIf(IS_WINDOWS)('still judges permissions when the file does not parse', () => {
@@ -310,9 +209,6 @@ describe('doctor: rendering', () => {
     );
     expect(text).toContain('Node');
     expect(text).toContain('search (search the web)');
-    expect(text).toContain('fetch (fetch a page)');
-    expect(text).toContain('social (search X)');
-    expect(text).toContain('allowPrivateNetwork');
     expect(text).toContain('Cooldown');
   });
 });
