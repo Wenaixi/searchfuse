@@ -1810,25 +1810,32 @@ function applyCardSettings(patch: Bag): void {
   // 外部实例地址与代理。空串表示清掉（回到官方端点 / 跟随环境）。
   // 它与 searxngEmbedded 共同表达「用哪一个实例」：地址非空则外部优先，
   // 否则看随包开关。
-  if (patch?.searxngExternalURL !== undefined) {
+  //
+  // **两个字段各自独立判定。** 早先整段挂在 `searxngExternalURL !== undefined`
+  // 之下，于是前端「模式没变、只改了代理」那条请求（client.ts 里只发
+  // searxngExternalProxy 的那一分支）整段被跳过：合法代理写不进配置，非法
+  // 代理也不会被拒——用户改了、界面上看着改了、实际什么都没发生。
+  if (patch?.searxngExternalURL !== undefined || patch?.searxngExternalProxy !== undefined) {
     if (config.engines !== undefined && !isPlainObject(config.engines)) {
       throw new Error('the "engines" section of the config file is not an object');
     }
     config.engines = { ...(isPlainObject(config.engines) ? config.engines : {}) };
     var searxngEngineEntry =
       isPlainObject(config.engines.searxng) ? { ...config.engines.searxng } : {};
-    var externalURL = typeof patch.searxngExternalURL === 'string'
-      ? patch.searxngExternalURL.trim()
-      : '';
-    if (externalURL === '') {
-      delete searxngEngineEntry.baseURL;
-    } else {
-      if (!/^https?:\/\//i.test(externalURL)) {
-        throw new Error(`invalid SearXNG base URL: ${externalURL}. Use a full http(s) URL`);
+    if (patch?.searxngExternalURL !== undefined) {
+      var externalURL = typeof patch.searxngExternalURL === 'string'
+        ? patch.searxngExternalURL.trim()
+        : '';
+      if (externalURL === '') {
+        delete searxngEngineEntry.baseURL;
+      } else {
+        if (!/^https?:\/\//i.test(externalURL)) {
+          throw new Error(`invalid SearXNG base URL: ${externalURL}. Use a full http(s) URL`);
+        }
+        searxngEngineEntry.baseURL = externalURL;
       }
-      searxngEngineEntry.baseURL = externalURL;
     }
-    if (patch.searxngExternalProxy !== undefined) {
+    if (patch?.searxngExternalProxy !== undefined) {
       var externalProxy = typeof patch.searxngExternalProxy === 'string'
         ? patch.searxngExternalProxy.trim()
         : '';
