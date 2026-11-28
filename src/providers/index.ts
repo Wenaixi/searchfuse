@@ -140,9 +140,6 @@ export const ROLE_PREFERENCE: Record<Role, string[]> = {
   // local 无需任何配置、原样返回页面，所以除非用户主动禁用它，
   // 它始终是兜底。
   fetch: ['firecrawl', 'antigravity-cli', 'local'],
-  // 只有 xAI 能看见 X 内部。保留在此：这条链只有一个成员，
-  // 而 x_search 只在用户主动要求时才注册。
-  social: ['grok-cli'],
 };
 
 /** 永远不需要配置、作为页面抓取默认兜底的引擎。 */
