@@ -1712,3 +1712,25 @@ describe('dsh plugin config switches', () => {
     expect(providers).toHaveLength(1);
   });
 });
+
+describe('dsh plugin cancellation semantics', () => {
+  it('treats an already-aborted signal as a cancellation, not an unreachable service', async () => {
+    // 不启动任何 stub 服务：让路径必然走「连不上 → 尝试唤醒」那条分支。
+    // 传一个已经 abort 的 signal，旧实现会把它吞成 undefined，最终抛出
+    // 「service is not reachable」，把用户主动取消伪装成基础设施故障。
+    const { providers } = await load({ servePort: 59_999 });
+    const controller = new AbortController();
+    controller.abort();
+    let message = '';
+    try {
+      await providers[0].search({ query: 'anything' }, controller.signal);
+    } catch (error) {
+      message = (error as Error).message ?? '';
+    }
+    // 取消路径的核心契约是「不要伪装成基础设施故障」。错误消息的具体措辞
+    // 取决于 Node 的 AbortError（"this operation was aborted"）或我们自己的
+    // "cancelled"，两者都算正确；关键是绝不能出现 not reachable。
+    expect(message).not.toContain('not reachable');
+    expect(message.toLowerCase()).toMatch(/abort|cancel/);
+  });
+});

@@ -797,9 +797,21 @@ async function tryServe(args: string[], signal?: AbortSignal): Promise<string | 
     if (error instanceof Error && error.message.startsWith(SERVE_FAILURE_PREFIX)) {
       throw error;
     }
+    // 取消不是故障。宿主的 exec.signal 被触发（用户中断这一轮）时，fetch
+    // 抛的是 AbortError；若和「连接被拒」一样吞成 undefined，上层会继续走
+    // wakeServe → 最终抛「service is not reachable」，把用户主动取消伪装成
+    // 基础设施问题。这里单独识别并原样上抛，让上层能区分两者。
+    if (isAbortLike(error, signal)) throw error;
     // 连接被拒或超时：交给上层决定下一步。
   }
   return undefined;
+}
+
+/** 判断一个错误是否来自「调用方主动取消」，而不是真的连不上。 */
+function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted === true) return true;
+  const name = (error as { name?: unknown } | null)?.name;
+  return name === 'AbortError' || name === 'TimeoutError';
 }
 
 /** 一句前缀，用来把「服务端的业务错误」与「连不上」区分开。 */
@@ -870,10 +882,20 @@ async function fetchOrSpawn(args: string[], signal?: AbortSignal): Promise<strin
   const first = await tryServe(args, signal);
   if (first !== undefined) return first;
 
+  // 取消是用户意图，不是基础设施故障：直接让取消传播出去，不再尝试唤醒
+  // 服务、也不要抛出那句「not reachable」（那会把用户引向一次并无问题的排查）。
+  if (signal?.aborted === true) {
+    throw new Error('searchfuse search cancelled');
+  }
+
   const woke = await wakeServe(signal);
   if (woke.woke) {
     const second = await tryServe(args, signal);
     if (second !== undefined) return second;
+    // tryServe 在取消时已抛错；能走到这里说明没有取消，重新确认一次纯属防御。
+    if ((signal as AbortSignal | undefined)?.aborted === true) {
+      throw new Error('searchfuse search cancelled');
+    }
   }
 
   // **构建缺失是可行动的，不能降级成一句「去跑 doctor」。**
