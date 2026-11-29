@@ -66,9 +66,33 @@ function looksLikeOption(word: string): boolean {
   if (word.startsWith('--')) {
     return true;
   }
-  // 单个破折号加一个字母：`-q`、`-e`、`-s`、`-m`、`-u`、`-o`。
+  // 单个破折号加一个字母：`-q`、`-e`、`-m`、`-o`。
   // 只认这种形状，才不会把 `-1` 这类负数或 `-` 本身当成选项。
   return /^-[A-Za-z]$/.test(word);
+}
+
+/**
+ * 抓页与 X 搜索移除后，这些选项已经没有实现。**必须显式拒绝**，不能静默
+ * 忽略：静默忽略是最坏的形态——参数看着给了，行为按默认来，于是调用方
+ * 以为「我要的语料库生效了」，实际拿到的是默认 web 搜索，而没有任何人
+ * 知道。三宿主的残留参数正是靠这条拒绝被暴露出来的。
+ */
+const REMOVED_OPTIONS: Record<string, string> = {
+  '--url': 'page fetch was removed; searchfuse only does web search',
+  '-u': 'page fetch was removed; searchfuse only does web search',
+  '--source': 'X search was removed; searchfuse only does web search',
+  '-s': 'X search was removed; searchfuse only does web search',
+  '--allow-private-network': 'SSRF protection was removed along with page fetch',
+};
+
+/** 命中已移除的选项就退 2，并说明该能力已不存在。 */
+function rejectRemovedOptions(args: string[]): void {
+  for (const arg of args) {
+    const reason = REMOVED_OPTIONS[arg];
+    if (reason !== undefined) {
+      fail(`${arg} is no longer supported: ${reason}`);
+    }
+  }
 }
 
 /** 解析成整数；给了但不成整数就报错，而不是静默回落默认值。 */
@@ -86,6 +110,10 @@ function takeNumber(args: string[], ...names: string[]): number | undefined {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+
+  // 已移除的选项先挡掉：它们不是「参数错误」的一种，而是「能力已不存在」。
+  // 放在最前面，这样 `--url x -q y` 不会先被当成一次正常搜索。
+  rejectRemovedOptions(args);
 
   // 判定放在这里而不是靠 runSearch 内部，是因为「参数缺失」要退 2，
   // 而 runSearch 的失败会退 1——调用方按退出码区分「重试」与「别重试」。

@@ -1,14 +1,14 @@
 // kernel 的入口契约。
 //
-// 为什么这一组必须先于任何宿主级验证存在：kernel 是三宿主共用的子进程
-// 入口，Claude 与 omp 两边的 `read_page` 都只传 `--url`。入口校验一旦
-// 要求非空 `--query`，那两处的 read_page 就「注册成功、调用必败」，而
-// 报错还指向参数问题，看起来像是调用方写错了，不像是入口不支持。
+// kernel 是四种形态（CLI / dsh / Claude Code / omp）共用的子进程入口。
+// 抓页与 X 搜索移除后，这份契约的**重心从「接受什么」变成「必须拒绝
+// 什么」**：一个已被删掉的能力，如果参数还能被静默吃掉，调用方就会以为
+// 它生效了，而行为早已按默认走。所以下面每一条既测「现存参数可用」，
+// 也测「已删参数被明确拒绝」。
 //
-// 判定方式：跑真实的 `dist/kernel.js` 子进程，只看**退出码**。
+// 判定方式：跑真实的 `dist/kernel.js` 子进程，只看**退出码**与措辞。
 // 0 = 有结果，1 = 引擎失败（说明参数已通过），2 = 参数错误。
-// 刻意用一个必然被引擎拒绝的私网地址，这样断言不依赖外网、不花额度、
-// 也不会因为某天某个引擎挂了而变成假红。
+// 刻意用一个必然被引擎拒绝的私网地址，这样断言不依赖外网、不花额度。
 
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -43,17 +43,53 @@ describe('kernel 的入口契约', () => {
     expect(fs.existsSync(kernel)).toBe(true);
   });
 
-  it('两个参数全缺时退 2，并点名两个选项', () => {
+  it('两个参数全缺时退 2，并只点名 --query', () => {
     const { code, output } = runKernel([]);
     expect(code).toBe(2);
-    expect(output).toMatch(/--query|--url/);
+    // `--url` 已随抓页移除，提示里不该再出现它，否则调用方会以为还有那条路。
+    expect(output).toMatch(/--query|-q/);
+    expect(output).not.toMatch(/--url/);
   }, SPAWN_TIMEOUT);
 
-  it('只给 --url 就进入抓页路径，不再要求 --query', () => {
-    // 私网地址会被引擎拒绝，所以期望退 1（引擎层失败）而不是 2（参数错误）。
-    // 这一条就是 read_page 在 Claude/omp 两侧能不能活的分界线。
-    const { code } = runKernel(['--url', 'http://127.0.0.1:9/nope', '--timeout', '3000']);
-    expect(code).toBe(1);
+  // 下面四条是本次收窄的**正向守护**：已删的能力必须被明确拒绝，而不是
+  // 被静默吃掉。缺了它们，有人把 `--url` 悄悄加回来时全套测试仍是绿的。
+  it('--url 被明确拒绝，退 2 并说明抓页已移除', () => {
+    const { code, output } = runKernel(['--url', 'http://127.0.0.1:9/nope', '--timeout', '3000']);
+    expect(code).toBe(2);
+    expect(output).toMatch(/--url is no longer supported/);
+    expect(output).toMatch(/page fetch was removed/);
+  }, 30_000);
+
+  it('-u 同样被拒绝，与 --url 判据一致', () => {
+    const { code, output } = runKernel(['-u', 'http://127.0.0.1:9/nope', '--timeout', '3000']);
+    expect(code).toBe(2);
+    expect(output).toMatch(/-u is no longer supported/);
+  }, 30_000);
+
+  it('--source 与 -s 被明确拒绝，不再静默忽略', () => {
+    // 这条替换掉早先那条「两种写法结论相同」的假绿：两侧都被忽略时，
+    // `short.code === long.code` 恒成立，等于什么都没守护。
+    for (const flag of ['--source', '-s']) {
+      const { code, output } = runKernel(['-q', 'x', flag, 'web', '--timeout', '3000']);
+      expect(code).toBe(2);
+      expect(output).toMatch(/is no longer supported/);
+      expect(output).toMatch(/X search was removed/);
+    }
+  }, 30_000);
+
+  it('--url 与 -q 同时给时也被拒绝，不会退化成一次正常搜索', () => {
+    // 早先这条期望退 1（走抓页再被私网拦下）。现在正确行为是退 2：
+    // 参数阶段就该拒绝，绝不能拿 `-q` 悄悄去搜并退出 0。
+    const { code, output } = runKernel([
+      '--url',
+      'http://127.0.0.1:9/nope',
+      '-q',
+      'anything',
+      '--timeout',
+      '3000',
+    ]);
+    expect(code).toBe(2);
+    expect(output).toMatch(/--url is no longer supported/);
   }, 30_000);
 
   it('只给 -q 就放行，不被入口拦下', () => {
@@ -84,14 +120,6 @@ describe('kernel 的入口契约', () => {
     expect(ms).toBeLessThan(6000);
   }, 30_000);
 
-  it('短选项 -u 与 --url 等价，否则 dsh 的 read_page 一律退 2', () => {
-    // dsh 侧的 read_page 传的正是 `-u`。早先这里只认 `--url`，于是
-    // `-u <url>` 被判成「什么也没给」，退 2 —— 工具注册成功、调用必败。
-    // 期望退 1（引擎层失败，说明参数已通过），与 `--url` 那条同判据。
-    const { code } = runKernel(['-u', 'http://127.0.0.1:9/nope', '--timeout', '3000']);
-    expect(code).toBe(1);
-  }, 30_000);
-
   it('选项缺值时不当成「值是一个选项」，也不静默去搜', () => {
     // `--engine -q x` 里的 `-q` 是选项、不是引擎名。早先的判断只拦 `--`
     // 开头的词，`-q` 会被当成引擎名 → 报错；而更早的版本干脆整个跳过。
@@ -100,37 +128,6 @@ describe('kernel 的入口契约', () => {
     // 要么明确报缺值，要么报未知引擎 —— 但绝不能把 `--timeout` 当引擎名。
     expect(output).not.toMatch(/engine: *--timeout/);
     expect(output).not.toMatch(/--timeout: *Unknown engine/);
-  }, 30_000);
-
-  it('短选项 -s 与 --source 等价：用有效引擎时才看得见差异', () => {
-    // 这条早先写成 `-s x -e __no-such-engine__`，于是 `-s` 被忽略后错误照样
-    // 由 `-e` 抛出，两条路输出逐字节相同 —— 是个假绿。要看见 `-s` 的作用，
-    // 必须让引擎有效、让「搜哪个语料」决定结果：X 语料在本机不可达（没有
-    // Grok 登录态），会给出 unavailable + 明确的 warnings；web 则正常搜索。
-    const short = runKernel(['-q', 'x', '-s', 'x', '--timeout', '3000']);
-    const long = runKernel(['-q', 'x', '--source', 'x', '--timeout', '3000']);
-    // 两种写法必须得到同样的一类结论（要么都退 1，要么都退 0），
-    // 而不是一个去搜 X、另一个去搜 web。
-    expect(short.code).toBe(long.code);
-    expect(short.output).not.toMatch(/nothing to do/);
-    expect(long.output).not.toMatch(/nothing to do/);
-  }, 60_000);
-
-  it('--url 与 -q 同时给时按抓页处理，-q 当关注点', () => {
-    // 引擎全失败时 kernel 只往 stderr 写原因、stdout 为空（这是既有契约），
-    // 所以判据只能是 stderr 的措辞：抓页失败会点名 fetch 那条链路，
-    // 搜索失败会点名 web source。拿 -q 去搜的坏版本会走后者。
-    const { code, output } = runKernel([
-      '--url',
-      'http://127.0.0.1:9/nope',
-      '-q',
-      'anything',
-      '--timeout',
-      '3000',
-    ]);
-    expect(code).toBe(1);
-    // 私网拦截只会出现在抓页分支上，搜索分支不会报这个。
-    expect(output).toMatch(/private|reserved|127\.0\.0\.1/);
   }, 30_000);
 
   it('非正的数值参数仍然退 2', () => {
