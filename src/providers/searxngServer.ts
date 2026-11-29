@@ -52,6 +52,9 @@ function signatureOf(config: SearxngConfig | undefined): string {
  * 没有热重载。复用旧实例会让用户改完代理却毫无效果，那种静默失效比
  * 多花两秒重启糟糕得多。
  */
+/** 正在启动中的实例：并发首次调用共用同一份，而不是各起一个。 */
+let pending: { signature: string; promise: Promise<SearxngServer> } | undefined;
+
 export async function acquireSearxngServer(config?: SearxngConfig): Promise<SearxngServer> {
   const signature = signatureOf(config);
 
@@ -69,6 +72,15 @@ export async function acquireSearxngServer(config?: SearxngConfig): Promise<Sear
     await disposeSearxngServer();
   }
 
+  // **并发首次调用不能各起一个。** `startServer` 冷启动要 2-3 秒，
+  // 而 `serve` 的 `/v1/search` 是并发处理的（直接 void search(...)，无队列）。
+  // 两个请求同时首次触发时，都会看到 `current === undefined`，于是各起一个
+  // 实例：双解包（约 22 MiB × 2）、双占端口，泄漏的那份要等进程退出才消失。
+  // 复用同一份 in-flight promise。
+  if (pending !== undefined && pending.signature === signature) {
+    return pending.promise;
+  }
+
   // 平台没有预编译二进制时，startServer 会抛错。把上一次的失败原因
   // 直接交出去，省掉每次搜索重新等一次启动超时。
   if (lastFailure !== undefined && current === undefined) {
@@ -78,37 +90,51 @@ export async function acquireSearxngServer(config?: SearxngConfig): Promise<Sear
     }
   }
 
-  let server: SearxngServer;
-  let tempDir: string | undefined;
-  try {
-    const yml = renderSettingsYml(config);
-    let settingsPath: string | undefined;
-    if (yml !== undefined) {
-      tempDir = await mkdtemp(join(tmpdir(), 'searchfuse-searxng-'));
-      settingsPath = join(tempDir, 'settings.yml');
-      await writeFile(settingsPath, yml, 'utf8');
+  const starting = (async (): Promise<SearxngServer> => {
+    let server: SearxngServer;
+    let tempDir: string | undefined;
+    try {
+      const yml = renderSettingsYml(config);
+      let settingsPath: string | undefined;
+      if (yml !== undefined) {
+        tempDir = await mkdtemp(join(tmpdir(), 'searchfuse-searxng-'));
+        settingsPath = join(tempDir, 'settings.yml');
+        await writeFile(settingsPath, yml, 'utf8');
+      }
+      server = await startServer({
+        timeoutMs: START_TIMEOUT_MS,
+        ...(settingsPath !== undefined ? { settingsPath } : {}),
+      });
+    } catch (error) {
+      if (tempDir !== undefined) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      lastFailure = message;
+      lastFailureSignature = signature;
+      throw new Error(message);
     }
-    server = await startServer({
-      timeoutMs: START_TIMEOUT_MS,
-      ...(settingsPath !== undefined ? { settingsPath } : {}),
-    });
-  } catch (error) {
-    if (tempDir !== undefined) {
-      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-    }
-    const message = error instanceof Error ? error.message : String(error);
-    lastFailure = message;
-    lastFailureSignature = signature;
-    throw new Error(message);
-  }
 
-  const timer = setTimeout(() => {
-    void disposeSearxngServer();
-  }, IDLE_DISPOSE_MS);
-  timer.unref();
+    // **成功后清掉失败缓存。** 早先只在失败时写、从不复位，于是「配置 A
+    // 启动失败 → 改成 B 成功 → 再改回 A」会直接复用那条旧失败消息，连
+    // 重试一次的机会都没有。
+    lastFailure = undefined;
+    lastFailureSignature = undefined;
 
-  current = { server, timer, signature, ...(tempDir !== undefined ? { tempDir } : {}) };
-  return server;
+    const timer = setTimeout(() => {
+      void disposeSearxngServer();
+    }, IDLE_DISPOSE_MS);
+    timer.unref();
+
+    current = { server, timer, signature, ...(tempDir !== undefined ? { tempDir } : {}) };
+    return server;
+  })().finally(() => {
+    // 无论成败都要清掉占位，否则一句失败会永久挡住后续调用。
+    if (pending !== undefined && pending.signature === signature) pending = undefined;
+  });
+
+  pending = { signature, promise: starting };
+  return starting;
 }
 
 /** 关掉当前实例。幂等：没有实例时什么都不做。 */
@@ -120,7 +146,10 @@ export async function disposeSearxngServer(): Promise<void> {
   try {
     await managed.server.stop();
   } catch {
-    // 关不掉就算了：它自己会随本进程退出而被清理（包里挂了 exit 钩子）。
+    // 关不掉就算了。**注意：`@searxng-js/searxng` 自己没有挂 exit 钩子**
+    // （早先这里的注释写反了），所以正常退出时未 stop 的子进程会残留。
+    // 真正兜住它的是下面 `registerSearxngCleanup` 那几条信号处理器——但它们
+    // 本身也有局限（异步 dispose 在 exit 事件里跑不完）。
   }
   if (managed.tempDir !== undefined) {
     await rm(managed.tempDir, { recursive: true, force: true }).catch(() => undefined);
