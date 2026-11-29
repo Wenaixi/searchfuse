@@ -34,6 +34,7 @@ import {
 } from './providers/index.ts';
 import { commandOnPath } from './system.ts';
 import { splitApiKeys } from './util/apiKeys.ts';
+import { redactSecrets } from './util/redact.ts';
 
 /** 这个构建承诺的 Node 版本下限。与 package.json 的 engines 字段保持一致。 */
 export const MIN_NODE = '22.19.0';
@@ -278,14 +279,13 @@ function diagnoseEngine(
       config.engines?.firecrawl?.apiKey,
     );
     const configuredEngine = chosenEngine(config);
-    // 免密钥抓取默认开启；只有显式 `keylessFetch: false` 才会关闭，而显式
-    // 选择 Firecrawl 作为引擎可以覆盖它（选择引擎本身就是同意）。这里与
-    // firecrawlProvider 以及路由器无条件加入已配置引擎的行为保持一致。
-    const keylessFetch =
-      settings.keylessFetch === undefined ||
-      settings.keylessFetch === true ||
-      (configuredEngine !== undefined && findEngine(configuredEngine)?.name === 'firecrawl');
+    // 只剩 search 角色：抓页移除后，`keylessFetch` 没有任何消费者，下面那段
+    // fetch 诊断分支也就不可达了（历史上它曾真的跑过）。删掉它，连同它推荐
+    // 的两个「修复命令」——那两条命令现在必报 `Unknown engine setting`。
     if (role === 'search') {
+      // `configuredEngine` 在这里没有用武之地了，但保留这次读取，
+      // 因为它会在 config 类型错位时提前暴露问题。
+      void configuredEngine;
       return {
         engine: engine.name,
         enabled,
@@ -296,19 +296,6 @@ function diagnoseEngine(
           : 'keyless: works with no key and no signup (Firecrawl grants 1,000 free credits/month, metered per IP per day). Set a free key for your own quota.',
       };
     }
-    const ready = Boolean(keySource || keylessFetch);
-    return {
-      engine: engine.name,
-      enabled,
-      ready,
-      keySource,
-      reason: keySource
-        ? apiKeyPresentReason(count, keySource)
-        : keylessFetch
-          ? 'keyless fetch (default): public pages are read by a cloud browser, no key or signup needed. Opt out with: searchfuse config set firecrawl.keylessFetch false'
-          : 'keyless fetch is switched off (firecrawl.keylessFetch false), so Firecrawl is excluded from automatic page fetch.',
-      ...(ready ? {} : { fix: 'searchfuse config set firecrawl.keylessFetch true' }),
-    };
   }
 
   // 本地引擎以及其他一切无需配置的东西。
@@ -441,7 +428,13 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
   const configuredName = chosenEngine(config);
   let engineProblem: string | undefined;
   if (configuredName && !findEngine(configuredName)) {
-    engineProblem = `"${configuredName}" is not a known engine, so search picks one automatically`;
+    // **必须脱敏**：`engine` 是用户手写的自由字符串，有人会把密钥误粘进去
+    // （`"engine": "sk-abc..."`）。doctor 的输出要能安全粘进 issue，而
+    // `config show` 走 redactValues 有末道防线，doctor 此前一点也没有——
+    // 两个诊断面的安全承诺不一致。`redactSecrets` 认形状，不认长度，
+    // 所以短 key 也会被抹掉。
+    const shown = redactSecrets(configuredName);
+    engineProblem = `"${shown}" is not a known engine, so search picks one automatically`;
   }
 
   const roles: RoleDiagnosis[] = ROLES.map((role) => {
@@ -460,7 +453,9 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
       ...(ok ? {} : { fix: `Upgrade Node to ${MIN_NODE} or newer.` }),
     },
     engineChoice: {
-      value: configuredName ?? null,
+      // 同一个理由：这个值来自用户手写的 `engine` 字段，可能是一段被误粘
+      // 的密钥。两条出口（JSON 与文本）都要经过它。
+      value: configuredName === undefined ? null : redactSecrets(configuredName),
       source: configuredName ? 'file' : 'default',
       ...(engineProblem ? { problem: engineProblem } : {}),
     },

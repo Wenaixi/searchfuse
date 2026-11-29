@@ -168,7 +168,9 @@ describe('config file', () => {
     expect(view).not.toContain(key);
     expect(view).not.toContain('hunter2');
     // Masked, not deleted: the view still says which key and which host.
-    expect(view).toContain('tvly-S...90');
+    // 前 4 + 后 2：长度 ≥16 的 key 只露 6 个字符。早先是前 6 + 后 2，
+    // 对 9-15 字符的 key 会露出 8 个、只剩 1 个未知，与「可安全粘贴」冲突。
+    expect(view).toContain('tvly...90');
     expect(view).toContain('gw.example.com');
     expect(() => JSON.parse(view)).not.toThrow();
   });
@@ -411,16 +413,15 @@ describe('config file', () => {
     expect(() => setConfigValue('cooldown', 'maybe', p)).toThrow('Use on or off');
   });
 
-  it('sets and reads the top-level allowPrivateNetwork flag, rejecting other values', () => {
+  it('refuses to set allowPrivateNetwork now that page fetch is gone', () => {
+    // 抓页移除后这个开关没有任何消费者（`allowsPrivateNetwork` 只有测试在调）。
+    // 继续接受它就是骗用户：配置里写着 true、config show 回显，行为却不变。
     const p = tempConfigPath();
-    // Missing file and unset key both read as off.
+    expect(() => setConfigValue('allowPrivateNetwork', 'true', p)).toThrow(
+      /no longer settable/,
+    );
+    // 读取路径仍然容忍老文件里的值——老配置不该因为含这个键就报错。
     expect(allowsPrivateNetwork(loadConfigFile(p))).toBe(false);
-    setConfigValue('allowPrivateNetwork', 'true', p);
-    expect(loadConfigFile(p).allowPrivateNetwork).toBe(true);
-    expect(allowsPrivateNetwork(loadConfigFile(p))).toBe(true);
-    setConfigValue('allowPrivateNetwork', 'false', p);
-    expect(loadConfigFile(p).allowPrivateNetwork).toBe(false);
-    expect(() => setConfigValue('allowPrivateNetwork', 'maybe', p)).toThrow('Use true or false');
   });
 
   it('stores an engine enabled override as a boolean and rejects other values', () => {
@@ -470,11 +471,11 @@ describe('config file', () => {
     expect(loadConfigFile(p).allowPrivateNetwork).toBe(true);
   });
 
-  it('renders the top-level allowPrivateNetwork with its source', () => {
-    expect(
-      JSON.parse(renderEffectiveConfig({ allowPrivateNetwork: true }, {})).allowPrivateNetwork,
-    ).toBe('true (file)');
-    expect(JSON.parse(renderEffectiveConfig({}, {})).allowPrivateNetwork).toBe('false (default)');
+  it('stops advertising allowPrivateNetwork in the effective config view', () => {
+    // 它已经不起作用，继续回显会让用户以为设置生效了。
+    expect(JSON.parse(renderEffectiveConfig({ allowPrivateNetwork: true }, {}))).not.toHaveProperty(
+      'allowPrivateNetwork',
+    );
   });
 
   it('lets env vars override the file', () => {
@@ -536,7 +537,7 @@ describe('config file', () => {
       {} as NodeJS.ProcessEnv,
     );
     expect(rendered).not.toContain('abcdefghijklmnop');
-    expect(rendered).toContain('tvly-a...op');
+    expect(rendered).toContain('tvly...op');
     expect(rendered).toContain('(file)');
   });
 

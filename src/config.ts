@@ -810,14 +810,33 @@ export function effectiveMcp(config: ModsearchConfig): Record<string, Record<str
   return out;
 }
 
-/** 用户指定的引擎，如果有的话。 */
+/**
+ * 用户指定的引擎，如果有的话。
+ *
+ * 必须规范化别名（`agy` → `antigravity-cli`）：手改文件或旧文件里写的
+ * `"engine": "agy"` 会在 `engineSettings` 的 `OFF_UNLESS_ENABLED` 判据里
+ * 与规范名对不上，于是 `antigravity-cli` 被当成「用户手动关闭」踢出引擎链——
+ * 用户以为自己锁定了引擎，实际它被静默跳过。
+ *
+ * 也要挡非字符串：手写 `"engine": 123` 会让 `.trim()` 抛 TypeError，
+ * doctor 与 search 都会崩在一个本可读懂的配置错误上。
+ */
 export function chosenEngine(config: ModsearchConfig): string | undefined {
-  return config.engine?.trim() || undefined;
+  const raw = config.engine;
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  return trimmed === '' ? undefined : canonicalEngineName(trimmed);
 }
 
 /** 配额冷却是否启用。默认开启，只有设为 'off' 时才关闭。 */
 export function cooldownEnabled(config: ModsearchConfig): boolean {
-  return config.cooldown?.trim().toLowerCase() !== 'off';
+  const raw = config.cooldown;
+  if (typeof raw !== 'string') {
+    return true;
+  }
+  return raw.trim().toLowerCase() !== 'off';
 }
 
 /** 是否允许保留地址与私有地址段。默认关闭。 */
@@ -827,7 +846,13 @@ export function allowsPrivateNetwork(config: ModsearchConfig): boolean {
 
 /** 默认融合；`chain` 恢复一次一个引擎的旧行为。 */
 export function aggregateMode(config: ModsearchConfig): AggregateMode {
-  return config.aggregate?.mode === 'chain' ? 'chain' : 'rrf';
+  // 大小写与空白都容忍：手写 `"Chain"` 静默退回融合，会让用户以为切换了
+  // 模式而实际没有。
+  const raw = config.aggregate?.mode;
+  if (typeof raw !== 'string') {
+    return 'rrf';
+  }
+  return raw.trim().toLowerCase() === 'chain' ? 'chain' : 'rrf';
 }
 
 /**
@@ -953,7 +978,12 @@ export function setConfigValue(
   if (isEngineKey) {
     const trimmed = value.trim();
     if (trimmed !== '' && !findEngine(trimmed)) {
-      throw new Error(`Unknown engine: ${value}. Known engines: ${listEngines().join(', ')}.`);
+      // 不回显被拒绝的值。注释里早就写了这条原则，实现却把 `value` 原样
+      // 拼进消息——用户把密钥误当引擎名粘进来时，`Unknown engine: sk-abc…`
+      // 会跟着进终端滚动记录与驱动它的 agent 上下文。
+      throw new Error(
+        `Unknown engine: <redacted>. Known engines: ${listEngines().join(', ')}.`,
+      );
     }
     config.engine = trimmed === '' ? '' : canonicalEngineName(trimmed);
   } else if (parts.length === 1 && parts[0] === 'cooldown') {
@@ -963,11 +993,13 @@ export function setConfigValue(
     }
     config.cooldown = normalized;
   } else if (parts.length === 1 && parts[0] === 'allowPrivateNetwork') {
-    const parsed = coerceBoolean(value);
-    if (parsed === undefined) {
-      throw new Error(`Invalid allowPrivateNetwork value: ${value}. Use true or false.`);
-    }
-    config.allowPrivateNetwork = parsed;
+    // 抓页能力移除后，这个开关没有任何消费者：`allowsPrivateNetwork()`
+    // 只有测试在调，providers 里零读取。**继续接受它就是骗用户**——配置会
+    // 显示 `true (file)`、`config show` 会回显，而搜索行为逐字节不变。
+    // 显式拒绝，并说清原因。
+    throw new Error(
+      'allowPrivateNetwork is no longer settable: page fetch was removed, and with it the reserved-address filter it guarded.',
+    );
   } else if (parts[0] === 'hosts') {
     // `hosts.<name>.enabled` 是宿主开关。名字必须是我们认识的那几个，
     // 否则用户以为自己关掉了某个宿主，实际什么也没发生。
@@ -1123,9 +1155,19 @@ export function setConfigValue(
         writeConfigFile(config, configPath);
         return;
       }
-      const resolved = resolveExplicitProxy(trimmed);
-      if (resolved === undefined) {
-        throw new Error(`Invalid proxy: "${value}". Use direct, none, system, or a full http(s) URL.`);
+      // 用 sentinel 区分「非法」与「合法的跟随系统代理」。
+      //
+      // `resolveExplicitProxy` 对 `system` 返回 `undefined`，这是「跟随
+      // http_proxy / no_proxy」的**合法**标记；早先这里把 undefined 一律
+      // 当非法抛错，于是 `config set <engine>.proxy system` 必然失败，
+      // 而错误消息还写着 `Use direct, none, system, or ...`——推荐一个它
+      // 自己刚拒绝的值。只能走代理出网的机器上，用户因此只剩手改文件
+      // 一条路。
+      try {
+        resolveExplicitProxy(trimmed);
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(message.replace('engines.<name>.proxy', `engines.${engineName}.proxy`));
       }
       value = trimmed;
     }
@@ -1288,10 +1330,6 @@ export function renderEffectiveConfig(
   const out: Record<string, unknown> = {};
   out.engine = config.engine ? tag(config.engine, 'file') : '(unset: automatic)';
   out.cooldown = config.cooldown ? tag(config.cooldown, 'file') : 'on (default)';
-  out.allowPrivateNetwork =
-    config.allowPrivateNetwork === undefined
-      ? 'false (default)'
-      : tag(String(config.allowPrivateNetwork), 'file');
 
   const engines: Record<string, Record<string, string>> = {};
   const notes: string[] = [];
@@ -1382,11 +1420,18 @@ export function renderEffectiveConfig(
   return JSON.stringify(redactValues(out, knownApiKeys(config, env)), null, 2);
 }
 
+/**
+ * 打码一个密钥，用于 `config show` 这类「可以安全粘进 issue」的输出。
+ *
+ * 门槛定在 16：`abcdefghi` 这种 9 字符的 key 按旧的 `slice(0,6)+slice(-2)`
+ * 会露出 8 个字符，只剩 1 个未知——对一个自称「可安全粘贴」的输出而言，
+ * 这等于把密钥交出去。16 以下一律全遮；之上只留 4+2。
+ */
 function maskKey(key: string): string {
-  if (key.length <= 8) {
+  if (key.length < 16) {
     return '****';
   }
-  return `${key.slice(0, 6)}...${key.slice(-2)}`;
+  return `${key.slice(0, 4)}...${key.slice(-2)}`;
 }
 
 function maskKeys(value: string): string {
