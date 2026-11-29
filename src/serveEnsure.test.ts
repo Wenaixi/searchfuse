@@ -3,7 +3,7 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ensureServeRunning, readServeRuntimeFile } from './serveEnsure.ts';
+import { ensureServeRunning, findRunningServe, readServeRuntimeFile } from './serveEnsure.ts';
 import { isAlive } from './util/isAlive.ts';
 import { cleanupTempDirs, withTempHome } from './testing/helpers.ts';
 
@@ -271,4 +271,51 @@ describe('跨进程锁的原子语义', () => {
     expect(isAlive(-1)).toBe(false);
     expect(isAlive(Number.NaN)).toBe(false);
   });
+describe('runtime.json 的形状校验', () => {
+  it('rejects a port outside 1..65535 instead of letting http.request throw', () => {
+    // `Number.isInteger(70000)` 是真，而 `http.request` 对它同步抛
+    // ERR_SOCKET_BAD_PORT。一个半写崩溃留下的坏文件会让整条定位链抛错，
+    // 表现为「服务明明在跑却完全认不出」。
+    for (const port of [0, -5, 70000, 999999]) {
+      expect(readServeRuntimeFile(tempRuntime({ port, token: 'x' }))).toBeUndefined();
+    }
+    expect(readServeRuntimeFile(tempRuntime({ port: 42995, token: 'x' }))).toEqual({
+      port: 42995,
+      token: 'x',
+    });
+  });
+
+  it('does not accept a runtime.json whose port answers healthz but lacks our fingerprint', async () => {
+    // `runtime.json` 会在服务被 kill 时残留（close() 跑不到），端口随后可能
+    // 被别的程序接手。早先文件分支只探 /healthz 200 就认，于是带 Bearer
+    // token 的请求会发到那个程序。第二分支走 discoverServe 有指纹校验，
+    // 两条必须一致。
+    const env = withTempHome();
+    try {
+      const port = await closedPort();
+      const runtime = path.join(env.home, '.searchfuse', 'runtime.json');
+      fs.mkdirSync(path.dirname(runtime), { recursive: true });
+      fs.writeFileSync(runtime, JSON.stringify({ port, token: 'stolen' }), 'utf-8');
+      // 起一个只回 200 的冒充者：它有 /healthz 的应答，但没有 /identity。
+      const imposter = http.createServer((req, res) => {
+        if (req.url === '/identity') {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('OK');
+      });
+      await new Promise<void>((resolve) => imposter.listen(port, '127.0.0.1', resolve));
+      try {
+        // 指纹拿不到 → 不该被认成本机服务。
+        expect(await findRunningServe(runtime)).toBeUndefined();
+      } finally {
+        await new Promise<void>((resolve) => imposter.close(() => resolve()));
+      }
+    } finally {
+      env.restore();
+    }
+  });
+});
 });

@@ -303,7 +303,16 @@ function readRuntimeFile(): { port: number } | undefined {
   try {
     const raw = fs.readFileSync(path.join(os.homedir(), '.searchfuse', 'runtime.json'), 'utf8');
     const parsed = JSON.parse(raw) as { port?: unknown; token?: unknown };
-    if (typeof parsed.port !== 'number' || !Number.isInteger(parsed.port)) return undefined;
+    if (
+    typeof parsed.port !== 'number' ||
+    !Number.isInteger(parsed.port) ||
+    parsed.port < 1 ||
+    parsed.port > 65535
+  ) {
+    // 范围也要校验：`http.request` 对 70000 这类端口同步抛
+    // ERR_SOCKET_BAD_PORT，一个半写崩溃留下的坏文件会让整条定位链抛错。
+    return undefined;
+  }
     if (typeof parsed.token !== 'string' || parsed.token === '') return undefined;
     return { port: parsed.port };
   } catch {
