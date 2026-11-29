@@ -8,7 +8,7 @@
 
 <p align="center"><b>全网最强的 DeepSeek Harness (dsh) 免费联网搜索插件</b></p>
 
-<p align="center">引擎：<b>Firecrawl</b>（免注册，默认）· <b>Keenable</b>（免注册）· <b>AnySearch</b>（免注册）· <b>You.com</b>（免注册）· <b>SearXNG</b>（随包内置）· <b>Tavily</b> · <b>Exa</b> · <b>Antigravity CLI</b> · <b>Grok（X）</b> · <b>local</b>，默认融合</p>
+<p align="center">引擎：<b>Firecrawl</b>（免注册，默认）· <b>Keenable</b>（免注册）· <b>AnySearch</b>（免注册）· <b>You.com</b>（免注册）· <b>SearXNG</b>（随包内置）· <b>Tavily</b> · <b>Exa</b> · <b>Antigravity CLI</b>，默认融合</p>
 
 <p align="center">
   <a href="./README.md">English</a> ·
@@ -45,7 +45,7 @@ DeepSeek 和 GLM 等模型没有联网能力或联网能力羸弱。SearchFuse �
 
 ## 实测
 
-四张截图全部原样记录，前两张来自 Codex 桌面 App，后两张来自 dsh web，驱动的都是自身不能联网的 DeepSeek 模型。
+三张截图全部原样记录：前两张来自 Codex 桌面 App，第三张来自 dsh web，驱动的都是自身不能联网的 DeepSeek 模型。
 
 给出一个博客链接，询问文章内容。25 秒后返回全文的结构化摘要，全程未打开浏览器。
 
@@ -106,7 +106,7 @@ dsh 用户还有一条不碰命令行的路。在 dsh 侧栏点开「插件」�
 
 ## 用法
 
-装好之后不需要记任何命令。正常聊天，提出需要查证的问题或给出一个链接，skill 自动触发：选引擎、跑搜索或抓取，答案带着来源回来。
+装好之后不需要记任何命令。正常聊天，提出需要查证的问题或给出一个链接，skill 自动触发：选引擎、跑搜索，答案带着来源回来。
 
 ## 文档
 

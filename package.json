@@ -32,6 +32,7 @@
     "cordis.patch.yml",
     "omp",
     "claude",
+    "INSTALL.md",
     "!claude/tsconfig.json",
     "!dsh/*.ts.map"
   ],

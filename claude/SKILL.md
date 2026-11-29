@@ -1,6 +1,6 @@
 ---
 name: searchfuse-mod
-description: 用 searchfuse 的聚合搜索替换 Claude Code 原生 WebSearch，并补上 x_search 与 read_page。免 key 开箱即用，多引擎并发后按倒数排名融合。
+description: 用 searchfuse 的聚合搜索替换 Claude Code 原生 WebSearch。免 key 开箱即用，多引擎并发后按倒数排名融合。抓页请用宿主自带的 WebFetch。
 ---
 
 # searchfuse-mod
@@ -10,8 +10,8 @@ description: 用 searchfuse 的聚合搜索替换 Claude Code 原生 WebSearch�
 
 - 在 `tool.call` 上接管内置 `WebSearch`，用 searchfuse 的聚合结果回答；
   任何一步失败都交回宿主原生实现，不让用户因为插件坏了而失去搜索。
-- 在 `session.start` 上注册 `x_search` 与 `read_page` 两个工具，
-  全名会被宿主补成 `mcp__searchfuse__x_search` / `mcp__searchfuse__read_page`。
+- 只接管内置 `WebSearch`，**不注册额外工具**：`x_search` 与 `read_page`
+  已在 2026-11-29 随产品线收窄一并移除。抓页用宿主自带的 `WebFetch`。
 - 读 `~/.claude/settings.json` 的 `searchfuseHosts`，拿运行时的
   `runtime.json` 与 `dist/kernel.js` 两条绝对路径（mod 沙箱里 `~` 不展开）。
 

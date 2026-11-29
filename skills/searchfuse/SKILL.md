@@ -5,14 +5,14 @@ compatibility: Requires network access and one of node 22+/npx, bun/bunx, or a p
 allowed-tools: Bash
 ---
 
-# SearchFuse — Search & Fetch Bridge Skill
+# SearchFuse — Web Search Bridge Skill
 
 Use this skill when:
 
 - The user asks about anything after your knowledge cutoff (releases, news, prices, versions)
 - The answer needs source links or verifiable external facts
-- The user asks what people are saying on X or Twitter (推特, 推文, tweets, threads)
-- The user gives a URL to read and the harness has no fetch tool
+- The user gives a URL to read: searchfuse does not fetch pages, so use the
+  harness's own fetch tool (WebFetch in Claude Code, web_fetch in dsh)
 - The user asks how to configure searchfuse, add a key, or change engines
 
 Do not use this skill for:
@@ -54,15 +54,9 @@ In the examples below, `searchfuse` means the command run through the launcher a
 
 ```bash
 searchfuse -q "<query>"                 # search the web
-searchfuse -q "<query>" --source x      # search X instead
-searchfuse -q "<query>" --source web,x  # both, kept separate in the output
-searchfuse -u "<url>"                   # fetch one page
-searchfuse -u "<url>" -q "<focus>"      # fetch with an extraction focus
 ```
 
 Optional flags: `-o <file>` also writes the JSON, `--timeout <ms>` raises the time budget, and `-e <engine>` forces exactly one engine with no fallback, so leave it off unless the user wants one specific engine. The full flag table, with defaults and the config commands, is in `references/cli.md`.
-
-An X-flavored query (twitter, tweet, 推特, 推文, x.com, "on X") goes to X on its own, and only to X, because a web index cannot see inside X. Pass `--source web,x` when the user wants both.
 
 A run takes 10-30 seconds on the agent-loop engines and 2-3 seconds on the direct API ones. Do not treat silence as a hang before the timeout.
 
@@ -116,8 +110,6 @@ searchfuse picks per role from what is installed and falls through on failure, s
 
 **Fusion is the default shape.** `engine` is a comma-separated list, `attempts` is always empty (failures and skips go into `uncertainty`, worded as "did not take part" rather than "failed"), and each item carries `foundIn` and a fusion `score`. Chain mode (`-e <engine>` or `aggregate.mode chain`) is the other shape: a single `engine` name, a populated `attempts`, no `foundIn`.
 
-Fetch mode replaces `items` with `content` (the page as text or markdown) and `links` (useful outbound links). Full schema: `references/output-schema.md`.
-
 ## Failure Handling
 
 Every error this CLI prints names its cause, and most already name the fix, so read the message first. When setup is the suspect, run `searchfuse doctor` (spends no quota): it reports each engine's readiness per role and the config in effect, with a fix command for anything missing. `--json` gives a machine-readable report.
@@ -131,5 +123,5 @@ Every error this CLI prints names its cause, and most already name the fix, so r
 
 - `references/cli.md`: the full CLI manual, every flag with its default, config commands, `doctor`, `state`.
 - `references/configure.md`: adding keys, switching engines, config troubleshooting.
-- `references/output-schema.md`: the complete JSON schema for search and fetch.
+- `references/output-schema.md`: the complete JSON schema for a search envelope.
 - `references/runtime.md`: the launcher's version pin, compatibility rule, and diagnostic fields.

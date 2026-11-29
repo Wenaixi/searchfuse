@@ -3,7 +3,7 @@
 A small, honest harness for checking that searchfuse behaves against the real
 world, not just against mocks. Unit tests stay offline and prove the routing and
 parsing logic. These evals run the built CLI end to end, so they exercise the
-actual engines, the network, and the SSRF guard, and they leave behind an
+actual engines and the network, and they leave behind an
 evidence trail you can read later.
 
 Run them locally, on demand. They are **not** in CI: most cases spend real
@@ -15,7 +15,7 @@ pnpm eval
 ```
 
 The runner reads `searchfuse doctor --json` first and skips any case whose engine
-is not set up here. The SSRF case needs nothing and always runs.
+is not set up here.
 
 ## Layout
 
@@ -37,19 +37,16 @@ Each file in `cases/` default-exports one object:
 | `title` | One line describing what is being checked |
 | `requirement` | `none` or `search`. Decides when the case is skipped |
 | `args` | The CLI arguments, e.g. `['-q', 'current Node.js LTS version']` |
-| `expectError` | `true` when a non-zero exit is the expected outcome (the SSRF case) |
 | `expectation` | Plain-language statement of what a correct run looks like |
 | `check(result, run)` | Returns `{ pass, detail }`. For `expectError` cases it receives the raw `run` (`{ stdout, stderr, code }`), otherwise the parsed result envelope, plus `run` |
 
 `requirement` semantics:
 
-- `none` — no engine, no network, no quota. Always runs (SSRF).
 - `fetch` — page fetch always has an engine (keyless Firecrawl by default, the
   built-in local engine as the floor), so it always runs, but it needs network.
   A network failure is recorded as a fail with the error.
 - `search` — runs when doctor resolves the search role. A normal installation
   resolves at least Firecrawl's keyless endpoint.
-  the point is to observe the degrade. Skipped where Grok is signed in.
 
 ## The evidence artifact
 
@@ -76,11 +73,9 @@ A skipped case writes a short artifact with `skipped: true` and the reason.
 | Case | What it proves |
 | :-- | :-- |
 | `search-timely` | A time-sensitive answer carries a date and a source link |
-| `js-render` | A client-rendered page comes back thin and the result flags it |
 | `search-exa` | A forced `-e exa` search returns ranked results with links (when exa is keyed) |
-| `fetch-firecrawl` | A forced `-e firecrawl` fetch reads a page as markdown, keyless or keyed |
 
-`search-exa` and `fetch-firecrawl` force one specific engine. The Exa case treats a missing key as not exercised. Firecrawl supports keyless fetch, so its case always exercises the engine when network access is available. Either case reports a spent quota as blocked rather than presenting it as a product failure or a pass.
+`search-exa` forces one specific engine and treats a missing key as not exercised. A spent quota is reported as blocked rather than presented as a product failure or a pass.
 
 ## Adding a case
 
