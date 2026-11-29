@@ -58,7 +58,9 @@ export function buildAntigravityInvocation(options: EngineRequest): ProviderInvo
 export function parseAntigravityOutput(stdout: string): EngineOutput {
   const envelope = parseEnvelope(stdout);
 
-  if (envelope.status && envelope.status !== 'SUCCESS') {
+  // 大小写不敏感：agy 目前恒返回大写 `SUCCESS`，但 CLI 改写法时精确比较
+  // 会把每一次搜索都报成失败，而错误消息看起来还像是在正常报告状态。
+  if (envelope.status && envelope.status.toUpperCase() !== 'SUCCESS') {
     // The envelope's own error carries the actionable part (the quota message
     // names the reset time). Dropping it left the user with a bare status.
     const detail =

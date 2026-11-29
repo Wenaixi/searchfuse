@@ -2,6 +2,16 @@ import type { ProviderInvocation } from './providers/index.ts';
 import { redactSecrets } from './util/redact.ts';
 import { spawnHidden } from './util/spawnHidden.ts';
 
+/**
+ * 子进程引擎的调用层。
+ *
+ * **注意适用面**：当前八个引擎里只有 `antigravity-cli` 走这条路
+ * （它有 `buildInvocation` / `parseOutput`）。其余七个都是进程内 `execute`，
+ * 它们的取消靠 `withinTime` 的 `Promise.race` 与各自 provider 内部的
+ * `AbortSignal.timeout`——**不是**这里的 SIGTERM/SIGKILL 升级。
+ * 所以下面这些宽限与 `pendingKills` 只服务 1/8 的引擎路径，读的时候
+ * 不要以为 `killAfterMs` 对所有引擎生效。
+ */
 export interface CommandResult {
   stdout: string;
   stderr: string;

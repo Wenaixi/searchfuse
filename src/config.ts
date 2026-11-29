@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 // 运行期安全：providers/index.ts 在运行时并不从这个模块导入任何东西
 // （它对 config 的导入只是类型级的），所以这里不会形成循环导入。
+import { KNOWN_TOP_LEVEL_KEYS } from './config-schema.ts';
 import { findEngine, listEngines } from './providers/index.ts';
 import { splitApiKeys } from './util/apiKeys.ts';
 import { resolveExplicitProxy } from './util/explicitProxy.ts';
@@ -608,13 +609,20 @@ export function migrateLegacyConfig(raw: ModsearchConfig & LegacyConfig): Modsea
   if (raw.searxng !== undefined) {
     config.searxng = raw.searxng;
   }
-  // 三宿主改造新增的两段。放在这里而不是各写一个 if，是因为这个函数的
-  // 陷阱没有尽头：每加一个顶层段就要记得补一行，漏了不报错。清单放在
-  // config-schema.ts 里，dsh 侧（手写 JS，够不到 TS 源码）通过
-  // dist/config-schema.js 读同一份，两个写入方才不会各说各话。
-  for (const key of ['hosts', 'serve'] as const) {
-    if (raw[key] !== undefined) {
-      config[key] = raw[key];
+  // 上面那些 `if` 是历史遗留（每段都有自己的一段注释或规范化逻辑）。
+  // 下面这段是**最后一道网**：遍历 `config-schema.ts` 的清单，把还没搬过来
+  // 的已知顶层键统统搬过去。
+  //
+  // 这样做的理由：这个函数的陷阱没有尽头——每加一个顶层段就要记得补一行
+  // `if`，漏了不报错，只在下一次 `config set` 之后静默消失。清单是唯一
+  // 的事实来源（`config-schema.ts`），dsh 侧也读同一份。已经搬过的键在这里
+  // 是空操作（上面那些 if 已赋值），没搬过的会被捞回来。
+  //
+  // 注意 `allowPrivateNetwork` 等已失效的键也在清单里——搬它们是为了
+  // **兼容老文件**：不该因为文件里有这个键就报未知字段。
+  for (const key of KNOWN_TOP_LEVEL_KEYS) {
+    if (raw[key] !== undefined && (config as Record<string, unknown>)[key] === undefined) {
+      (config as Record<string, unknown>)[key] = raw[key];
     }
   }
   if (seenApiKeys.size > 0) {
