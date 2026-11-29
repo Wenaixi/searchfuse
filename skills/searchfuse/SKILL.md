@@ -106,7 +106,7 @@ searchfuse picks per role from what is installed and falls through on failure, s
 }
 ```
 
-`results` is always an array, even for a single source, so the shape never changes. `source` is the corpus the evidence actually came from, `requestedSource` is what was asked for, `engine` names who answered, and `status` is `ok`, `degraded`, or `unavailable`. Read `status` before trusting a source: a `degraded` entry means a web engine stood in for X, so its `source` is `web` even though `requestedSource` is `x`. `uncertainty` is the engine's doubt about the facts, `warnings` is routing and runtime notices (see step 4), and `attempts` records each engine tried and whether it worked.
+`results` is always an array, even for a single source, so the shape never changes. `source` is the corpus the evidence actually came from, `requestedSource` is what was asked for, `engine` names who answered, and `status` is `ok`, `degraded`, or `unavailable`. Read `status` before trusting a source: `degraded` means some engines failed and the results come from the ones that answered — incomplete, not second-hand. `uncertainty` is the engine's doubt about the facts, `warnings` is routing and runtime notices (see step 4), and `attempts` records each engine tried and whether it worked.
 
 **Fusion is the default shape.** `engine` is a comma-separated list, `attempts` is always empty (failures and skips go into `uncertainty`, worded as "did not take part" rather than "failed"), and each item carries `foundIn` and a fusion `score`. Chain mode (`-e <engine>` or `aggregate.mode chain`) is the other shape: a single `engine` name, a populated `attempts`, no `foundIn`.
 

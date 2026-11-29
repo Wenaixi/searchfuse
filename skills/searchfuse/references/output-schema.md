@@ -71,18 +71,22 @@ CLI 向 stdout 打印一个 JSON 对象。顶层信封对每次运行都一样�
 
 老版本把两者都塞在 `uncertainty` 里。曾从 `uncertainty` 里解析路由信息的消费者现在应改读 `warnings`。
 
-### `status` 与降级的 X 答案
+### `status`
 
 `status` 告诉消费者这条结果把请求的语料服务得怎么样：
 
-- `ok`：请求的语料作了答。`source` 等于 `requestedSource`。
-- `unavailable`：没有任何东西能服务这个语料。`engine` 为 `null`，`items` 为空，`attempts` 列出试过或被跳过的每个引擎（路由一个可试的引擎都没找到时为空），`durationSeconds` 为 `null`，`warnings` 说明原因。`--source web,x` 运行中 X 不可达时，X 槽位就是这样显式存在，而不是无声消失：
+- `ok`：所有参与的引擎都成功。`source` 等于 `requestedSource`（现在恒为 `web`）。
+- `degraded`：融合里有引擎失败，结果来自仍然答话的那些。**这是不完整，
+  不是「二手证据」**——X 搜索与抓页移除后已不可能有第二个语料库。
+- `unavailable`：没有任何东西能服务这个语料。`engine` 为 `null`，`items`
+  为空，`attempts` 列出试过或被跳过的每个引擎，`durationSeconds` 为 `null`，
+  `warnings` 说明原因。
 
 
 
 ### attempt 上的引擎消耗
 
-计量自己用量的引擎会在实际运行的那条 attempt 上报告，调用方可以据此统计一次运行的成本。两个字段都可选：只出现在上报它们的引擎上，都不上报的引擎（agy、tavily、keenable、youcom、本地引擎）上永远没有。
+计量自己用量的引擎会在实际运行的那条 attempt 上报告，调用方可以据此统计一次运行的成本。两个字段都可选：只出现在上报它们的引擎上，都不上报的引擎（agy、tavily、keenable、youcom）上永远没有。
 
 - `cost`：美元，来自 exa。
 - `credits`：firecrawl 的 credits。

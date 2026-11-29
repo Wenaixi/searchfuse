@@ -343,5 +343,5 @@ who answered and an `items` list with `url`s. That is a working install.
 
 The skill is installed and search works. From now on you do not type these
 commands by hand: the skill triggers on its own when a task needs current
-information, a page read, or X. To change engines or add a key later, see
+information, or a fresh fact to verify. To change engines or add a key later, see
 [`skills/searchfuse/references/configure.md`](skills/searchfuse/references/configure.md).

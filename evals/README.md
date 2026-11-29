@@ -42,9 +42,6 @@ Each file in `cases/` default-exports one object:
 
 `requirement` semantics:
 
-- `fetch` — page fetch always has an engine (keyless Firecrawl by default, the
-  built-in local engine as the floor), so it always runs, but it needs network.
-  A network failure is recorded as a fail with the error.
 - `search` — runs when doctor resolves the search role. A normal installation
   resolves at least Firecrawl's keyless endpoint.
 
