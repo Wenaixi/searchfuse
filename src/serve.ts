@@ -236,6 +236,29 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
   let boundPortForHealth = options.port;
 
   const server = http.createServer((req, res) => {
+    // 整个路由体必须包在 try/catch 里。
+    //
+    // 这个服务是三端（CLI / dsh / Claude Code / omp）共用的。任何一处同步
+    // 抛出都会让**整个进程**退出，三端的搜索随即全部中断，而 Node 对
+    // request 监听器里抛出的同步错误没有内建兜底（只会在 uncaughtException
+    // 之后退 1）。触发面不止一处：畸形请求目标（`GET //[` 会让 new URL
+    // 抛 ERR_INVALID_URL，且这一行在 token 校验之前）、损坏的配置文件
+    // 被后续代码解引用，都会走到这里。
+    //
+    // 回 400 而不是静默断连：调用方需要知道是**请求**有问题，不是服务死了。
+    try {
+      route(req, res);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!res.headersSent) {
+        res.writeHead(400, JSON_HEADERS);
+        res.end(JSON.stringify({ error: `bad request: ${message}` }));
+      }
+    }
+  });
+
+  /** 实际路由。拆出来是为了让监听器只负责兜底，不被 130 行正文撑开。 */
+  function route(req: http.IncomingMessage, res: http.ServerResponse): void {
     const url = new URL(req.url ?? '/', `http://127.0.0.1:${options.port}`);
 
     // `/healthz` 免鉴权：就绪探测要能区分「起来了」与「起来了但要授权」。
@@ -250,11 +273,6 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
       return;
     }
 
-    // `/identity` 免鉴权：只回身份，不泄露 token 与配置。
-    //
-    // 客户端按目录推导出候选端口后逐个探测，靠这里的 fingerprint 确认应答者
-    // 确实是同一份 `.searchfuse` 的服务，而不是恰好占着那个端口的别的程序。
-    //
     // `/identity` 免鉴权：只回身份，不泄露 token 与配置。
     //
     // 客户端按目录推导出候选端口后逐个探测，靠这里的 fingerprint 确认应答者
@@ -361,7 +379,7 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
 
     res.writeHead(404, JSON_HEADERS);
     res.end(JSON.stringify({ error: 'not found' }));
-  });
+  }
 
   /** 空闲退出：**只统计空闲**，在途请求期间绝不退出。 */
   function scheduleIdleExit(): void {
