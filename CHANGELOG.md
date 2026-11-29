@@ -31,10 +31,61 @@ CLI 一并如此。
 - **端点。** 删 `/v1/read-page`。
 - **配置项。** `keylessFetch` 不再可设置（老文件里的残留值会被忽略）。
 
+### Fixed
+
+收窄之后做了一轮全仓审查（13 组并行 + 两轮独立验证），修掉的缺陷：
+
+- **未鉴权的畸形请求能杀死整个共享服务。** `startServe` 的路由体同步执行，
+  第一行 `new URL(req.url)` 在 token 校验之前；`GET //[` 抛
+  `ERR_INVALID_URL`，而 Node 对 request 监听器里抛的同步错误没有兜底，
+  进程直接退 1。三端共用的搜索服务因此可被本机任意进程一条裸 socket 打死。
+  路由体现在包在 try/catch 里，回 400。
+- **dsh 卡片的曝光矩阵存不进文件。** `stateToSetting()` 返回
+  `{ enabled, expose: {…} }` 整个塞进 `payload.expose`，而后端读
+  `patch.expose.aggregate` / `.tool` 两个扁平字段——拿到 undefined，什么都不写。
+  测试的断言写的就是那个错误形状，所以一路绿到底。
+- **dsh 卡片的「宿主接入」整节不渲染。** `body` 在 `hostBlock` 赋值之前就
+  用了它，`var` 提升后读到 undefined。
+- **融合路径漏传 `searxng` 配置。** `executeSearxngSearch` 读
+  `options.searxng`，而融合请求不带它，于是默认安装下每次融合都报
+  「needs embedded: true」——那个开关默认恰好是开的。现在判据统一到
+  `settings.embedded`（链式与融合同一份）。
+- **`degraded` 渲染谎称「X 不可达、二手证据」。** 它现在只表示「部分引擎
+  失败」，而旧文案会把一份完全一手的结果降格成「间接证据」。
+- **`--engine` 在 HTTP 路径上被丢弃。** per-engine 工具（`exa_search` 等）
+  在服务常驻时实际跑的是全引擎融合，名不副实。
+- **`proxy: system` 在所有写入路径上被拒**，而错误消息还推荐它。它是唯一
+  能走代理的取值，只能手改文件。
+- **月度额度只冷却 45 分钟。** `classifyQuota` 只认 Tavily 的 432/433，
+  402 与 `"reason":"credits"` 全落到 45 分钟兜底，而注释写着配额类要挂一整天。
+- **融合记冷却不带 keyIndex。** 记成引擎级键，而 `coolingEntry` 对引擎级键
+  有「对所有 key 生效」的兼容回退，双 key 用户的 key1 被连坐跳过。
+- **同一引擎两张列表算两票**（分数与来源数脱钩）；**相对 URL 被误合并**；
+  **带 query 的尾斜杠不缩回**。
+- **`runtime.json` 里带一份 token 副本却无权限**，且非原子写；
+  `findRunningServe` 的文件分支只探 `/healthz` 不验指纹（残留文件 + 端口被
+  别的程序接手时，会把带 token 的请求发过去）。
+- **端口范围未校验（四处）**：`Number.isInteger(70000)` 是真，而
+  `http.request` 对它同步抛 `ERR_SOCKET_BAD_PORT`。
+- **`/v1/search` 的预算参数能被 `Infinity` 绕过**，`setTimeout(fn, Infinity)`
+  被 Node 截成 1ms，「不设上限」反而立即超时。
+- **`doctor` 与 `config set` 不脱敏**：`engine` 字段里的任意字符串原样回显
+  （有人把密钥误粘进去就泄露了），而 `config show` 有末道防线——两个诊断面
+  的承诺不一致。`maskKey` 对 9 字符的 key 露出 8 个，与「可安全粘贴」冲突。
+- **七家 provider 对非数组 `results` 抛 TypeError**（上游给对象或字符串时
+  整次搜索在解析阶段失败）；五家不过滤空 `url`。
+- **`searxngServer` 并发首次调用各起一个实例**（双解包 ~22 MiB、双占端口）；
+  成功后不清 `lastFailure`（配置改回旧值会永久复用失败消息）。
+- **`engineToolNames` 与 `registerEngineTools` 判据不一致**：别名分条写
+  配置时，保留名单漏掉真实工具名，MCP 服务器可抢注。
+- **`allowPrivateNetwork` / `keylessFetch` 仍在 CLI 与帮助里宣传**，但已无
+  任何消费者。现在显式拒绝并说明原因。
+
 ### Note
 
 `allowPrivateNetwork` 与 `keylessFetch` 的字段定义与迁移逻辑保留，老配置文件
-不会因为含这些键而报未知字段；但它们在搜索路径上已不起任何作用。
+不会因为含这些键而报未知字段；但它们在搜索路径上已不起任何作用，且
+`config set` 会明确拒绝。
 
 状态：690 通过 / 23 跳过 / 零失败；四份类型门禁全绿。
 
