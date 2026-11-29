@@ -2119,7 +2119,11 @@ function parseProxiesPatch(raw: unknown, where: string): Bag {
 }
 
 function isValidProxyValue(value: string): boolean {
-  if (value === 'direct' || value === 'none') {
+  // `system` 与 `direct`/`none` 一样是关键字，不是 URL。它表示「跟随本机
+  // 的 http_proxy / no_proxy」；早先这里漏了它，于是卡片无法设置这个唯一
+  // 能走代理的取值。大小写不敏感，与 src/util/explicitProxy.ts 一致。
+  const lower = value.toLowerCase();
+  if (lower === 'direct' || lower === 'none' || lower === 'system') {
     return true;
   }
   if (!/^https?:\/\//i.test(value)) {

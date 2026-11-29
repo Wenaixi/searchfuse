@@ -100,10 +100,6 @@ program
     'Wall-clock budget for the whole run in milliseconds, across every engine tried (default: none)',
   )
   .option('--workdir <path>', 'Working directory for engines that run a command')
-  .option(
-    '--allow-private-network',
-    'Allow reserved address ranges for this run, for VPNs that map public hosts into them',
-  )
   .action(async (options) => {
     let exitCode = 0;
     try {
@@ -215,9 +211,8 @@ config
           `Created ${CONFIG_PATH}`,
           'Everything is optional. Things you can set:',
           '  searchfuse config set engine <antigravity-cli|tavily|exa|firecrawl|keenable|youcom>   which engine searches',
-          '  searchfuse config set <engine>.<apiKey|bin|model|baseURL|keylessFetch> <value>   engine settings',
+          '  searchfuse config set <engine>.<apiKey|bin|model|baseURL|proxy|toolName> <value>   engine settings',
           '  searchfuse config set cooldown <on|off>   quota cooldown failover (default on)',
-          '  searchfuse config set allowPrivateNetwork <true|false>   reach reserved/private ranges (default false)',
           'Search needs no settings at all: keyless Firecrawl works out of the box.',
           '',
         ].join('\n'),
