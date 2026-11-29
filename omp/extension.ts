@@ -462,15 +462,11 @@ export function toToolResult(raw: string): { content: Array<{ type: 'text'; text
   // 抓页要看 content **和** links：只有导航没有正文的页面（索引页、登录墙
   // 后面那张目录）仍然是有用的答案。只看 content 会把一整页链接判成失败，
   // 模型据此重试或放弃，而它其实已经拿到了东西。
-  const hasBody = isFetch
-    ? (typeof entry.content === 'string' && entry.content.trim() !== '') || usableLinks.length > 0
-    : Array.isArray(entry.items) && entry.items.length > 0;
+  const hasBody = Array.isArray(entry.items) && entry.items.length > 0;
 
   if (!hasBody) {
     const reason = [...uncertainty, ...warnings].join('; ');
-    // 抓页与搜索的兜底文案必须分开：抓页请求里说「所有引擎都没有返回结果」
-    // 是错的，那条路上根本没有引擎在搜。
-    const fallback = isFetch ? '这个页面没有取到内容。' : '所有引擎都没有返回结果。';
+    const fallback = '所有引擎都没有返回结果。';
     lines.unshift(reason === '' ? fallback : `${fallback} 原因：${reason}`);
     return { content: [{ type: 'text', text: lines.join('\n') }], isError: true };
   }
