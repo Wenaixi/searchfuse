@@ -62,8 +62,8 @@ interface KernelHit {
 /**
  * 一条结果条目的完整形状。
  *
- * 搜索与抓页返回的是**两种不同结构**：搜索有 `items`，抓页有 `content` /
- * `links`。把它们当成同一种来翻译，正是 read_page 只回一句标题的原因。
+ * 抓页移除后只剩搜索一种结构（`items`）。`content` / `links` 字段保留在
+ * 类型里只是因为它们可能出现在服务响应的历史形状上，不再有渲染路径。
  */
 interface KernelEntry {
   summary?: unknown;
@@ -366,10 +366,9 @@ async function fetchOrSpawn(args: string[], signal: AbortSignal | undefined): Pr
  * 形状：`{ content: [{ type: 'text', text }], isError?, details? }`。
  * 文本用 Markdown，模型读起来比裸 JSON 省 token。
  *
- * **必须按 `mode` 分流。** 搜索与抓页是两种结构：搜索有 `items`，抓页有
- * `content` 与 `links`。早先这里只遍历 `items`，于是 read_page 对任何页面
- * 都只回一句标题——正文被整段丢掉，实测同一次抓取 HTTP 侧返 9614 字节、
- * 工具只返 27 字节。
+ * **只有搜索一种结构**（`items`）。抓页移除后 `mode: 'fetch'` 不可能再出现；
+ * 早先这里还有个 `isFetch` 分支，它的第二判据会让意外带 `content` 的搜索
+ * 结果静默走进抓页渲染、把 `items` 整段丢掉。
  *
  * `uncertainty` 与 `warnings` 两种模式都要带上：它们是「这个答案有多可信」
  * 的唯一载体。漏掉 warnings 会让「X 不可达、答案来自公网」这类降级
