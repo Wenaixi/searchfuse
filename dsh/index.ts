@@ -369,8 +369,6 @@ function registerSearchProvider(ctx: any, config: Bag): void {
       const args = [
         '-q',
         request.query,
-        '--source',
-        'web',
         '--timeout',
         String(timeoutMs),
         '--deadline',
@@ -748,7 +746,7 @@ function toServeRequest(args: string[]): Bag | undefined {
   const query = flag('-q', '--query');
   if (query === undefined) return undefined;
   const params = withBudgets(
-    new URLSearchParams({ q: query, source: flag('--source') ?? 'web' }),
+    new URLSearchParams({ q: query }),
   );
   const max = flag('--max-results');
   if (max !== undefined) params.set('max', max);
@@ -2548,8 +2546,6 @@ function engineToolDefinition({ name, engine, describe }: { name: string; engine
       const cliArgs = [
         '-q',
         args.query,
-        '--source',
-        'web',
         '--engine',
         engine,
         ...ownToolBudget(),

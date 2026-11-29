@@ -542,7 +542,7 @@ export function register(on: HostOn, _options: unknown): void {
     const stdout = await fetchOrSpawn($, next, {
       endpoint: '/v1/search',
       params: { q: query, source: 'web' },
-      kernelArgs: ['--query', query, '--source', 'web'],
+      kernelArgs: ['--query', query],
     });
     if (stdout === undefined) {
       // 我们答不上来：交回宿主原生实现。这是替换方案里唯一的回退，
