@@ -43,7 +43,7 @@ export async function executeSearxngSearch(options: EngineRequest): Promise<Engi
   // 是一个已经在健康状态的服务。
   const base = configuredBase !== ''
     ? resolveEndpoint(configuredBase, '', '/search')
-    : await embeddedSearchBase(options.searxng);
+    : await embeddedSearchBase(options.searxng, options.settings.embedded);
 
   const url = new URL(base);
   url.searchParams.set('q', options.query);
@@ -130,10 +130,19 @@ export async function executeSearxngSearch(options: EngineRequest): Promise<Engi
 }
 
 /** 内置实例的 `/search` 端点；拿不到实例时抛错，由调用方转成可行动的消息。 */
-async function embeddedSearchBase(config: SearxngConfig | undefined): Promise<string> {
-  if (config?.embedded !== true) {
-    // 路由层已经用 isAvailable 挡过一道，这里再挡一次是因为 execute 也可能
-    // 从别的路径直接进来（例如显式点名这个引擎）。报错要说清缺的是哪个开关。
+async function embeddedSearchBase(
+  config: SearxngConfig | undefined,
+  settingsEmbedded: boolean | undefined,
+): Promise<string> {
+  // 两个来源都要看：
+  // - `config` 是配置文件的 `searxng` 段（可能整段不存在）
+  // - `settingsEmbedded` 是 `engineSettings` 派生出来的值，**默认就是 true**
+  //
+  // 早先只读前一个，于是默认安装（文件里没有 searxng 段）时无论融合还是
+  // 链式都会报「需要 embedded: true」——而那个开关在默认配置里恰好是开的。
+  // 诊断（doctor）与运行（这里）因此互相矛盾。
+  const enabled = config?.embedded === true || settingsEmbedded === true;
+  if (!enabled) {
     throw new Error(
       'The searxng engine needs either engines.searxng.baseURL or searxng.embedded: true. ' +
         'Without one of them there is no instance to search through.',

@@ -330,12 +330,22 @@ async function runFused(
   }
 
   const startedAt = Date.now();
+  // 这份 request 是**所有融合目标共享**的那一层；每个引擎自己的 settings
+  // 由 `targets` 携带（fanout 会 `{...request, settings}` 合起来，所以
+  // `settings.apiKey` 本来就送得到，不需要在这里再补）。
+  //
+  // 唯一需要补的是 `searxng`：`executeSearxngSearch` 读的是
+  // `options.searxng`（原始 config 段），不是 `options.settings.embedded`，
+  // 而融合路径此前不传它，于是随包实例在融合里永远报「配置缺失」。
+  // 注意默认安装时 `config.searxng` 本身就是 undefined——所以这条修复要
+  // 配合 execute 侧回退到 settings.embedded 才完整，见 searxng.ts。
   const request = {
     mode: 'search' as const,
     query,
     maxResults: options.maxResults,
     timeoutMs,
     settings: {},
+    searxng: config.searxng,
   };
   const budgetMs = aggregateDeadlineMs(config);
   // 不再有融合结果缓存：曾有一份短期磁盘缓存，把重复查询变成一次磁盘读取，

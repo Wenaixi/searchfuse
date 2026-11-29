@@ -227,7 +227,7 @@ function toServeRequest(args: string[]): { endpoint: string; params: Record<stri
   };
   const query = flag('--query');
   if (query === undefined) return undefined;
-  const params: Record<string, string> = { q: query, source: flag('--source') ?? 'web' };
+  const params: Record<string, string> = { q: query };
   const max = flag('--max-results');
   if (max !== undefined) params.max = max;
   return { endpoint: '/v1/search', params };
@@ -501,7 +501,7 @@ export default function searchfuse(pi: ExtensionAPI): void {
       if (query === undefined) {
         return { content: [{ type: 'text', text: 'web_search 需要一个非空的 query 参数。' }], isError: true };
       }
-      const raw = await fetchOrSpawn(['--query', query, '--source', 'web'], signal);
+      const raw = await fetchOrSpawn(['--query', query], signal);
       if (raw === undefined) {
         return {
           content: [{ type: 'text', text: '搜索暂时不可用（超时或无法启动本地聚合器）。' }],
