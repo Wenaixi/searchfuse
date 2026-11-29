@@ -167,6 +167,19 @@ function enabledEngines(): Array<{ name: string; shortcut?: string }> {
 }
 
 /** 常量的响应头。`no-store`：这是搜索，不该被任何中间层缓存。 */
+/**
+ * 查询串里的正整数，与 `kernel.ts` 的 `takeNumber` 同一判据。
+ *
+ * `Number(raw) || undefined` 挡不住 `Infinity` 与 `1e999`——两者都是
+ * truthy。而 `setTimeout(fn, Infinity)` 会被 Node 截成 1ms，于是「不设
+ * 上限」的请求立即超时，报出来的却是 `timed out after Infinity ms`。
+ */
+function positiveInt(raw: string | null): number | undefined {
+  if (raw === null || raw === '') return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 const JSON_HEADERS = {
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
@@ -320,12 +333,14 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
       }
       const options = {
         query,
-        maxResults: Number(url.searchParams.get('max') ?? '') || undefined,
-        // 客户端带过来的预算：插件按自己的宿主预算计算，配置里的
-        // aggregate.deadlineMs 也经这里下发。不传就退回服务端默认值，
-        // 于是这些设置不会变成哑设置。
-        timeoutMs: Number(url.searchParams.get('timeout') ?? '') || undefined,
-        deadlineMs: Number(url.searchParams.get('deadline') ?? '') || undefined,
+        maxResults: positiveInt(url.searchParams.get('max')),
+        // 与 `kernel.ts` 的 `takeNumber` 同一判据：只接受有限的、大于 0 的数。
+        // 早前这里是 `Number(raw) || undefined`，而 `Number('Infinity')` 与
+        // `Number('1e999')` 都得到 `Infinity`（truthy，不被 `||` 吃掉）——
+        // 于是 setTimeout(Infinity) 被 Node 截成 1ms，一次「不设上限」的请求
+        // 反而立即超时。两条入口对同一个参数不能宽严不一。
+        timeoutMs: positiveInt(url.searchParams.get('timeout')),
+        deadlineMs: positiveInt(url.searchParams.get('deadline')),
         config,
         // 冷却控制器：服务是三端（含 omp）跑搜索的路径之一，不传它
         // 被额度耗尽的引擎就永远不会被跳过（见 kernel.ts 同一处注释）。
@@ -436,7 +451,8 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
       ready.reject(
         new Error(
           `No candidate port was usable (tried ${triedPorts.join(', ')}). ` +
-            'Stop another searchfuse instance, or set serve.port to a free number.',
+            'Stop another searchfuse instance, or set serve.port to a free number. ' +
+            `To find the holder: \`netstat -ano | findstr :${triedPorts[0] ?? 0}\` (Windows) or \`lsof -i :${triedPorts[0] ?? 0}\` (POSIX).`,
         ),
       );
       return;
@@ -459,8 +475,9 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
     if (portLevel) {
       ready.reject(
         new Error(
-          `Port ${options.port} could not be bound (${error.code}). Leave serve.port at 0 so ` +
-            'searchfuse can pick a deterministic candidate derived from your ~/.searchfuse directory.',
+          `Port ${options.port} could not be bound (${error.code}). Find the holder with ` +
+            `\`netstat -ano | findstr :${options.port}\` (Windows) or \`lsof -i :${options.port}\` (POSIX), ` +
+            'then either stop it or set serve.port to a free port.',
         ),
       );
       return;
@@ -485,10 +502,26 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
     // 状态目录的服务，而不是恰好占着那个端口的别的程序。
     try {
       fs.mkdirSync(path.dirname(runtimePath()), { recursive: true, mode: 0o700 });
+      // 与 config / serve-token 一致：先写同目录临时文件再 rename，避免写到
+      // 一半被 kill 留下一截 JSON（那会被四处读取函数当成「文件不在」，虽然
+      // 良性，但会让并发启动的判定抖动）。
+      //
+      // 权限：`runtime.json` 里带一份 token 副本，所以它和 `serve-token` 一样
+      // 需要 0600。**Windows 上 chmod 静默无效**（本仓库在 serve-token 那里
+      // 已经如实记录过这一点），实际保护靠目录 ACL；POSIX 上这条是硬的。
+      const target = runtimePath();
+      const tmp = `${target}.${process.pid}.tmp`;
       fs.writeFileSync(
-        runtimePath(),
+        tmp,
         `${JSON.stringify({ port: boundPort, pid: process.pid, fingerprint, startedAt: new Date().toISOString(), version, token: options.token }, null, 2)}\n`,
+        { mode: 0o600 },
       );
+      fs.renameSync(tmp, target);
+      try {
+        fs.chmodSync(target, 0o600);
+      } catch {
+        // Windows 上无效，POSIX 上再确认一次。
+      }
     } catch {
       // 运行时文件是诊断用的，写不了不影响服务本身。
     }

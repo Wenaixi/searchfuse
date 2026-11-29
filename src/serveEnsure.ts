@@ -53,7 +53,17 @@ export function readServeRuntimeFile(
   try {
     const raw = fs.readFileSync(file, 'utf-8');
     const parsed = JSON.parse(raw) as { port?: unknown; token?: unknown };
-    if (typeof parsed.port !== 'number' || !Number.isInteger(parsed.port)) return undefined;
+    // 端口范围也要校验：`Number.isInteger` 会让 70000 / -5 / 999999 通过，
+    // 而 `http.request` 对它们同步抛 `ERR_SOCKET_BAD_PORT`。一个半写崩溃
+    // 留下的坏文件就会让「服务明明在跑却完全认不出」，甚至宿主报未捕获异常。
+    if (
+      typeof parsed.port !== 'number' ||
+      !Number.isInteger(parsed.port) ||
+      parsed.port < 1 ||
+      parsed.port > 65535
+    ) {
+      return undefined;
+    }
     if (typeof parsed.token !== 'string' || parsed.token === '') return undefined;
     return { port: parsed.port, token: parsed.token };
   } catch {
@@ -194,11 +204,19 @@ function readServeTokenFile(file = serveTokenPath()): string | undefined {
 export async function findRunningServe(
   file = runtimePath(),
 ): Promise<number | undefined> {
+  const identity = identityOf(os.homedir());
   const fromFile = readServeRuntimeFile(file);
-  if (fromFile !== undefined && (await healthOnce(fromFile.port))) {
+  // **文件分支也要验指纹。** 早先它只探 `/healthz` 200 就认，而
+  // `runtime.json` 是会在服务被 kill 时残留的（`close()` 跑不到），
+  // 端口随后可能被别的程序接手——那时代码会把带 Bearer token 的请求
+  // 发到那个程序。第二分支走 `discoverServe` 有指纹校验，两条必须一致。
+  if (
+    fromFile !== undefined &&
+    (await identityOnce(fromFile.port)) === identity.fingerprint &&
+    (await healthOnce(fromFile.port))
+  ) {
     return fromFile.port;
   }
-  const identity = identityOf(os.homedir());
   const discovered = await discoverServe(identity.fingerprint, identity.ports);
   if (discovered === undefined) return undefined;
   return (await healthOnce(discovered.port)) ? discovered.port : undefined;

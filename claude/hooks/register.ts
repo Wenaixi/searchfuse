@@ -204,6 +204,10 @@ async function readServeRuntime(
       if (
         typeof parsed.port === 'number' &&
         Number.isInteger(parsed.port) &&
+        // 范围：`http.request` 对 70000 这类端口同步抛 ERR_SOCKET_BAD_PORT，
+        // 一个半写崩溃留下的坏文件会让整条定位链抛错。
+        parsed.port >= 1 &&
+        parsed.port <= 65535 &&
         typeof parsed.token === 'string' &&
         parsed.token !== ''
       ) {
