@@ -78,7 +78,6 @@ function looksLikeOption(word: string): boolean {
  * 知道。三宿主的残留参数正是靠这条拒绝被暴露出来的。
  */
 const REMOVED_OPTIONS: Record<string, string> = {
-  '--url': 'page fetch was removed; searchfuse only does web search',
   '-u': 'page fetch was removed; searchfuse only does web search',
   '--source': 'X search was removed; searchfuse only does web search',
   '-s': 'X search was removed; searchfuse only does web search',

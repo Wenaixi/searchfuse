@@ -528,6 +528,14 @@ export function claudeUserConfigPath(): string {
  * 在表面显示「omp 接上了没」「Claude Code 的插件加载成没成」，而这件事
  * 只能靠看文件回答——没有哪个宿主提供「你现在有没有接上我」的接口。
  */
+/**
+ * **注意：这套 `HostStatus` 在 `src` 里没有生产消费者**，只有测试在调。
+ * dsh 卡片用的是自己那份（`dsh/index.ts` 的 `claudeHostStatus` /
+ * `ompHostStatus`），两者已经漂移（那份没有 `wired` 字段）。
+ *
+ * 保留它是因为删掉要连带清 `ompWired` / `CLAUDE_MOD_FILES` 等辅助，
+ * 而它们与安装路径共用。若确认无外部调用方，可以整块删除。
+ */
 export interface HostStatus {
   /** 扩展/技能文件是否已经落地。 */
   installed: boolean;

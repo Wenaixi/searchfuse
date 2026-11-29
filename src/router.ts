@@ -33,6 +33,13 @@ export interface SourcePlan {
    * explicit empty entry (status "unavailable") so a machine consumer sees the
    * source was asked for and could not be reached.
    */
+  /**
+   * 「来源被请求了，但没有任何东西能服务它」。
+   *
+   * **当前不可达**：`Source` 收窄成只剩 `'web'` 之后，`planRun` 只构造
+   * 单条 web 计划、从不设这个字段。保留它是因为恢复第二个来源时这条路径
+   * 是正确的（空条目 + warnings），届时直接用得上。
+   */
   unavailable?: boolean;
 }
 
