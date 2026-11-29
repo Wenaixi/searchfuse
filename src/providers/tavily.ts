@@ -6,6 +6,7 @@
 // （一条带已知安全公告的 axios 依赖链），所以已弃用。参考
 // https://docs.tavily.com/documentation/api-reference/endpoint/search
 import { ApiKeyFailureError, isQuotaFailureMessage, splitApiKeys } from '../util/apiKeys.ts';
+import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { requestText } from '../util/timedRequest.ts';
@@ -98,12 +99,12 @@ export async function executeTavilySearch(options: EngineRequest): Promise<Engin
 
   const data = JSON.parse(text) as TavilyResponse;
 
-  const items = (data.results ?? []).map((r) => ({
+  const items = asArray<TavilyResult>(data.results).map((r) => ({
     title: r.title ?? '',
     url: r.url ?? '',
     snippet: r.content ?? '',
     source: r.url ? safeHostname(r.url) : undefined,
-  }));
+  })).filter((item) => item.url !== ''); // 空 url 指向无处，丢掉
 
   const result = {
     summary:

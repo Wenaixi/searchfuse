@@ -4,6 +4,7 @@
 // 没有小时上限，每个组织每月 100,000 次免费请求。
 // 返回结果是带摘要的排序页面，不含成文答案，所以摘要只是机械拼接。
 import { ApiKeyFailureError, isQuotaFailureMessage, splitApiKeys } from '../util/apiKeys.ts';
+import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { requestText } from '../util/timedRequest.ts';
@@ -99,7 +100,7 @@ export async function executeKeenableSearch(options: EngineRequest): Promise<Eng
 
   const data = JSON.parse(text) as KeenableResponse;
 
-  const items = (data.results ?? []).map((r) => {
+  const items = asArray<KeenableResult>(data.results).map((r) => {
     const item: {
       title: string;
       url: string;
@@ -117,7 +118,7 @@ export async function executeKeenableSearch(options: EngineRequest): Promise<Eng
       item.published_at = r.published_at;
     }
     return item;
-  });
+  }).filter((item) => item.url !== ''); // 空 url 指向无处，丢掉
 
   const summary =
     items.length > 0

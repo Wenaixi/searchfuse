@@ -210,7 +210,8 @@ describe('端点把冷却控制器接进真实链路', () => {
     const recorded = JSON.parse(fs.readFileSync(stateFile, 'utf-8')) as {
       engineCooldowns?: Record<string, unknown>;
     };
-    expect(recorded.engineCooldowns?.firecrawl).toBeDefined();
+    // 融合路径按 keyIndex 0 记录，键是 `firecrawl::key:0`。
+      expect(recorded.engineCooldowns?.['firecrawl::key:0']).toBeDefined();
   }, 30_000);
 
   // `/v1/search` 才是 omp 真正走的路径（见 omp/extension.ts 的 toServeRequest），
@@ -255,7 +256,8 @@ describe('端点把冷却控制器接进真实链路', () => {
     const recorded = JSON.parse(fs.readFileSync(stateFile, 'utf-8')) as {
       engineCooldowns?: Record<string, unknown>;
     };
-    expect(recorded.engineCooldowns?.firecrawl).toBeDefined();
+    // 融合路径按 keyIndex 0 记录，键是 `firecrawl::key:0`。
+      expect(recorded.engineCooldowns?.['firecrawl::key:0']).toBeDefined();
   }, 30_000);
 
 });

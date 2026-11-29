@@ -16,6 +16,7 @@
 import { ApiKeyFailureError, isQuotaFailureMessage, splitApiKeys } from '../util/apiKeys.ts';
 import { safeHostname } from '../util/host.ts';
 import { redactSecrets } from '../util/redact.ts';
+import { asArray } from '../util/asArray.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
 import { resolveEndpoint } from './endpoint.ts';
@@ -139,6 +140,20 @@ export async function executeAnySearch(options: EngineRequest): Promise<EngineOu
           : message,
       );
     }
+    // **降级后的 429 走匿名分支，401/403 不走。**
+    //
+    // 降级重试之后 `apiKey` 变量仍非空，早先只看它，于是匿名池的 429 落进
+    // 下面的 ApiKeyFailureError，链式路径把它当成「这把 key 有问题」去换
+    // 下一把——多密钥用户逐把撞同一个匿名池，而问题根本不在 key 上。
+    //
+    // 但 401/403 不同：它是「这个 key 无效」的信号。带 key 被拒、降级到
+    // 匿名仍被拒，说明匿名档也不接受这次请求，而用户的 key 确实有问题——
+    // 那正是该让链式换下一把 key 的情形。
+    if (keyRejected && response.status === 429) {
+      throw new Error(
+        `anysearch's anonymous pool is rate-limited for now. Set a free key for your own quota: searchfuse config set anysearch.apiKey <key>`,
+      );
+    }
     // 402 表示配额已耗尽：这属于让冷却层挂起一整天的配额类，而不是反复去撞。
     if (response.status === 402 || isQuotaFailureMessage(detail)) {
       throw new ApiKeyFailureError(
@@ -163,7 +178,7 @@ export async function executeAnySearch(options: EngineRequest): Promise<EngineOu
     throw new Error(`anysearch API error: ${detail || data.code}`);
   }
 
-  const results = data.data?.results ?? [];
+  const results = asArray<AnySearchResult>(data.data?.results);
   const rawItems = results
     .slice(0, maxResults)
     .map((r) => {

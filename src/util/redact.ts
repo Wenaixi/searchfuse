@@ -9,8 +9,11 @@
  * a leaked key does not.
  */
 const TOKEN_SHAPES: RegExp[] = [
-  // Vendor-prefixed keys (OpenAI/Anthropic sk-, Stripe rk/pk, Slack xox*).
-  /\b(?:sk|rk|pk|xox[a-z])-[A-Za-z0-9_-]{12,}\b/g,
+  // Vendor-prefixed keys (OpenAI/Anthropic sk-, Stripe rk/pk, Slack xox*,
+  // Tavily tvly-, Firecrawl fc-). 后两个是本仓库自用引擎的固定前缀；
+  // 早先不在形状网里，只能靠「已知密钥精确替换」兜住，而上游错误体回显
+  // 的是**另一家**的 key 时就漏了。
+  /\b(?:sk|rk|pk|xox[a-z]|tvly|fc)-[A-Za-z0-9_-]{12,}\b/g,
   // Google API keys.
   /\bAIza[A-Za-z0-9_-]{20,}\b/g,
   // GitHub tokens.
@@ -100,8 +103,10 @@ export function redactSecrets(
 ): string {
   let out = text;
   for (const secret of knownSecrets) {
-    // Very short strings would tear unrelated text: real keys are longer.
-    if (secret && secret.length >= 6) {
+    // 4 而不是 6：配置层对 apiKey 不设下限（网关发多短的 key 就是多短），
+    // 而 6 会让 `ab12` 这种被上游原样回显时漏过。4 以下仍跳过，否则
+    // 太短的串会把无关正文拆碎。
+    if (secret && secret.length >= 4) {
       out = out.split(secret).join('[redacted]');
     }
   }

@@ -3,6 +3,7 @@
 // 不编造相关度评分。Exa 返回带高亮摘要的排序链接，但不写成文答案，
 // 所以这里的摘要只是机械拼接，并附一条警告，提示读者直接从 items 取证据。
 import { redactSecrets } from '../util/redact.ts';
+import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
@@ -96,7 +97,7 @@ export async function executeExaSearch(options: EngineRequest): Promise<EngineOu
 
   const data = JSON.parse(text) as ExaResponse;
 
-  const items = (data.results ?? []).map((r) => {
+  const items = asArray<ExaResult>(data.results).map((r) => {
     const item: {
       title: string;
       url: string;
@@ -114,7 +115,7 @@ export async function executeExaSearch(options: EngineRequest): Promise<EngineOu
       item.published_at = r.publishedDate;
     }
     return item;
-  });
+  }).filter((item) => item.url !== ''); // 空 url 指向无处，丢掉
 
   const summary =
     items.length > 0

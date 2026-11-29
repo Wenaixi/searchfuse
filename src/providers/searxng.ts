@@ -9,6 +9,7 @@
 // 只贡献一份排序列表。不因此调高权重：RRF 融合衡量的是独立来源之间的共识，
 // 抬高单一来源的票数只会扭曲它。
 import { redactSecrets } from '../util/redact.ts';
+import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
@@ -85,7 +86,7 @@ export async function executeSearxngSearch(options: EngineRequest): Promise<Engi
     );
   }
 
-  const items = (data.results ?? [])
+  const items = asArray<SearxngResult>(data.results)
     .filter((r): r is SearxngResult & { url: string } => typeof r.url === 'string' && r.url !== '')
     .slice(0, maxResults)
     .map((r) => {

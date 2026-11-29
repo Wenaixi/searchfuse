@@ -31,10 +31,13 @@ describe('redactSecrets', () => {
     expect(redactSecrets(text)).toBe(text);
   });
 
-  it('ignores empty and too-short known secrets', () => {
-    expect(redactSecrets('code ab12 failed', ['ab12', undefined, null, ''])).toBe(
-      'code ab12 failed',
-    );
+  it('redacts every known secret of four characters or more', () => {
+    // 门槛从 6 降到 4：配置层对 apiKey 不设下限（网关发多短的 key 就是多短），
+    // 而 `ab12` 这种被上游原样回显时会整段漏过。4 以下仍跳过，否则太短的串
+    // 会把无关正文拆碎——这里用 `abc` 守住那条边界。
+    expect(redactSecrets('code ab12 failed', ['ab12'])).toBe('code [redacted] failed');
+    expect(redactSecrets('code abc failed', ['abc'])).toBe('code abc failed');
+    expect(redactSecrets('code x failed', [undefined, null, ''])).toBe('code x failed');
   });
 
   it('strips URL userinfo, the shape proxy URLs leak credentials in', () => {
