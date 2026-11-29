@@ -12,17 +12,15 @@
         "skipLibCheck": true,
         "forceConsistentCasingInFileNames": true,
         "allowImportingTsExtensions": true,
+        // 只做类型检查，不产出：实际构建走 `vite build` 与
+        // `tsconfig.dsh.json`。`allowImportingTsExtensions` 要求 noEmit，
+        // 所以这里必须是 true；下面那些 emit 选项在 noEmit 下不生效，
+        // 已删除以免误导。
         "noEmit": true,
-        "outDir": "./dist",
-        "rootDir": "./",
-        "declaration": true,
-        "declarationMap": true,
-        "sourceMap": true,
         "resolveJsonModule": true
     },
     "include": [
         "src/**/*",
-        "test/**/*",
         "vite.config.ts",
         "omp/host-types.d.ts"
     ],

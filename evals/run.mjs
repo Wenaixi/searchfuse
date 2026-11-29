@@ -126,7 +126,10 @@ async function main() {
 
   for (const testCase of cases) {
     const reason = skipReason(testCase.requirement, caps);
-    const command = `modsearch ${testCase.args.join(' ')}`;
+    // 记录实际跑的东西，而不是一个从没装过的命令名。早先这里写死
+    // `modsearch`，而项目早已改名 searchfuse；读证据 artifact 的人会去找
+    // 一个不存在的可执行文件。
+    const command = `searchfuse ${testCase.args.join(' ')}`;
     const base = {
       case: testCase.id,
       title: testCase.title,
