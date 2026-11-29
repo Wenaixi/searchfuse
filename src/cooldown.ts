@@ -288,8 +288,13 @@ export function classifyQuota(error: unknown, now: Date): Date | null {
   const looksRateLimited = /rate.?limit|too many requests|\b429\b/i.test(message);
   // Tavily's monthly plan cap (432) and PAYGO cap (433) are a spent monthly
   // budget carried in the status code, not a per-second blip.
-  const monthlyQuota = /\bhttp 43[23]\b/i.test(message);
-  // `"reason":"credits"` 这类 JSON 字段写法。它们与上面的 monthlyQuota 一样，
+  const monthlyStatus = /\bhttp 43[23]\b/i.test(message);
+  // 402 Payment Required 也是花光的预算，而且它是**大多数** provider 表达
+  // 「额度用尽」的方式：anysearch/keenable 写 `(HTTP 402)`，firecrawl/exa
+  // 写 "out of credits"。早先只有 432/433 走月度 TTL，于是这些月度额度被
+  // 记成 45 分钟，每 45 分钟重撞同一堵月墙——而注释明说配额类要挂一整天。
+  const paymentRequired = /\bhttp 402\b|\b402 payment required\b/i.test(message);
+  // `"reason":"credits"` 这类 JSON 字段写法。它们与上面的 monthlyStatus 一样，
   // 是花光的预算。
   //
   // 两条约束同时要满足，缺一条就会错：
@@ -311,8 +316,13 @@ export function classifyQuota(error: unknown, now: Date): Date | null {
       message,
     );
   const looksQuota =
-    monthlyQuota ||
+    monthlyStatus ||
+    paymentRequired ||
     creditReason ||
+    // 裸状态码也算：`tavily returned 432` 这类消息没有「quota」字样，
+    // 但它就是月度额度耗尽。早先它在这个判据上被直接丢弃，等于该次失败
+    // 完全不记冷却、下次照旧撞墙。
+    /\b43[23]\b/i.test(message) ||
     /quota|out of credit|insufficient (?:balance|credit)|credits? (?:exhausted|used up)|balance|Resets? in/i.test(
       message,
     );
@@ -325,7 +335,11 @@ export function classifyQuota(error: unknown, now: Date): Date | null {
   // 恢复时间按精度从高到低：显式的 retry_after_seconds → "Resets in 94h19m9s"
   // → 兜底 TTL。用到服务器自己给的秒数，就不会出现「冷却早结束、又撞一次」。
   const resetMs = parseRetryAfterSeconds(message) ?? parseResetDuration(message);
-  const fallbackMs = monthlyQuota ? MONTHLY_COOLDOWN_MS : DEFAULT_COOLDOWN_MS;
+  // 月度额度（432/433 状态码、402 Payment Required、或 JSON 里的额度码）
+  // 一律挂一整天；其余配额类 45 分钟。服务器给了精确恢复时间时仍以它为准。
+  const monthly =
+    monthlyStatus || paymentRequired || creditReason;
+  const fallbackMs = monthly ? MONTHLY_COOLDOWN_MS : DEFAULT_COOLDOWN_MS;
   // **必须验证结果日期有效。** 秒数本身有限不代表 `now + 秒数*1000` 还是有限：
   // 上游正文由外部控制，一个 `"retry_after_seconds":99999999999999` 就会算出
   // Invalid Date。而 `Date` 对象永远 truthy，`if (!until)` 拦不住它，于是

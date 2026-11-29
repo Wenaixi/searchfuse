@@ -2,6 +2,7 @@
 // HTTP 引擎相同的形状，用内置的 fetch 和超时即取消的 AbortController，
 // 直接与 Firecrawl v2 REST API 通信。
 import { ApiKeyFailureError, isQuotaFailureMessage, splitApiKeys } from '../util/apiKeys.ts';
+import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { requestText } from '../util/timedRequest.ts';
@@ -158,12 +159,12 @@ async function firecrawlSearch(options: EngineRequest): Promise<EngineOutput> {
     resolveExplicitProxy(options.settings.proxy),
   );
 
-  const items = (data.data?.web ?? []).map((r) => ({
+  const items = asArray<FirecrawlWebResult>(data.data?.web).map((r) => ({
     title: r.title ?? '',
     url: r.url ?? '',
     snippet: r.description ?? '',
     source: r.url ? safeHostname(r.url) : undefined,
-  }));
+  })).filter((item) => item.url !== ''); // 空 url 指向无处，丢掉
 
   const summary =
     items.length > 0

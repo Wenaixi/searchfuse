@@ -419,16 +419,23 @@ function recordFusedCooldowns(
       // 六次读盘，而绝大多数时候是空操作。
       //
       // 键要过 cooldownStateKey（内含 canonicalEngineName），否则别名的引擎
-      // 名（`antigravity-cli` vs `agy`）查不到自己那条。
-      const stateKey = cooldownStateKey(outcome.engine);
+      // 名（`antigravity-cli` vs `agy`）查不到自己那条。按 keyIndex 0 查，
+      // 与上面的记录对称；引擎级那条留给旧 state.json 的兼容回退。
+      const stateKey = cooldownStateKey(outcome.engine, 0);
       if (controller.state.engineCooldowns[stateKey] !== undefined) {
-        controller.clear(outcome.engine);
+        controller.clear(outcome.engine, 0);
       }
       continue;
     }
     if (outcome.reason === undefined) continue;
     try {
-      const entry = controller.record(outcome.engine, outcome.reason);
+      // **必须带 keyIndex 0。** 融合路径每个引擎只跑一次、用的永远是重排后
+      // 的首个 key（见 runFused 里 `effective.apiKey` 那段），所以失败的那
+      // 一把就是索引 0。早先这里不传，记成了**引擎级**键——而
+      // `coolingEntry` 对引擎级键有一条「对所有 key 生效」的兼容回退，
+      // 于是下次融合把整个引擎跳过，双 key 用户的 key1 明明可用也被连坐。
+      // 链式路径一直传 keyIndex，两条路径的行为因此相反。
+      const entry = controller.record(outcome.engine, outcome.reason, 0);
       if (entry) {
         notes.push(
           `The ${outcome.engine} engine hit a lasting limit (quota or region) and is now cooling until ${entry.until}.`,

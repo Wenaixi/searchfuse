@@ -4,8 +4,10 @@
 // 接入：没有密钥就无法验证它的请求形状。结果是带摘要的排序页面，没有
 // 成文答案，所以 summary 是机械拼出来的。
 import { requestText } from '../util/timedRequest.ts';
+import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
+import { redactSecrets } from '../util/redact.ts';
 import type { EngineOutput, EngineRequest, SearchEngine } from './index.ts';
 
 const DEFAULT_MAX_RESULTS = 10;
@@ -47,7 +49,8 @@ export async function executeYoucomSearch(options: EngineRequest): Promise<Engin
   );
 
   if (!response.ok) {
-    const detail = text.trim();
+    // 与其他六家一致：外部正文进消息前先脱敏。youcom 早先是唯一漏掉这一步的。
+    const detail = redactSecrets(text.trim(), [options.settings.baseURL]);
     // 免密钥池由这个 IP 上的所有人共用，所以这里的 429 跟用户配置了什么无关。
     // 它每天重置，下一次运行换个引擎就是了，因此不计入配额冷却。
     if (response.status === 429) {
@@ -62,7 +65,7 @@ export async function executeYoucomSearch(options: EngineRequest): Promise<Engin
 
   const data = JSON.parse(text) as YoucomResponse;
 
-  const items = (data.results?.web ?? []).map((r) => {
+  const items = asArray<YoucomWebResult>(data.results?.web).map((r) => {
     const item: {
       title: string;
       url: string;
@@ -80,7 +83,7 @@ export async function executeYoucomSearch(options: EngineRequest): Promise<Engin
       item.published_at = r.page_age;
     }
     return item;
-  });
+  }).filter((item) => item.url !== ''); // 空 url 指向无处，丢掉
 
   const summary =
     items.length > 0

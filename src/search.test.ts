@@ -642,7 +642,10 @@ describe('fused mode records cooldown (cross-platform)', () => {
       runSearch({ query: 'q', config, env: BARE_ENV, timeoutMs: 20_000, cooldown: controller }),
     ).rejects.toThrow(/Every engine|failed/);
     vi.unstubAllGlobals();
-    const recorded = loadCooldownState(p).engineCooldowns['firecrawl'];
+    // 融合路径现在按 keyIndex 0 记录（见 recordFusedCooldowns 的注释），
+    // 所以键是 `firecrawl::key:0` 而不是引擎级的 `firecrawl`。后者只作为
+    // 旧 state.json 的兼容回退保留。
+    const recorded = loadCooldownState(p).engineCooldowns['firecrawl::key:0'];
     expect(recorded).toBeDefined();
     expect(recorded.until).toBeTruthy();
   }, 30_000);
