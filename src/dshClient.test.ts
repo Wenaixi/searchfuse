@@ -1576,11 +1576,14 @@ describe('the exposure matrix', () => {
   // Each form is verified through savePayload, which is what the card
   // actually sends: a helper asserted directly would prove nothing about
   // what reaches the file.
+  // 后端 `applyCardSettings` 读 `patch.expose.aggregate` 与 `patch.expose.tool`
+  // 两个扁平字段。早先这张表写的是 `{ enabled, expose: {…} }` 嵌套形状——后端
+  // 读不到，却因为断言就这么写而一路绿到底。`enabled` 现在走独立通道。
   const forms = [
-    ['both', { enabled: true, expose: { aggregate: true, tool: true } }],
-    ['aggregate', { enabled: true, expose: { aggregate: true, tool: false } }],
-    ['tool', { enabled: true, expose: { aggregate: false, tool: true } }],
-    ['off', { enabled: false, expose: { aggregate: false, tool: false } }],
+    ['both', { aggregate: true, tool: true }],
+    ['aggregate', { aggregate: true, tool: false }],
+    ['tool', { aggregate: false, tool: true }],
+    ['off', { aggregate: false, tool: false }],
   ];
 
   it('seeds the draft from the file rather than guessing a form', () => {
@@ -1642,12 +1645,17 @@ describe('per-engine proxy and tool name fields', () => {
     expect(card.savePayload(SUMMARY, draft).toolName).toBe('my_search');
   });
 
-  it('carries the exposure change on its own, with no text edit', () => {
+  it('turns the engine off when the form means off', () => {
+    // `off` 不只是「两个曝光标记都关」，它还意味着这个引擎退出自动路由。
+    // 这两件事在后端是两个独立字段（`expose` 与 `enabled`），所以卡片必须
+    // 同时提交它们，否则用户选了 off，文件里只是「不作为工具」，引擎照旧
+    // 参与自动路由。
     const card = cardOf();
     const draft = card.nextDraft(SUMMARY, 'tavily');
     draft.exposeState = 'off';
     const payload = card.savePayload(SUMMARY, draft);
-    expect(payload.expose).toEqual({ enabled: false, expose: { aggregate: false, tool: false } });
+    expect((payload.enabled as Record<string, unknown>).tavily).toBe(false);
+    expect(payload.expose).toEqual({ aggregate: false, tool: false });
   });
 });
 

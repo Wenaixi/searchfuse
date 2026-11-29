@@ -538,18 +538,34 @@ hostWindow.__ModuleLoader__.load({
       return 'off';
     }
 
-    /** 某个状态所代表的 `enabled`/`expose`。 */
-    function stateToSetting(state: string): Bag {
+    /**
+     * 某个状态所代表的曝光标记。
+     *
+     * **只返回 `{aggregate, tool}`**，不含 `enabled`。后端读的是
+     * `patch.expose.aggregate` 与 `patch.expose.tool` 两个扁平字段；早先
+     * 这里返回 `{ enabled, expose: {…} }` 整个塞进 `payload.expose`，后端
+     * 拿到的 `patch.expose.aggregate` 是 undefined，`next` 为空对象，
+     * `Object.keys(next).length > 0` 判假，于是**一个字都不写**——用户
+     * 改了形态、看到「已保存」，配置里却没动。
+     *
+     * `enabled` 走另一条通道：`payload.enabled[editName]`，见 savePayload。
+     */
+    function stateToExpose(state: string): Bag {
       if (state === 'off') {
-        return { enabled: false, expose: { aggregate: false, tool: false } };
+        return { aggregate: false, tool: false };
       }
       if (state === 'both') {
-        return { enabled: true, expose: { aggregate: true, tool: true } };
+        return { aggregate: true, tool: true };
       }
       if (state === 'tool') {
-        return { enabled: true, expose: { aggregate: false, tool: true } };
+        return { aggregate: false, tool: true };
       }
-      return { enabled: true, expose: { aggregate: true, tool: false } };
+      return { aggregate: true, tool: false };
+    }
+
+    /** 某个状态是否意味着「这个引擎不参与自动路由」。 */
+    function stateIsOff(state: string): boolean {
+      return state === 'off';
     }
 
     /** 状态包含独立工具时显示的工具名。 */
@@ -921,9 +937,8 @@ hostWindow.__ModuleLoader__.load({
           enabled[name] = after;
         }
       });
-      if (Object.keys(enabled).length > 0) {
-        payload.enabled = enabled;
-      }
+      // `enabled` 留到最后统一挂到 payload：处理曝光形态时可能再往里补一条
+      // （`off` 形态要把这个引擎关掉），而那句挂载必须在补完之后。
       if (draft.engine !== summary.engine) {
         payload.engine = draft.engine;
       }
@@ -943,10 +958,15 @@ hostWindow.__ModuleLoader__.load({
         draft.proxy !== '' ||
         (exposesTool && draft.toolName !== '' && draft.toolName !== pristine.toolName);
       // 露出形态单独传递：换一种形态就是一次改动，无论有没有任何文本框
-      // 动过。
+      // 动过。`expose` 只带 {aggregate, tool}；`off` 形态还额外把引擎关掉，
+      // 走 payload.enabled（后端对它的语义是「移除覆盖项等于启用」，
+      // 所以只有 true 值得写，false 见上面 chainEngines 那段）。
       if (editName !== '' && draft.exposeState !== pristine.exposeState) {
         payload.target = editName;
-        payload.expose = stateToSetting(draft.exposeState);
+        payload.expose = stateToExpose(draft.exposeState);
+        if (stateIsOff(draft.exposeState) && !stateIsOff(pristine.exposeState)) {
+          enabled[editName] = false;
+        }
       }
       if (editName !== '' && edited) {
         payload.target = editName;
@@ -1100,6 +1120,10 @@ hostWindow.__ModuleLoader__.load({
         if (Object.keys(changed).length > 0) {
           payload.hostEnabled = changed;
         }
+      }
+
+      if (Object.keys(enabled).length > 0) {
+        payload.enabled = enabled;
       }
 
       return payload;
@@ -2090,6 +2114,83 @@ hostWindow.__ModuleLoader__.load({
             ? null
             : h('p', { key: key, className: 'sf-hint' }, text);
 
+        // 宿主接入区：omp 与 Claude Code。
+        //
+        // 每张卡片回答一个问题：「这个 harness 现在真的在用 searchfuse 吗」。
+        // 它把两件事并排显示 —— 用户想不想接（开关）与实际接上了没（状态
+        // 徽章）—— 因为两者不同步正是最需要被看见的那类故障：开关写着开、
+        // 文件却没装，或者装着旧版本。
+        var hostBlock = null;
+        var hostsInfo = (summary && summary.hosts) || null;
+        if (hostsInfo !== null) {
+          var hostDefs = [
+            { key: 'claudeCode', label: 'Claude Code', status: hostsInfo.claudeCode },
+            { key: 'omp', label: 'omp', status: hostsInfo.omp },
+          ];
+          var hostCards = hostDefs.map((def) => {
+            var status = def.status || {};
+            var on =
+              typeof draft.hostEnabled?.[def.key] === 'boolean'
+                ? draft.hostEnabled[def.key]
+                : hostsInfo.enabled?.[def.key] !== false;
+            // 状态判定按「最具体的那个问题」优先：缺文件比过期更严重，
+            // 一个装了一半的宿主不该只被标成「过期」。
+            var badges: any[] = [];
+            if (status.missing?.length > 0) {
+              badges.push(
+                h('span', { key: 'b-missing', className: 'sf-badge sf-badge-muted' }, t.hostPartial),
+              );
+            } else if (status.stale?.length > 0) {
+              badges.push(h('span', { key: 'b-stale', className: 'sf-badge sf-badge-muted' }, t.hostStale));
+            } else if (status.installed === true) {
+              badges.push(h('span', { key: 'b-loaded', className: 'sf-badge' }, t.hostLoaded));
+            } else {
+              badges.push(
+                h('span', { key: 'b-notloaded', className: 'sf-badge sf-badge-muted' }, t.hostNotLoaded),
+              );
+            }
+            if (!on) {
+              badges.push(h('span', { key: 'b-off', className: 'sf-badge sf-badge-muted' }, t.badgeOff));
+            }
+            var needsSync =
+              on && ((status.missing?.length ?? 0) > 0 || (status.stale?.length ?? 0) > 0);
+            return h(
+              'div',
+              { key: 'host-' + def.key, className: 'sf-engine-card', 'data-host': def.key },
+              h(
+                'div',
+                { className: 'sf-card-head' },
+                h(
+                  'div',
+                  { className: 'sf-row-text' },
+                  h('span', { className: 'sf-row-name' }, def.label),
+                  h('div', { className: 'sf-badges' }, badges),
+                ),
+                h(Switch, {
+                  checked: on,
+                  label: t.hostToggleHint + ' ' + def.label,
+                  onChange: (next: any) => {
+                    draftState[1](
+                      Object.assign({}, draft, {
+                        hostEnabled: Object.assign({}, draft.hostEnabled, { [def.key]: next }),
+                      }),
+                    );
+                    noteState[1]('');
+                  },
+                }),
+              ),
+              needsSync ? h('p', { className: 'sf-hint' }, t.hostNeedsSync) : null,
+            );
+          });
+          hostBlock = h(
+            'section',
+            { key: 'host-section', className: 'sf-section', 'aria-labelledby': 'sf-host-title' },
+            h('h4', { id: 'sf-host-title', className: 'sf-section-title' }, t.hostsSection),
+            h('p', { className: 'sf-section-hint' }, t.hostsHint),
+            h('div', { style: { marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '8px' } }, hostCards),
+          );
+        }
+
         var body = null;
         // 页脚单独一份：page 视图把它放在 sf-root 末尾（吸底），
         // 折叠卡片视图把它放进卡片内部。
@@ -2869,83 +2970,6 @@ hostWindow.__ModuleLoader__.load({
                 ),
               );
           }
-        }
-
-        // 宿主接入区：omp 与 Claude Code。
-        //
-        // 每张卡片回答一个问题：「这个 harness 现在真的在用 searchfuse 吗」。
-        // 它把两件事并排显示 —— 用户想不想接（开关）与实际接上了没（状态
-        // 徽章）—— 因为两者不同步正是最需要被看见的那类故障：开关写着开、
-        // 文件却没装，或者装着旧版本。
-        var hostBlock = null;
-        var hostsInfo = (summary && summary.hosts) || null;
-        if (hostsInfo !== null) {
-          var hostDefs = [
-            { key: 'claudeCode', label: 'Claude Code', status: hostsInfo.claudeCode },
-            { key: 'omp', label: 'omp', status: hostsInfo.omp },
-          ];
-          var hostCards = hostDefs.map((def) => {
-            var status = def.status || {};
-            var on =
-              typeof draft.hostEnabled?.[def.key] === 'boolean'
-                ? draft.hostEnabled[def.key]
-                : hostsInfo.enabled?.[def.key] !== false;
-            // 状态判定按「最具体的那个问题」优先：缺文件比过期更严重，
-            // 一个装了一半的宿主不该只被标成「过期」。
-            var badges: any[] = [];
-            if (status.missing?.length > 0) {
-              badges.push(
-                h('span', { key: 'b-missing', className: 'sf-badge sf-badge-muted' }, t.hostPartial),
-              );
-            } else if (status.stale?.length > 0) {
-              badges.push(h('span', { key: 'b-stale', className: 'sf-badge sf-badge-muted' }, t.hostStale));
-            } else if (status.installed === true) {
-              badges.push(h('span', { key: 'b-loaded', className: 'sf-badge' }, t.hostLoaded));
-            } else {
-              badges.push(
-                h('span', { key: 'b-notloaded', className: 'sf-badge sf-badge-muted' }, t.hostNotLoaded),
-              );
-            }
-            if (!on) {
-              badges.push(h('span', { key: 'b-off', className: 'sf-badge sf-badge-muted' }, t.badgeOff));
-            }
-            var needsSync =
-              on && ((status.missing?.length ?? 0) > 0 || (status.stale?.length ?? 0) > 0);
-            return h(
-              'div',
-              { key: 'host-' + def.key, className: 'sf-engine-card', 'data-host': def.key },
-              h(
-                'div',
-                { className: 'sf-card-head' },
-                h(
-                  'div',
-                  { className: 'sf-row-text' },
-                  h('span', { className: 'sf-row-name' }, def.label),
-                  h('div', { className: 'sf-badges' }, badges),
-                ),
-                h(Switch, {
-                  checked: on,
-                  label: t.hostToggleHint + ' ' + def.label,
-                  onChange: (next: any) => {
-                    draftState[1](
-                      Object.assign({}, draft, {
-                        hostEnabled: Object.assign({}, draft.hostEnabled, { [def.key]: next }),
-                      }),
-                    );
-                    noteState[1]('');
-                  },
-                }),
-              ),
-              needsSync ? h('p', { className: 'sf-hint' }, t.hostNeedsSync) : null,
-            );
-          });
-          hostBlock = h(
-            'section',
-            { key: 'host-section', className: 'sf-section', 'aria-labelledby': 'sf-host-title' },
-            h('h4', { id: 'sf-host-title', className: 'sf-section-title' }, t.hostsSection),
-            h('p', { className: 'sf-section-hint' }, t.hostsHint),
-            h('div', { style: { marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '8px' } }, hostCards),
-          );
         }
 
         // MCP 区块。结构照抄官方 settings-web-search：`section` + `h4`
