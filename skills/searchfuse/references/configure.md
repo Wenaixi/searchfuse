@@ -86,7 +86,7 @@ JSON 不支持注释，所以每个字段的说明在这里：
 | `engines.<name>.enabled` | boolean | 所有引擎 | 是否允许自动路由使用该引擎。省略表示启用，但下方「需要你打开才生效」一节列出的引擎除外。设为 `false` 会排除它，设为 `true` 会删除覆盖并回到内置默认。单次显式 `--engine` 仍会强制使用该引擎。 |
 | `engines.<name>.apiKey` | string | `tavily`、`exa`、`firecrawl`、`keenable`、`anysearch` | 一个 API key，或用英文逗号分隔的多个 key。解析时会忽略空白和空项。鉴权、限流或配额失败时按顺序轮换 key。网络、5xx 或解析失败时直接切换下一个引擎。也可用环境变量 `TAVILY_API_KEY` / `EXA_API_KEY` / `FIRECRAWL_API_KEY` / `KEENABLE_API_KEY` / `ANYSEARCH_API_KEY`，环境变量优先于文件。`anysearch` 的 key 是可选的：不配就走匿名限流档，配了且被上游拒绝也不失败，会自动降级回匿名档。 |
 | `engines.<name>.baseURL` | string | `tavily`、`exa`、`firecrawl`、`keenable`、`anysearch`、`searxng` | 替换官方主机的接口地址：兼容的第三方网关、代理、自建部署。必须是完整的 http(s) URL。对 `searxng` 而言这就是实例地址，因为它没有官方主机。也可用环境变量 `TAVILY_BASE_URL` / `EXA_BASE_URL` / `FIRECRAWL_BASE_URL` / `KEENABLE_BASE_URL` / `ANYSEARCH_BASE_URL`。设为空即取消。详见下方端点一节。 |
-| `engines.<name>.proxy` | string | 所有引擎 | 只让这个引擎走它自己的代理。留空则像以前一样跟随本机的 `http_proxy` / `https_proxy` / `no_proxy`。`direct` 或 `none` 表示仅此引擎绕过系统代理。完整的 `http(s)://` URL 表示这个引擎的流量走它。既不是关键字、也不是完整 http(s) URL 的值会被拒绝而不是忽略——回落到环境变量会把手误出来的笔误悄悄送进你正想避开的那个代理。 |
+| `engines.<name>.proxy` | string | 所有引擎 | 只让这个引擎走它自己的代理。**留空即直连**，不查任何 `http_proxy`。`direct` 或 `none` 是直连的显式写法（与默认同义）。`system` 表示跟随本机的 `http_proxy` / `https_proxy` / `no_proxy`。完整的 `http(s)://` URL 表示这个引擎的流量走它。既不是关键字、也不是完整 http(s) URL 的值会被拒绝而不是忽略——回落到环境变量会把手误出来的笔误悄悄送进你正想避开的那个代理。 |
 | `engines.<name>.expose` | object | 所有引擎 | 这个引擎如何参与搜索。两个键默认都是 `aggregate: true, tool: false`，这也是在这些设置出现之前写下的配置所得到的行为。详见下方「能力矩阵」一节。 |
 | `engines.<name>.expose.aggregate` | boolean | 所有引擎 | 这个引擎的结果是否进入融合后的 `web_search` 答案。`false` 表示它只做独立工具。 |
 | `engines.<name>.expose.tool` | boolean | 所有引擎 | 这个引擎是否同时成为一个可按名调用的独立工具。两个开关可以同时打开。 |
@@ -222,7 +222,7 @@ searchfuse config set searxng.baseURL http://127.0.0.1:8888   # 用自己的实�
 
 
 
-四个 HTTP 引擎可以指向任何与官方 API 同协议的端点：转售网关、区域代理、自建部署。设置 `baseURL` 后，引擎在它上面拼各自的文档路径（tavily 和 exa 是 `/search`，firecrawl 是 `/v2/search` 和 `/v2/scrape`，keenable 带 key 时是 `/v1/search`，免注册时是 `/v1/search/public`），所以 base 为 `https://gw.example.com/tavily` 时会请求 `https://gw.example.com/tavily/search`。
+五个 HTTP 引擎可以指向任何与官方 API 同协议的端点：转售网关、区域代理、自建部署。设置 `baseURL` 后，引擎在它上面拼各自的文档路径（tavily 和 exa 是 `/search`，firecrawl 是 `/v2/search`，keenable 带 key 时是 `/v1/search`，免注册时是 `/v1/search/public`），所以 base 为 `https://gw.example.com/tavily` 时会请求 `https://gw.example.com/tavily/search`。
 
 官方基地址内置在 provider 代码里，分别是 `https://api.tavily.com`、`https://api.exa.ai`、`https://api.firecrawl.dev`、`https://api.keenable.ai`、`https://api.anysearch.com`。它们不会被复制进 `config.json`。`baseURL` 缺失或被清空都表示使用内置官方地址，这样后续版本修正默认值时不会被旧配置文件压住。dsh 设置卡片也遵守同一规则。
 
@@ -305,11 +305,11 @@ searchfuse config set engines.tavily.toolName tavily_web
 
 独立工具钉在它自己的引擎上、没有回退，供只想用那一个索引、不要融合答案的调用方使用。两个开关同时打开是最好用的形态：引擎既贡献 `web_search`，模型也能单独点名要它。
 
-**需要你打开才生效。** 有两个引擎默认关闭，两者都仍然出现在设置卡片上，一键即可打开：
+**需要你打开才生效。** 有一个引擎默认关闭，它仍然出现在设置卡片上，一键即可打开：
 
 - `antigravity-cli` 靠模型合成答案，可能要一分钟以上，超过任何有用的融合预算。打开它：`searchfuse config set engines.antigravity-cli.enabled true`。
 
-两者都仍然会被 `searchfuse doctor` 报告，所以"装了吗"和"开着吗"始终是两个分开的答案。
+它仍然会被 `searchfuse doctor` 报告，所以"装了吗"和"开着吗"始终是两个分开的答案。
 
 ## 每引擎代理
 
@@ -325,8 +325,9 @@ searchfuse config set engines.tavily.proxy                # 回到本机设置
 
 | 取值 | 含义 |
 | :-- | :-- |
-| 未设或空 | 像以前一样跟随本机的 `http_proxy` / `https_proxy` / `no_proxy` |
-| `direct` 或 `none` | 这个引擎绕过本机本来会用的一切代理 |
+| 未设或空 | **直连**，不查 `http_proxy` |
+| `direct` 或 `none` | 直连的显式写法，与默认同义 |
+| `system` | 跟随本机的 `http_proxy` / `https_proxy` / `no_proxy` |
 | 完整的 `http(s)://` URL | 这个引擎、且只有它，走那个代理 |
 
 任何别的值都会被拒绝而不是忽略。笔误时回落到环境变量，会把手误出来的东西悄悄送进你正想避开的那个代理，而这正是这个设置存在的意义。
@@ -360,11 +361,10 @@ searchfuse config set engines.tavily.proxy                # 回到本机设置
 
 ## 故障排查
 
-- `firecrawl rejected the keyless request`：免注册访问暂不可用或达到限额。配置免费 Firecrawl key，等待每日额度恢复，或改用其他引擎。搜索没有 `local` 后备（`local` 不能搜索）。
+- `firecrawl rejected the keyless request`：免注册访问暂不可用或达到限额。配置免费 Firecrawl key，等待每日额度恢复，或改用其他引擎。换个引擎再试。
 - agy 的额度报错：每周免费额度用完了。加一个带 key 的搜索引擎，或等报错里写的重置时间。冷却开着时，agy 会被自动挪到最后直到重置。
 - `keenable's keyless pool for this IP is used up for the hour`：本 IP 共用的免注册额度（每小时 1,000 次）用完了。下一个搜索引擎会接手。配一个免费 Keenable key 可得独享的每月 100,000 次。
 - `youcom's keyless allowance for this IP is used up for the day (100 searches)`：本 IP 共用的免注册额度（每天 100 次）用完了。下一个搜索引擎会接手，You.com 不会进入冷却。它没有可加的 key，所以等到第二天或换其他引擎。其他失败的信息形如 `youcom returned <status> <statusText>. <body>`。
 - `exa is out of credits` / `firecrawl is out of credits` / `keenable is out of credits`：当前额度用完了。其他搜索引擎会自动接手，冷却把耗尽的挪到最后直到恢复。
-- `Blocked private network target`：SSRF 防护。用户在 VPN 后面的话，用 `--allow-private-network` 重试。
 - 配置里引擎名写错：searchfuse 在 `warnings` 里说明，并照常用一个能干活的引擎。用户想要回那个引擎时把名字改对。
 - 超时：先用 `--timeout 300000` 重试一次再上报失败。

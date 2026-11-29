@@ -6,7 +6,6 @@ CLI 向 stdout 打印一个 JSON 对象。顶层信封对每次运行都一样�
 {
   "mode": "search",
   "query": "current Node.js LTS",
-  "url": null,
   "results": [
     {
       "source": "web",
@@ -123,5 +122,5 @@ CLI 向 stdout 打印一个 JSON 对象。顶层信封对每次运行都一样�
 
 ## 备注
 
-- `query` 和 `url` 与请求对应：恰有一个非 null。
-- 上面的示例信封由 `src/output-schema.test.ts` 与真实的 `RunSearchResult` 对照校验，这份文档与代码脱节时测试会失败。
+- `query` 与请求一一对应。抓页移除后信封里不再有 `url` 字段。
+- 上面的示例信封由 `src/output-schema.test.ts` 与真实的 `RunSearchResult` 对照校验。注意那条 shape 比对依赖真实子进程，在 Windows 上跳过——Linux CI 才会跑它。

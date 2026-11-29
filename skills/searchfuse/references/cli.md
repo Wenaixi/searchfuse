@@ -58,7 +58,7 @@ searchfuse -q "current Node.js LTS version"     # 搜网页
 | `--deadline <ms>` | 整次运行最多用多久，所有引擎合计，从 CLI 启动那一刻算起。每个引擎取 `--timeout` 和剩余时间中较小的那个，轮到时已超时的引擎直接跳过。到点不理会停止信号的引擎被强制结束前，退出最多再晚 2 秒 | 无 |
 | `--workdir <path>` | 运行命令类引擎的工作目录 | 当前目录 |
 
-配置是可选的。`~/.searchfuse/config.json` 可以指定首选引擎（`searchfuse config set engine tavily`，空表示自动），也可以把单个引擎排除在自动故障转移之外（`searchfuse config set tavily.enabled false`）。没有覆盖时每个引擎都参与。额度冷却故障转移默认开，`searchfuse config set cooldown off` 关掉，`searchfuse state clear` 重置冷却记录。完整的文件结构和每个字段，包括顶层的 `allowPrivateNetwork` 开关，见[配置文档](configure.md)。
+配置是可选的。`~/.searchfuse/config.json` 可以指定首选引擎（`searchfuse config set engine tavily`，空表示自动），也可以把单个引擎排除在自动故障转移之外（`searchfuse config set tavily.enabled false`）。没有覆盖时每个引擎都参与。额度冷却故障转移默认开，`searchfuse config set cooldown off` 关掉，`searchfuse state clear` 重置冷却记录。完整的文件结构和每个字段见[配置文档](configure.md)。（`allowPrivateNetwork` 与 `keylessFetch` 已随抓页移除下线，老文件里的值仍能读入但不起作用。）
 
 `searchfuse doctor` 打印本机诊断：Node 版本、每项任务的引擎就绪状态与启用状态、每个配置值的来源、私有网络设置、当前在冷却的引擎。就绪与启用分开报告。它不花额度、不发网络请求，`--json` 让输出可被程序读取。路由行为不符合预期时先跑它。
 

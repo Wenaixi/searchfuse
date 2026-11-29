@@ -13,7 +13,7 @@ The whole install is four steps:
 
 1. Find the skill directory for your harness.
 2. Put the `skills/searchfuse` folder into it.
-3. Optionally add engines (search and fetch already work keyless out of the box).
+3. Optionally add engines (search already works keyless out of the box).
 4. Verify with `doctor` and one real search.
 
 ---

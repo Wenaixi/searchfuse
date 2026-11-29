@@ -45,7 +45,7 @@ Hit a problem? [Open an issue](https://github.com/Wenaixi/searchfuse/issues/new/
 
 ## See it work
 
-All four screenshots are unedited runs, the first two from the Codex desktop app and the last two from dsh web, driving DeepSeek models with no web access of their own.
+All three screenshots are unedited runs: the first two from the Codex desktop app, the third from dsh web, driving DeepSeek models with no web access of their own.
 
 Give it a blog link and ask what the post says. Twenty-five seconds later: a structured summary of the whole post, with no browser involved.
 
@@ -106,7 +106,7 @@ dsh users have a path that never touches the command line. Open **Plugins** in t
 
 ## Usage
 
-Once installed, you do not need to remember any commands. Just chat. Ask anything that needs checking, or paste a URL, and the skill triggers on its own: it picks an engine, runs the search or fetch, and the answer comes back with sources.
+Once installed, you do not need to remember any commands. Just chat. Ask anything that needs checking, or paste a URL, and the skill triggers on its own: it picks an engine and runs the search, and the answer comes back with sources.
 
 ## Documentation
 

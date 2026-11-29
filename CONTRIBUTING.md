@@ -30,10 +30,10 @@ Requires Node 22.19+. CI runs the full gate on Linux (Node 22, 24, 26) and Windo
 
 Unit tests must not touch the network. The HTTP engines (Tavily, Exa,
 Firecrawl, Keenable, You.com) are exercised with a stubbed `fetch`, a page fetch runs against the
-loopback server from `startLocalPage` in `src/testing/helpers.ts`, and the
-`agy`/`grok` subprocess engines are replaced with fake CLIs that echo canned
+loopback server in `src/testing/helpers.ts`, and the
+`agy` subprocess engine is replaced with a fake CLI that echoes canned
 envelopes. A fake CLI is a POSIX shell script, so the suites that spawn one run
-on Unix only and are skipped on Windows. Real `agy`/`grok` calls spend quota and
+on Unix only and are skipped on Windows. Real `agy` calls spend quota and
 are end-to-end checks, not unit tests, so they stay out of `pnpm test`.
 
 Tests are co-located: modules have an adjacent `*.test.ts`. Add or update a
