@@ -757,6 +757,10 @@ function toServeRequest(args: string[]): Bag | undefined {
   const params = withBudgets(
     new URLSearchParams({ q: query }),
   );
+  // 引擎钉住要带过去。per-engine 工具（exa_search 等）靠它把一次搜索固定
+  // 在某个引擎上；不带的话，服务常驻时它们会退化成全引擎融合。
+  const engineFlag = flag('-e', '--engine');
+  if (engineFlag !== undefined) params.set('engine', engineFlag);
   const max = flag('--max-results');
   if (max !== undefined) params.set('max', max);
   return { endpoint: '/v1/search', params };
@@ -926,8 +930,26 @@ function toSources(items: unknown): Bag[] {
 function renderSearchEvidence(value: Bag): string {
   const lines: string[] = [];
   if (value.status === 'degraded') {
+    // `degraded` 现在只表示「融合时有引擎失败」，不再是「用另一个语料库
+    // 作答」——X 搜索移除后已经不可能有第二个语料库。早先这里打印
+    // 「X 不可达，这是二手证据」，于是任一引擎超时就把一份完全一手、来自
+    // 其余健康引擎的融合结果降格成「间接证据」，模型可能因此弃用。
+    //
+    // 不再断言「二手」，只说明它是不完整的：读者需要知道少了几路来源，
+    // 但不需要（也不应该）据此降低对已有结果的信任。
+    const failed = Array.isArray(value.attempts)
+      ? value.attempts.filter((a: Bag) => a && a.ok === false)
+      : [];
+    const detail =
+      failed.length > 0
+        ? failed
+            .map((a: Bag) => `${a.engine}${typeof a.error === 'string' && a.error !== '' ? `: ${a.error}` : ''}`)
+            .join('; ')
+        : '';
     lines.push(
-      `[X was unreachable; a ${value.source} search answered second-hand. Treat as indirect evidence.]`,
+      `[Incomplete: ${failed.length > 0 ? failed.length : 'some'} engine(s) did not answer this run${
+        detail !== '' ? ` (${detail})` : ''
+      }. The results below come from the engines that did.]`,
     );
   }
   lines.push(value.summary);

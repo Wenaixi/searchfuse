@@ -102,14 +102,15 @@ export interface SourceResult {
   engine: string | null;
   model?: string;
   /**
-   * `ok`：按请求的语料库作答。`degraded`：由一个替代语料库作答
-   * （例如用网页应答一个 X 请求，所以是二手证据）。`unavailable`：
-   * 没有任何东西能服务这个来源，`items` 为空。
+   * `ok`：按请求作答，所有参与的引擎都成功。`degraded`：**融合里有引擎
+   * 失败，结果来自仍然答话的那些**——不是「二手证据」，只是不完整。
+   * X 搜索与抓页移除后已经不可能有「另一个语料库」，所以这两种状态不再
+   * 有「一手/二手」的差别。`unavailable`：没有任何东西能服务这个来源。
    */
   status: SourceStatus;
   /**
-   * 这个来源的路由与运行期警告：某引擎失败并被替换、降级到替代语料库、
-   * 配置里的一处笔误、本地引擎的「不做合成」与「已允许私网」通告。
+   * 这个来源的路由与运行期警告：某引擎失败并被替换、配置里的一处笔误、
+   * 引擎自身的局限（例如「不做合成」）。
    * 这些说的是答案**怎么来的**，不是答案里的事实。
    */
   warnings: string[];
@@ -271,10 +272,9 @@ async function runFused(
   timeoutMs: number,
   options: RunSearchOptions,
 ): Promise<SourceResult | undefined> {
+  // `--engine` 硬指定时这一整套融合不参与：调用方要的是某个具体引擎，
+  // 不是一次聚合。链式路径会处理那次点名。
   if (query === undefined || options.engine !== undefined) {
-    return undefined;
-  }
-  if (options.engine !== undefined) {
     return undefined;
   }
 

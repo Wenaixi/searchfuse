@@ -333,6 +333,11 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
       }
       const options = {
         query,
+        // 引擎钉住：dsh 的 per-engine 工具（exa_search 等）靠 `--engine`
+        // 把一次搜索固定在某个引擎上。早先这条 HTTP 路径不读它，于是服务
+        // 常驻时（文档推荐的形态）`exa_search` 实际跑的是全引擎融合——
+        // 工具名说 Exa，行为是全融合，还烧掉所有引擎的额度。
+        engine: url.searchParams.get('engine') ?? undefined,
         maxResults: positiveInt(url.searchParams.get('max')),
         // 与 `kernel.ts` 的 `takeNumber` 同一判据：只接受有限的、大于 0 的数。
         // 早前这里是 `Number(raw) || undefined`，而 `Number('Infinity')` 与
