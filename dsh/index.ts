@@ -2,11 +2,14 @@
 // CLI 上。dsh 本身已经有一个 web seam（`ctx.web`），它基于可插拔的 provider
 // 提供原生 `web_search` 工具，所以搜索以 provider 的身份接入，而不是再立一个
 // 竞争性的工具：模型继续用稳定的 `web_search` schema，UI 继续显示引用卡片，
-// 后端则换成 modsearch 的免密钥引擎链。dsh 没有 seam 覆盖的两块语料，X 和
-// 聚焦式页面阅读，各自注册为独立工具；与 modlens 的 `read_image` 同理，注册
-// 出去的工具 schema 每次请求都会送到模型面前，不存在「触发与否靠运气」的
-// 问题。引擎从本包内的 ../dist/main.js 拉起：不走 PATH 查找，不用 npx，插件
-// 与它的引擎版本锁定在一起。
+// 后端则换成 modsearch 的免密钥引擎链。多个引擎各自注册为独立工具（可按
+// 名调用），与 modlens 的 `read_image` 同理：注册出去的工具 schema 每次
+// 请求都会送到模型面前，不存在「触发与否靠运气」的问题。引擎从本包内的
+// ../dist/main.js 拉起：不走 PATH 查找，不用 npx，插件与它的引擎版本
+// 锁定在一起。
+//
+// 2026-11-29：抓页与 X 搜索两条产品线已移除，`x_search` / `read_page`
+// 不再注册；现在只有 `web_search` 与各引擎的独立工具。
 //
 // 通过 cordis.patch.yml 的条目加载（见 package.json 的 `dsh.bundle` manifest）：
 // 一条条目挂载本插件，另一条把 `web` seam 的 `searchProvider` 指向它。引擎、
@@ -31,7 +34,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnHidden } from './spawnHidden.js';
 
 // 完整 CLI 入口。doctor 需要子命令解析与 config 读取，所以用 dist/main.js。
-// 注意搜索内核是另一个入口（dist/kernel.js，只认 --query / --url），两者
+// 注意搜索内核是另一个入口（dist/kernel.js，只认 --query / --engine），两者
 // 不能混用：把 kernel.js 拿去执行 `serve --ensure` 会报「不认识的命令」。
 const DOCTOR_CLI_PATH = fileURLToPath(new URL('../dist/main.js', import.meta.url));
 /** 拉起服务的上限。比 omp 与 Claude 侧的唤醒上限宽一些：这条路径带轮询。 */
@@ -730,8 +733,8 @@ async function locateServeRuntime(): Promise<{ port: number; token: string } | u
 /**
  * 把一份 CLI 风格的参数表翻译成服务端路由。
  *
- * 短式（`-q`/`-u`）与长式（`--query`/`--url`）都认：插件自有工具用的是短式，
- * 而 provider seam 走的是长式；按位置下标取参数则会读到 flag 本身。
+ * 短式（`-q`/`-e`）与长式（`--query`/`--engine`）都认：插件自有工具用的是
+ * 短式，而 provider seam 走的是长式；按位置下标取参数则会读到 flag 本身。
  */
 function toServeRequest(args: string[]): Bag | undefined {
   const flag = (...names: string[]): string | undefined => {
@@ -833,7 +836,8 @@ function describeServeFailure(status: number | string, body: string): string {
  */
 async function wakeServe(signal?: AbortSignal): Promise<{ woke: boolean; reason?: string }> {
   // **不能把 `cliPath()` 的结果传进去。** 它指向 `dist/kernel.js`（搜索内核，
-  // 只接受 `--query` / `--url`），而 `serve --ensure` 是 `dist/main.js` 的子命令。
+  // 只接受 `--query` / `--engine` 等），而 `serve --ensure` 是 `dist/main.js`
+  // 的子命令。
   // 2026-11-25 实测：把 kernel.js 当 CLI 传过去，等于执行
   // `node dist/kernel.js serve --ensure`，kernel 不认识 `serve`，报错退出，
   // 第三级兜底从来没真正起过服务。`startServe` 的默认参数就是 main.js，
@@ -1523,6 +1527,15 @@ function applyCardSettings(patch: Bag): void {
           }
           const settings = { ...config.engines[holder] };
           delete settings.enabled;
+          // **默认关闭的引擎必须写显式 true，不能只删键。**
+          //
+          // `engineEnabled` 在文件里没有显式值时回落到
+          // `!DEFAULT_OFF_ENGINES.includes(name)`，对 antigravity-cli 就是
+          // false。只删覆盖项的话，用户打开开关、保存、开关立刻弹回关闭，
+          // 反复点也打不开——Web 用户没有终端去手写 `enabled: true`。
+          if (DEFAULT_OFF_ENGINES.includes(engine)) {
+            settings.enabled = true;
+          }
           if (Object.keys(settings).length === 0) {
             delete config.engines[holder];
           } else {
