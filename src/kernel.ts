@@ -61,13 +61,19 @@ function takeOption(args: string[], ...names: string[]): string | undefined {
   return undefined;
 }
 
-/** 一个词是不是选项本身（而不是它的值）。 */
+/**
+ * 一个词是不是选项本身（而不是它的值）。
+ *
+ * 用形状判据而不是已知名单：`-q --url` 在语义上无法区分「`-q` 没带值」
+ * 与「搜索词字面就是 `--url`」。CLI 通行做法是要求 `-q="--url"` 或
+ * `-q -- --url`，这里跟随那种约定——`-q` 后面跟破折号开头的东西就算缺值。
+ */
 function looksLikeOption(word: string): boolean {
   if (word.startsWith('--')) {
     return true;
   }
-  // 单个破折号加一个字母：`-q`、`-e`、`-m`、`-o`。
-  // 只认这种形状，才不会把 `-1` 这类负数或 `-` 本身当成选项。
+  // 单个破折号加一个字母。只认这种形状，才不会把 `-1` 这类负数或 `-` 本身
+  // 当成选项。
   return /^-[A-Za-z]$/.test(word);
 }
 
@@ -85,13 +91,31 @@ const REMOVED_OPTIONS: Record<string, string> = {
   '--allow-private-network': 'SSRF protection was removed along with page fetch',
 };
 
-/** 命中已移除的选项就退 2，并说明该能力已不存在。 */
+/** 现存那些**会吃掉一个值**的选项。用来判断某个 token 处在取值位置。 */
+const VALUE_OPTIONS = ['-q', '--query', '-e', '--engine', '--timeout', '--deadline', '--max-results'];
+
+/**
+ * 命中已移除的选项就退 2，并说明该能力已不存在。
+ *
+ * **只判「选项位置」，不判「值位置」。** 早先裸扫全部 argv，于是
+ * `-q "--url"` 也被拒——用户搜「`--url`」这个字面词就搜不了。
+ * 而 `-q` 后面的那个 token 是取值，不是选项。
+ *
+ * 判据：从头走一遍，遇到会吃掉一个值的选项就跳过它后面那个 token；
+ * 其余位置的 token 才当选项看。
+ */
 function rejectRemovedOptions(args: string[]): void {
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    // 这个 token 是上一个选项的值，不是选项本身——跳过。
+    const isValuePosition = i > 0 && VALUE_OPTIONS.includes(args[i - 1]!);
+    if (isValuePosition) continue;
     const reason = REMOVED_OPTIONS[arg];
     if (reason !== undefined) {
       fail(`${arg} is no longer supported: ${reason}`);
     }
+    // 走到这里说明 arg 若是一个取值选项，它后面那个 token 就是值。
+    // 循环下一轮会用上面的 isValuePosition 跳过它。
   }
 }
 

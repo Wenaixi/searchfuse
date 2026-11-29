@@ -10,10 +10,12 @@
  */
 const TOKEN_SHAPES: RegExp[] = [
   // Vendor-prefixed keys (OpenAI/Anthropic sk-, Stripe rk/pk, Slack xox*,
-  // Tavily tvly-, Firecrawl fc-). 后两个是本仓库自用引擎的固定前缀；
-  // 早先不在形状网里，只能靠「已知密钥精确替换」兜住，而上游错误体回显
-  // 的是**另一家**的 key 时就漏了。
-  /\b(?:sk|rk|pk|xox[a-z]|tvly|fc)-[A-Za-z0-9_-]{12,}\b/g,
+  // Tavily tvly-, Firecrawl fc-).
+  //
+  // 后缀门槛 8 而不是 12：`sk-live-XYZ123` 这种只有 11 字符的形态早先漏过。
+  // 8 是「真实 key 的最短常见长度」与「不误伤正文」之间的折中——`sk-learn`
+  // 这种短词仍不会被抹。
+  /\b(?:sk|rk|pk|xox[a-z]|tvly|fc)-[A-Za-z0-9_-]{8,}\b/g,
   // Google API keys.
   /\bAIza[A-Za-z0-9_-]{20,}\b/g,
   // GitHub tokens.
