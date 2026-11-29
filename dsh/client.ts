@@ -270,7 +270,6 @@ hostWindow.__ModuleLoader__.load({
         loading: 'loading...',
         discard: 'Discard',
         cliNote: 'This engine runs a local command-line tool: no key, no endpoint.',
-        localNote: 'The built-in fetcher reads pages directly: no key, no endpoint.',
         youcomNote:
           "Runs on You.com's keyless free tier (100 searches a day per IP): no key, no endpoint.",
         envNote:
@@ -281,7 +280,6 @@ hostWindow.__ModuleLoader__.load({
         autoEmpty: 'No engine is ready on this machine yet.',
         // 两条针对具体引擎的附注，各自由独立分支渲染，删掉任何一条都不必
         // 动卡片的其他部分。
-        socialOnly: 'X search only',
         keylessTier: 'Runs on the keyless free tier by default. Add a key to raise the quota.',
         loadFailed: 'load failed',
         saveFailed: 'save failed',
@@ -433,14 +431,12 @@ hostWindow.__ModuleLoader__.load({
         loading: '加载中…',
         discard: '放弃修改',
         cliNote: '该引擎走本机命令行工具，无需密钥和接口地址。',
-        localNote: '内置抓取器直连读取网页，无需密钥和接口地址。',
         youcomNote: '走 You.com 免注册免费额度（每个 IP 每天 100 次），无需密钥和接口地址。',
         envNote: '该密钥来自环境变量，环境变量优先于配置文件。清掉变量后保存的密钥才会生效。',
         autoTitle: '自动引擎链',
         autoHint: '勾选后可参与故障转移。这里只列出本机已就绪的引擎。',
         autoUnknown: '暂时读不到引擎状态，所以列出全部引擎。',
         autoEmpty: '本机暂无就绪的引擎。',
-        socialOnly: '仅 X 搜索',
         keylessTier: '默认使用免注册的免费额度，填入密钥可提高配额。',
         loadFailed: '加载失败',
         saveFailed: '保存失败',
@@ -890,6 +886,12 @@ hostWindow.__ModuleLoader__.load({
         return true;
       }
       if (proxiesToText(summary?.searxng?.outgoing) !== (draft.searxngDefaultProxy || '')) {
+        return true;
+      }
+      // 外部实例地址。`savePayload` 会在「模式没变但地址变了」时提交它，
+      // 早先 `isDirty` 不比较这个字段，于是改了地址保存按钮仍是灰的，
+      // 用户以为没有改动可保存，直接离开。
+      if (draft.searxngMode === 'external' && draft.searxngExternalURL !== (summary?.engines?.searxng?.baseURL || '')) {
         return true;
       }
       var rulesDraft = isPlainObject(draft.searxngRules) ? draft.searxngRules : {};
@@ -3259,7 +3261,11 @@ hostWindow.__ModuleLoader__.load({
                             role: 'group',
                             'aria-label': t.searxngUpstreamTitle,
                           },
-                          visibleRules.slice(0, 60).map(upstreamRow),
+                          visibleRules
+                            // 「再显示 N 项」按钮把 searxngShowAll 置 true 之后，
+                            // 这里必须真的放开截断——早先它写死 60，按钮点了没反应。
+                            .slice(0, draft.searxngShowAll ? visibleRules.length : 60)
+                            .map(upstreamRow),
                           visibleRules.length > 60
                             ? h(
                                 'div',
