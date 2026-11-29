@@ -807,11 +807,19 @@ async function tryServe(args: string[], signal?: AbortSignal): Promise<string | 
   return undefined;
 }
 
-/** 判断一个错误是否来自「调用方主动取消」，而不是真的连不上。 */
+/**
+ * 判断一个错误是否来自「调用方主动取消」，而不是连不上或内部超时。
+ *
+ * 注意 signal 与 timeout 被 AbortSignal.any 合并过，单看错误名分不开两者。
+ * 所以先看宿主 signal 是否真被 abort：只有它 aborted 才算取消。
+ * 没 abort 却拿到 TimeoutError，说明是插件自己的 SEARCH_TIMEOUT_MS 到点，
+ * 那是真正的故障，必须继续走「不可达」路径，而不是伪装成用户取消。
+ */
 function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted === true) return true;
-  const name = (error as { name?: unknown } | null)?.name;
-  return name === 'AbortError' || name === 'TimeoutError';
+  if (signal?.aborted === true) return true
+  // 宿主没 abort 时，只有纯 AbortError 才算取消（例如 fetch 被上层直接中止）。
+  const name = (error as { name?: unknown } | null)?.name
+  return name === 'AbortError'
 }
 
 /** 一句前缀，用来把「服务端的业务错误」与「连不上」区分开。 */
