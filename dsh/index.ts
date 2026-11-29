@@ -986,26 +986,27 @@ function renderSearchEvidence(value: Bag): string {
 function engineToolNames() {
   try {
     const config = readModsearchConfig();
-    const engines = (isPlainObject(config.engines) ? config.engines : {}) as Bag;
-    return Object.entries(engines)
-      .filter(
-        ([, rawSettings]) => {
-          const settings = rawSettings as Bag;
-          return (
-            isPlainObject(settings) &&
-            isPlainObject(settings.expose) &&
-            (settings.expose as Bag).tool === true &&
-            // 与 registerEngineTools 遵循的规则相同：被关掉的引擎不是工具，所以
-            // 它的名字可以被别人占用。
-            coerceBoolean(settings.enabled) !== false
-          );
-        },
-      )
-      .map(([rawName, settings]) =>
-        typeof settings.toolName === 'string' && settings.toolName.trim() !== ''
-          ? settings.toolName.trim()
-          : `${canonicalEngine(rawName)}_search`,
+    // **判据必须与 registerEngineTools 逐字一致。**
+    //
+    // 早先这里遍历的是原始文件条目，按该条目自身的 `expose.tool` 与
+    // `enabled` 判断；而注册那边用 `fileSettingsFor` 做了别名合并。别名
+    // 分条写配置时两者不等价：`{"exa":{"expose":{"tool":true}},
+    // "Exa":{"toolName":"kagi_search"}}` 在那边注册成 `kagi_search`，
+    // 在这边却只算出 `exa_search`——于是保留名单里没有真实工具名，
+    // MCP 服务器可以抢注 `kagi_search`。
+    const names: string[] = [];
+    for (const engine of CARD_ENGINES) {
+      const rawSettings = fileSettingsFor(engine, config);
+      const expose = isPlainObject(rawSettings.expose) ? (rawSettings.expose as Bag) : {};
+      if (expose.tool !== true) continue;
+      if (!engineEnabled(engine, rawSettings)) continue;
+      names.push(
+        typeof rawSettings.toolName === 'string' && rawSettings.toolName.trim() !== ''
+          ? rawSettings.toolName.trim()
+          : `${engine}_search`,
       );
+    }
+    return names;
   } catch {
     return [];
   }
