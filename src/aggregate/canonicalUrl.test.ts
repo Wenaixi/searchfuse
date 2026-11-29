@@ -60,4 +60,11 @@ describe('canonicalUrl', () => {
     expect(canonicalUrl('not a url')).toBe('not a url');
     expect(canonicalUrl('')).toBe('');
   });
+it('strips a trailing slash even when a query follows it', () => {
+    // `https://x/a/?page=2` 序列化后以 `2` 结尾，早先那条 endsWith('/')
+    // 判断永远为假，同一页面被拆成两条。
+    expect(canonicalUrl('https://x.example/a/?page=2')).toBe(
+      canonicalUrl('https://x.example/a?page=2'),
+    );
+  });
 });

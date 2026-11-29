@@ -62,10 +62,13 @@ export function canonicalUrl(raw: string): string {
   }
   url.search = query.toString();
 
-  let out = url.toString();
   // 非根路径的尾斜杠指向同一页面；根路径的那个斜杠是地址的一部分。
-  if (url.pathname !== '/' && out.endsWith('/')) {
-    out = out.slice(0, -1);
+  //
+  // **必须在 pathname 上改，不能对 `toString()` 的结果做 endsWith**：
+  // 带 query 时 `https://x/a/?page=2` 序列化后以 `2` 结尾，那条判断永远
+  // 是假，同一页面于是被拆成两条、foundIn 谎称两个独立来源。
+  if (url.pathname !== '/' && url.pathname.endsWith('/')) {
+    url.pathname = url.pathname.slice(0, -1);
   }
-  return out;
+  return url.toString();
 }

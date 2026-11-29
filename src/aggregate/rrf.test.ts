@@ -116,4 +116,35 @@ describe('rrfFuse', () => {
     );
     expect(fused[0]?.score).toBeCloseTo(1 / 11, 10);
   });
+it('does not let one engine vote twice by splitting its own output', () => {
+    // 调用方把同一引擎的结果拆成两张列表时，早先第二次贡献被独立计入——
+    // 分数翻倍，而 foundIn 只记一个引擎名，分数与「来源数」脱钩。
+    const one = rrfFuse([
+      { engine: 'a', items: [{ url: 'https://x/1', snippet: 'hi' }] },
+    ]);
+    const split = rrfFuse([
+      { engine: 'a', items: [{ url: 'https://x/1', snippet: 'hi' }] },
+      { engine: 'a', items: [{ url: 'https://x/1', snippet: 'hi' }] },
+    ]);
+    const two = rrfFuse([
+      { engine: 'a', items: [{ url: 'https://x/1', snippet: 'hi' }] },
+      { engine: 'b', items: [{ url: 'https://x/1', snippet: 'hi' }] },
+    ]);
+    // 一张列表的分数 = 拆成两张同引擎列表的分数。
+    expect(split[0]!.score).toBe(one[0]!.score);
+    // 而两个不同引擎确实该更高。
+    expect(two[0]!.score).toBeGreaterThan(split[0]!.score);
+    expect(split[0]!.foundIn).toEqual(['a']);
+  });
+
+  it('does not merge two relative URLs from different engines into one', () => {
+    // 相对 URL 解析失败时 canonicalUrl 原样返回，早先两个不同站点的
+    // `/article/1` 会被合并成一条、foundIn 谎称两个来源都命中。
+    const fused = rrfFuse([
+      { engine: 'a', items: [{ url: '/article/1', snippet: 'A' }] },
+      { engine: 'b', items: [{ url: '/article/1', snippet: 'B' }] },
+    ]);
+    expect(fused).toHaveLength(2);
+    expect(fused.every((f) => f.foundIn.length === 1)).toBe(true);
+  });
 });
