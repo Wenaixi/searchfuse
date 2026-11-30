@@ -273,10 +273,24 @@ async function tryServe(args: string[], signal: AbortSignal | undefined): Promis
     const text = await response.text();
     // 非 2xx 也把 body 交回去，让 toToolResult 用 `{error}` 分支说出真实原因。
     if (response.ok || text.trim() !== '') return text;
-  } catch {
+  } catch (error) {
+    // 取消不是故障：吞成 undefined 会让上层一路走到「搜索暂时不可用」，
+    // 把用户主动取消伪装成基础设施问题。与 dsh 侧的判据保持一致。
+    if (isAbortLike(error, signal)) throw error;
     // 连接被拒：交给上层。
   }
   return undefined;
+}
+
+/**
+ * 判断错误是否来自「调用方主动取消」。
+ *
+ * signal 与 timeout 经 AbortSignal.any 合并过，单看错误名分不开两者，
+ * 所以先看宿主 signal 是否真被 abort：只有它 aborted 才算取消。
+ */
+function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted === true) return true;
+  return ((error as { name?: unknown } | null)?.name ?? '') === 'AbortError';
 }
 
 /**
@@ -315,6 +329,9 @@ async function wakeServe(signal: AbortSignal | undefined): Promise<boolean> {
   // 轮询到通为止。
   const deadline = Date.now() + WAKE_TIMEOUT_MS;
   while (Date.now() < deadline) {
+    // 取消时立刻退出：否则 healthOnce 每次都会因 abort 返回 false，
+    // 循环会白转到 WAKE_TIMEOUT_MS 才结束，用户取消后还要干等一整轮。
+    if (signal?.aborted === true) return false;
     await new Promise((resolve) => {
       const timer = setTimeout(resolve, 500);
       timer.unref();
@@ -352,10 +369,17 @@ async function fetchOrSpawn(args: string[], signal: AbortSignal | undefined): Pr
   const first = await tryServe(args, signal);
   if (first !== undefined) return first;
 
+  // 取消是用户意图，不是基础设施故障：直接让取消传播出去，不再尝试唤醒
+  // 服务、也不要把「暂时不可用」报给用户（那会引向一次并无问题的排查）。
+  if (signal?.aborted === true) throw new Error('searchfuse search cancelled');
+
   if (await wakeServe(signal)) {
     const second = await tryServe(args, signal);
     if (second !== undefined) return second;
   }
+
+  // 唤醒失败或唤醒后仍连不上时再复检一次：用户可能在等待期间取消。
+  if ((signal as AbortSignal | undefined)?.aborted === true) throw new Error('searchfuse search cancelled');
 
   return undefined;
 }

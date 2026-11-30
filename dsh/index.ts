@@ -897,13 +897,15 @@ async function fetchOrSpawn(args: string[], signal?: AbortSignal): Promise<strin
   }
 
   const woke = await wakeServe(signal);
+  // 取消复检必须在 if (woke.woke) 之外：唤醒期间用户取消、且 wakeServe 返回
+  // woke:false（服务起不来 / 提前早退）时，若复检被包在分支里就会被跳过，
+  // 最终落到下面那句「not reachable」——又把取消伪装成故障。
+  if ((signal as AbortSignal | undefined)?.aborted === true) {
+    throw new Error('searchfuse search cancelled');
+  }
   if (woke.woke) {
     const second = await tryServe(args, signal);
     if (second !== undefined) return second;
-    // tryServe 在取消时已抛错；能走到这里说明没有取消，重新确认一次纯属防御。
-    if ((signal as AbortSignal | undefined)?.aborted === true) {
-      throw new Error('searchfuse search cancelled');
-    }
   }
 
   // **构建缺失是可行动的，不能降级成一句「去跑 doctor」。**
