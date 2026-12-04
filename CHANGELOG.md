@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 作为发布线的一部分：它是同一个产品的多轮重写，不是 0.1.0 之前的版本。本文件
 从这一版起重新记账。
 
-## [Unreleased]
+## [0.2.0] - 2026-12-04
 
 ### Removed
 
@@ -87,7 +87,30 @@ CLI 一并如此。
 不会因为含这些键而报未知字段；但它们在搜索路径上已不起任何作用，且
 `config set` 会明确拒绝。
 
-状态：690 通过 / 23 跳过 / 零失败；四份类型门禁全绿。
+### Fixed（取消语义，补齐三端）
+
+- **用户主动取消被伪装成「服务不可达」。** `tryServe` 的 catch 把 `AbortError`
+  与「连接被拒」合并成 undefined，上层最终报「搜索暂时不可用」，把一次用户取消
+  说成基础设施故障，引向一次并无问题的排查。新增 `isAbortLike` 识别取消并原样
+  上抛。
+- **内部超时被误判成用户取消。** `signal` 与 `timeout` 经 `AbortSignal.any` 合并后，
+  单看错误名分不开两者。原实现把 `TimeoutError` 也算取消，于是引擎真的卡住时，
+  宿主看到的是「已取消」而不是一次失败的健康检查。改为先看宿主 `signal` 是否真被
+  abort，只有它 aborted 才算取消；宿主没 abort 时只认纯 `AbortError`。
+- **取消复检的位置错。** 复检被包在 `if (woke.woke)` 里：唤醒期间取消且
+  `wakeServe` 返回 `woke:false` 时会跳过复检，落到「not reachable」。移到分支之外。
+- **`omp/extension.ts` 原封不动带着同一批 bug。** `tryServe` 的 catch 是裸的、
+  `fetchOrSpawn` 完全没有取消复检，最糟的是 `wakeServe` 的轮询循环——取消后
+  `healthOnce` 每次都因 abort 返回 false，循环会空转到 `WAKE_TIMEOUT_MS` 才退出。
+  用户主动取消等于白等一整轮。已修，现在 dsh 与 omp 的取消判定共 5 处完全对齐。
+
+### Removed
+
+- **`omp` 翻译层的 `isFetch` 死分支。** 抓页移除后 `mode: 'fetch'` 不可能再出现，
+  它的第二判据反而会让意外带 `content` 的搜索结果静默走进抓页渲染、把 `items`
+  整段丢掉。
+
+状态：689 通过 / 23 跳过 / 零失败；四份类型门禁全绿。
 
 ## [0.1.2] - 2026-11-28
 
