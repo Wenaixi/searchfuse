@@ -68,16 +68,10 @@ interface KernelHit {
 interface KernelEntry {
   summary?: unknown;
   items?: unknown;
-  content?: unknown;
-  links?: unknown;
   uncertainty?: unknown;
   warnings?: unknown;
   status?: unknown;
 }
-
-/** 抓页正文与链接的展示上限，对齐 dsh 侧的 RENDER_CONTENT_CAP / RENDER_LINK_CAP。 */
-const FETCH_CONTENT_CAP = 20_000;
-const FETCH_LINK_CAP = 20;
 
 /** 从任意值里取出一组字符串，非数组或空项一律跳过。 */
 function stringList(value: unknown, cap: number): string[] {
@@ -431,47 +425,27 @@ export function toToolResult(raw: string): { content: Array<{ type: 'text'; text
     lines.push(summary);
   }
 
-  // 抓页模式：正文是这次调用存在的全部理由，必须原样交出去。
-  const isFetch = root.mode === 'fetch' || typeof entry.content === 'string';
-  // 可用的链接只算「对象且 url 是字符串」的那些，与底下真正输出的完全同一份。
-  // 判「有没有内容」时若数原始 links 长度，会出现「判有内容、却什么都没输出」
-  // 的裂口：一条垃圾项就足以让一次空页面被判为成功。
-  const rawLinks = Array.isArray(entry.links) ? entry.links : [];
-  const usableLinks = rawLinks
-    .filter((link): link is Record<string, unknown> => typeof link === 'object' && link !== null)
-    .filter((link) => typeof link.url === 'string')
-    .slice(0, FETCH_LINK_CAP);
-  if (isFetch) {
-    const content = typeof entry.content === 'string' ? entry.content.trim() : '';
-    if (content !== '') {
-      lines.push(
-        '',
-        'Content:',
-        content.length > FETCH_CONTENT_CAP ? `${content.slice(0, FETCH_CONTENT_CAP)}…` : content,
-      );
-    }
-    if (usableLinks.length > 0) {
-      lines.push('', 'Links:');
-      for (const link of usableLinks) {
-        const text = typeof link.text === 'string' ? link.text : String(link.url);
-        lines.push(`- [${text}](${String(link.url)})`);
-      }
-    }
-  } else {
-    // 搜索模式：一条命中一行，标题 + 摘要。
-    const items = Array.isArray(entry.items) ? entry.items : [];
-    for (const item of items) {
-      if (typeof item !== 'object' || item === null) continue;
-      const hit = item as KernelHit;
-      const url = typeof hit.url === 'string' ? hit.url : undefined;
-      if (url === undefined) continue;
-      const title = typeof hit.title === 'string' ? hit.title : url;
-      lines.push('', `- [${title}](${url})`);
-      const snippet =
-        typeof hit.snippet === 'string' ? hit.snippet : typeof hit.summary === 'string' ? hit.summary : undefined;
-      if (snippet !== undefined && snippet !== '') {
-        lines.push(`  ${snippet.replace(/\s+/g, ' ').slice(0, 200)}`);
-      }
+  // 搜索模式：一条命中一行，标题 + 摘要。
+  //
+  // 早先这里还有个 isFetch 分支（抓页归 omp 一侧渲染）。抓页能力整条产品线
+  // 移除后 `mode: 'fetch'` 不可能再出现，注释也写明「只有搜索一种结构」，
+  // 但那段代码一直没删。它的第二判据是 `typeof entry.content === 'string'` ——
+  // 只要某条搜索结果意外带上 content 字段（历史形状里就有这个字段），
+  // 就会走进抓页渲染、把该条的 items 整段丢掉，随后 hasBody 只查 items，
+  // 最终还会误报「所有引擎都没有返回结果」：结果明明在，却被报成没搜到。
+  // 现在只留一条出口。
+  const items = Array.isArray(entry.items) ? entry.items : [];
+  for (const item of items) {
+    if (typeof item !== 'object' || item === null) continue;
+    const hit = item as KernelHit;
+    const url = typeof hit.url === 'string' ? hit.url : undefined;
+    if (url === undefined) continue;
+    const title = typeof hit.title === 'string' ? hit.title : url;
+    lines.push('', `- [${title}](${url})`);
+    const snippet =
+      typeof hit.snippet === 'string' ? hit.snippet : typeof hit.summary === 'string' ? hit.summary : undefined;
+    if (snippet !== undefined && snippet !== '') {
+      lines.push(`  ${snippet.replace(/\s+/g, ' ').slice(0, 200)}`);
     }
   }
 

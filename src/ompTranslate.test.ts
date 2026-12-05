@@ -18,22 +18,30 @@ function envelope(mode: 'search' | 'fetch', entry: Record<string, unknown>): str
 const textOf = (result: { content: Array<{ text: string }> }) => result.content.map((c) => c.text).join('\n');
 
 describe('omp 的 toToolResult', () => {
-  it('抓页模式把正文交出去，而不是只留标题', () => {
-    // 这一条是缺陷的正面锁：破坏回「只读 items」会立刻变红。
-    const raw = envelope('fetch', {
-      summary: 'Node.js — Node.js Releases (local fetch, 200 OK)',
-      content: 'Skip to content\n\n# Node.js Releases\n\nBody text that matters.',
-      links: [{ text: 'About', url: 'https://nodejs.org/en/about' }],
+  it('带 content 字段的搜索条目不会被当成抓页，命中照常输出', () => {
+    // 抓页能力整条产品线移除后，渲染只有「搜索」一条出口。
+    // 早先这里还留着 isFetch 分支，判据之一是 `typeof entry.content === 'string'`：
+    // 只要某条结果意外带上 content 字段（历史形状里就有），就会走进抓页渲染、
+    // 把该条的 items 整段丢掉，最后还误报「所有引擎都没有返回结果」。
+    // 这条用例钉住那个裂口已封死。
+    const raw = envelope('search', {
+      summary: 'Fused 2 result(s).',
+      content: '这段 content 是历史遗留形状，不该改变渲染方式',
+      items: [
+        { title: 'Alpha', url: 'https://a.example', snippet: 'first hit' },
+        { title: 'Beta', url: 'https://b.example', snippet: 'second hit' },
+      ],
       status: 'ok',
     });
     const text = textOf(toToolResult(raw));
 
-    expect(text).toContain('Content:');
-    expect(text).toContain('Body text that matters.');
-    expect(text).toContain('Links:');
-    expect(text).toContain('https://nodejs.org/en/about');
-    // 正文长度必须真的进来，而不只是有个 Content 标签。
-    expect(text.length).toBeGreaterThan(80);
+    // 命中必须出现
+    expect(text).toContain('https://a.example');
+    expect(text).toContain('https://b.example');
+    // 不得走抓页渲染
+    expect(text).not.toContain('Content:');
+    // 也不得误报「没搜到」
+    expect(text).not.toContain('所有引擎都没有返回结果');
   });
 
   it('搜索模式仍然输出命中列表', () => {
@@ -103,19 +111,6 @@ describe('omp 的 toToolResult', () => {
 
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('KERNEL_FAILED: node not found');
-  });
-
-  it('正文与链接都有上限，不会把宿主撑爆', () => {
-    const long = 'x'.repeat(30_000);
-    const manyLinks = Array.from({ length: 40 }, (_, i) => ({ text: `L${i}`, url: `https://l${i}.example` }));
-    const text = textOf(toToolResult(envelope('fetch', { summary: 'S', content: long, links: manyLinks })));
-
-    // 20_000 上限 + 省略号；允许 summar/link 区段的少量额外字节。
-    expect(text).toContain('…');
-    expect(text.length).toBeLessThan(30_000);
-    // 链接上限 20 条：第 20 条之后的不该出现。
-    expect(text).toContain('https://l19.example');
-    expect(text).not.toContain('https://l39.example');
   });
 
   it('warnings 与 uncertainty 超量时只输出前 10 条', () => {
