@@ -157,8 +157,16 @@ async function load(config?: Record<string, unknown>) {
     web: {
       registerSearchProvider: (provider: RegisteredProvider) => {
         providers.push(provider);
+        return () => {
+          const index = providers.indexOf(provider);
+          if (index >= 0) providers.splice(index, 1);
+        };
       },
     },
+    // 真 cordis ctx 一定带 effect（是基础 API，不是可选服务）。
+    // 插件用 ctx.effect 持有注册句柄，假宿主也必须提供，
+    // 否则测试会在一个真实环境里不存在的形状上失败。
+    effect: (execute: () => () => void) => execute(),
   };
   plugin.apply(ctx as never, config);
   return { tools, providers };
@@ -526,8 +534,26 @@ function house(options: { settings?: Record<string, unknown> | null } = {}) {
       },
     },
     web: {
+      // 真宿主把 provider 注册挂在 WebRuntime 服务自己的 ctx 上，返回的
+      // disposer 是插件唯一的注销通道；同 id 重复注册会直接抛错。这两点
+      // 都必须复现，否则「关开 bundle 两次 apply 抛重名」这条真实隐患
+      // 在验收里完全不可见。
       registerSearchProvider: (provider: RegisteredProvider) => {
+        if (providers.some((existing) => existing.id === provider.id)) {
+          throw new Error(`a web provider with id "${provider.id}" is already registered`);
+        }
         providers.push(provider);
+        let live = true;
+        // 只返回撤销句柄，不自己登记：真宿主的注册挂在 WebRuntime 自己的 ctx 上，
+        // 插件必须用 ctx.effect 持有这个返回值，才会在卸载时被执行。
+        // 假宿主若在这里直接 push disposers，就等于替插件把活干完了，
+        // 「插件丢掉 disposer」这个缺陷在测试里永远看不见。
+        return () => {
+          if (!live) return;
+          live = false;
+          const index = providers.indexOf(provider);
+          if (index >= 0) providers.splice(index, 1);
+        };
       },
     },
     inject: (deps: string[], run: (scope: unknown) => void) => {
@@ -547,6 +573,14 @@ function house(options: { settings?: Record<string, unknown> | null } = {}) {
           }),
         );
       }
+    },
+    // 真 cordis 的顶层 ctx 也带 effect（基础 API，不是可选服务）。
+    // registerSearchProvider 与 registerConfigRoute 都用它持有注册句柄，
+    // 假宿主必须在顶层提供，否则测试会在真实环境里不存在的形状上失败。
+    effect: (execute: () => () => void) => {
+      const dispose = execute();
+      disposers.push(dispose);
+      return dispose;
     },
   };
   const unload = () => {
@@ -1345,6 +1379,28 @@ describe('dsh settings card route', () => {
       expect(stage.routes['modsearch-config']).toBeUndefined();
       plugin.apply(stage.ctx as never, {});
       expect(stage.routes['modsearch-config']).toBeDefined();
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('unregisters the search provider on unload, so switching it back on re-registers', async () => {
+    // 真宿主的 registerSearchProvider 把注册挂在 WebRuntime 自己的 ctx 上，
+    // 返回的 disposer 是插件唯一的注销通道，同 id 重复注册会直接抛错。
+    // 插件若丢掉这个 disposer，Plugins 页不重启地关掉再打开就会撞名。
+    const plugin = (await import('../dsh/index.js')) as {
+      apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+    };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const stage = house();
+      plugin.apply(stage.ctx as never, {});
+      expect(stage.providers).toHaveLength(1);
+      stage.unload();
+      expect(stage.providers).toHaveLength(0);
+      plugin.apply(stage.ctx as never, {});
+      expect(stage.providers).toHaveLength(1);
       expect(errors).not.toHaveBeenCalled();
     } finally {
       errors.mockRestore();

@@ -365,7 +365,12 @@ function registerSearchProvider(ctx: any, config: Bag): void {
     return;
   }
   const { timeoutMs, deadlineMs } = providerBudgets(config);
-  ctx.web.registerSearchProvider({
+  // 宿主把注册挂在 WebRuntime 服务自己的 ctx 上，所以返回的 disposer 是插件
+  // 唯一的注销通道。丢掉它，Plugins 页不重启地关掉再打开本 bundle 时，第二次
+  // apply 会撞上同 id 已注册，`dsh-web` 直接抛 `a web provider with id
+  // "modsearch" is already registered`。同一个文件里 registerConfigRoute
+  // 就是用 ctx.effect 持有 disposer 的，这里照同一范式。
+  ctx.effect(() => ctx.web.registerSearchProvider({
     id: 'modsearch',
     available: () => true,
     async search(request: Bag, signal?: AbortSignal): Promise<Bag> {
@@ -393,7 +398,7 @@ function registerSearchProvider(ctx: any, config: Bag): void {
         truncated: false,
       };
     },
-  });
+  }), 'modsearch: search provider');
 }
 
 /** 给插件自有工具用的 CLI 预算参数。 */
