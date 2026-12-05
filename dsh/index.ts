@@ -725,7 +725,14 @@ function readServeRuntime(): { port: number; token: string } | undefined {
  */
 async function locateServeRuntime(): Promise<{ port: number; token: string } | undefined> {
   const fromFile = readServeRuntime();
-  if (fromFile !== undefined) return fromFile;
+  if (fromFile !== undefined) {
+    // **文件分支必须验指纹。** runtime.json 会在服务被 kill 时残留（close()
+    // 跑不到），端口随后可能被别的程序接手；只看 /healthz 200 就认，就会把
+    // 文件里的 Bearer token 发给那个程序。`src/serveEnsure.ts` 的文件分支
+    // 早已按「先 /identity 比指纹、再探 health」处理，这里必须一致。
+    const identity = identityOfHome(homedir());
+    if ((await identityOnce(fromFile.port)) === identity.fingerprint) return fromFile;
+  }
   return discoverServeRuntime();
 }
 

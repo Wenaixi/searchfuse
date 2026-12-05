@@ -188,6 +188,25 @@ async function runtimePathFromSettings($: HostDollar, next: HostNext): Promise<s
   return (await hostInfoFromSettings($, next))?.runtimePath;
 }
 
+/**
+ * 探一个端口的 `/identity`，返回它自报的指纹。
+ *
+ * 与同文件候选探测分支、`src/serveEnsure.ts` 的 `identityOnce` 同一判据：
+ * 只有指纹对得上，才能确定这个端口属于本机的这一份 `.searchfuse`。
+ */
+async function identityOfPort($: HostDollar, port: number): Promise<string | undefined> {
+  try {
+    const response = await $.http.fetch(`http://127.0.0.1:${port}/identity`, {
+      headers: { accept: 'application/json' },
+    });
+    if (!response.ok) return undefined;
+    const parsed = JSON.parse(response.text) as { fingerprint?: unknown };
+    return typeof parsed.fingerprint === 'string' ? parsed.fingerprint : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function readServeRuntime(
   $: HostDollar,
   next: HostNext,
@@ -196,7 +215,18 @@ async function readServeRuntime(
   if (info?.runtimePath !== undefined) {
     try {
       const raw = await $.fs.read(info.runtimePath);
-      if (raw === cachedStamp && cachedRuntime !== undefined) return cachedRuntime;
+      // 缓存命中也要过指纹校验：缓存里存的是「上一次验过指纹的运行时」，
+      // 但服务可能在这期间被 kill、端口被别的程序接手。只按 raw 相同就
+      // 直接返回，等于给安全校验开了一个绕过口。
+      if (raw === cachedStamp && cachedRuntime !== undefined) {
+        const cachedFingerprint = await identityOfPort($, cachedRuntime.port);
+        if (cachedFingerprint !== undefined && cachedFingerprint === info.fingerprint) {
+          return cachedRuntime;
+        }
+        // 缓存过期：清掉，走下面的重新校验
+        cachedRuntime = undefined;
+        cachedStamp = '';
+      }
       const parsed = JSON.parse(raw) as { port?: unknown; token?: unknown };
       // 与 omp、src/serveEnsure.ts、src/main.ts 逐条一致：整数校验 + 非空
       // token。三处读同一个文件，宽严不一会让它们对「服务在不在」给出相反
@@ -211,9 +241,20 @@ async function readServeRuntime(
         typeof parsed.token === 'string' &&
         parsed.token !== ''
       ) {
-        cachedRuntime = { port: parsed.port, token: parsed.token };
-        cachedStamp = raw;
-        return cachedRuntime;
+        // **文件分支也要验指纹。** runtime.json 会在服务被 kill 时残留，
+        // 端口随后可能被别的程序接手；只看文件存在就把 token 拿去发请求，
+        // 那个程序就拿到了 Bearer token。下面候选探测分支本来就有指纹校验，
+        // 两条必须一致。指纹拿不到就当作这个文件无效，继续走探测。
+        const fingerprint = await identityOfPort($, parsed.port);
+        if (fingerprint !== undefined && fingerprint === info.fingerprint) {
+          cachedRuntime = { port: parsed.port, token: parsed.token };
+          cachedStamp = raw;
+          return cachedRuntime;
+        }
+        // 指纹不匹配：当作这份 runtime.json 已失效
+        cachedRuntime = undefined;
+        cachedStamp = '';
+        return undefined;
       }
     } catch {
       // 文件不在或读不了：往下走候选探测。

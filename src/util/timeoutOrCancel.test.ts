@@ -17,14 +17,21 @@ describe('timeoutOrCancel', () => {
 
     controller.abort();
 
-    expect(signal.aborted).toBe(true, '调用方取消必须立刻传导');
+    // 调用方取消必须立刻传导——这正是修复的核心
+    expect(signal.aborted).toBe(true);
   });
 
-  it('自己超时也会触发，且不会污染调用方的信号', () => {
+  it('自己超时也会触发', async () => {
     const controller = new AbortController();
     const signal = timeoutOrCancel(20, controller.signal);
-    // 同步检查：还没到点，两方都未 abort
+    // 初始两方都未 abort
     expect(signal.aborted).toBe(false);
+    expect(controller.signal.aborted).toBe(false);
+
+    // 等到自己的超时到点：合并后的信号必须触发
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(signal.aborted).toBe(true);
+    // 调用方的信号不受影响：超时不该污染它
     expect(controller.signal.aborted).toBe(false);
   });
 
@@ -32,7 +39,8 @@ describe('timeoutOrCancel', () => {
     const controller = new AbortController();
     controller.abort();
     const signal = timeoutOrCancel(60_000, controller.signal);
-    expect(signal.aborted).toBe(true, '已取消的信号合并后必须仍是已取消');
+    // 已取消的信号合并后必须仍是已取消
+    expect(signal.aborted).toBe(true);
     await Promise.resolve();
   });
 });

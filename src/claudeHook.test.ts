@@ -166,10 +166,21 @@ describe('Claude hook 的第三级兜底', () => {
   });
 
   it('服务在跑时不走子进程，也不拉起', async () => {
-    // runtime.json 存在且 healthz 会通。
+    // 文件分支现在要求指纹匹配（runtime.json 会残留，端口可能被别的程序接手）。
+    // 这条测试的前提是「服务确实是自己的」，所以 settings 要带 fingerprint，
+    // 并要求桩的 /identity 返回同一个值。
+    const FP = 'abc123';
     const dollar = {
       settings: {
-        read: async () => stub.settings.searchfuseHosts,
+        read: async () => ({
+          claudeCode: {
+            enabled: true,
+            runtimePath: RUNTIME_PATH,
+            kernelPath: KERNEL_PATH,
+            fingerprint: FP,
+            ports: [12345],
+          },
+        }),
       },
       fs: { read: async () => '{"port": 12345, "token": "abc"}' },
       process: {
@@ -179,7 +190,16 @@ describe('Claude hook 的第三级兜底', () => {
         },
       },
       http: {
-        fetch: async () => ({ ok: true, text: async () => '{"results":[]}' }),
+        // 宿主契约：`$.http.fetch` 返回的 `text` 是**字符串属性**，不是函数。
+        // 早先这里写成 `text: async () => ...`，与真实形状不符；
+        // 生产代码读 `response.text` 拿到函数，JSON.parse 必然失败，
+        // 「找不到指纹」的假象正是这样产生的。
+        fetch: async (url: string) => {
+          if (String(url).includes('/identity')) {
+            return { ok: true, text: JSON.stringify({ fingerprint: FP }) };
+          }
+          return { ok: true, text: '{"results":[]}' };
+        },
       },
     };
     const handler = captureHandler();
@@ -190,6 +210,60 @@ describe('Claude hook 的第三级兜底', () => {
 
     // 一条 process.run 都没有：服务答了就收工。
     expect(stub.runs).toHaveLength(0);
+  });
+
+  it('runtime.json 里的端口被别的程序占着时，绝不把 token 发出去', async () => {
+    // runtime.json 会在服务被 kill 时残留（close() 跑不到），端口随后可能
+    // 被别的程序接手。旧实现只看文件存在就认，从而把文件里的 Bearer token
+    // 发给那个程序。现在文件分支必须先过 /identity 指纹校验。
+    //
+    // 断言方式：用标志位记录「是否发出过带 token 的请求」。
+    // 不能用 throw —— 上层 catch 会把它吞掉，测试看不出泄漏。
+    const FP = 'our-fingerprint';
+    const runs: string[][] = [];
+    let tokenLeaked = false;
+    const dollar = {
+      settings: {
+        read: async () => ({
+          claudeCode: {
+            enabled: true,
+            runtimePath: RUNTIME_PATH,
+            kernelPath: KERNEL_PATH,
+            fingerprint: FP,
+            ports: [],
+          },
+        }),
+      },
+      fs: { read: async () => '{"port": 12345, "token": "secret-token"}' },
+      process: {
+        run: async ({ argv }: { argv: string[] }) => {
+          runs.push(argv);
+          return { stdout: '{"results":[]}', stderr: '', exitCode: 0 };
+        },
+      },
+      http: {
+        fetch: async (url: string, init?: { headers?: Record<string, string> }) => {
+          // 打到业务端点且带上了我们的 token —— 这就是泄漏
+          if (String(url).includes('/v1/search')) {
+            const auth = init?.headers?.authorization ?? '';
+            if (auth.includes('secret-token')) tokenLeaked = true;
+          }
+          // 这个「服务」自报的指纹与我们的不同 —— 它不是我们的
+          if (String(url).includes('/identity')) {
+            return { ok: true, text: JSON.stringify({ fingerprint: 'someone-else' }) };
+          }
+          return { ok: true, text: '{"results":[]}' };
+        },
+      },
+    };
+    const handler = captureHandler();
+    const next = Object.assign(() => {}, { signal: undefined });
+    await handler!(dollar, { query: 'anything' }, next);
+
+    // 核心断言：token 一次都没发出去
+    expect(tokenLeaked).toBe(false);
+    // 指纹不匹配 -> 文件分支被拒 -> 走子进程兜底
+    expect(runs.length).toBeGreaterThan(0);
   });
 
   it('用户取消时上抛，不把取消吞成回退原生搜索', async () => {
