@@ -11,6 +11,7 @@
 import { redactSecrets } from '../util/redact.ts';
 import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
+import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
 import { resolveEndpoint } from './endpoint.ts';
@@ -55,7 +56,7 @@ export async function executeSearxngSearch(options: EngineRequest): Promise<Engi
     'searxng',
     url.toString(),
     { method: 'GET', headers: { accept: 'application/json' } },
-    AbortSignal.timeout(options.timeoutMs),
+    timeoutOrCancel(options.timeoutMs, options.signal),
     options.timeoutMs,
     [configuredBase],
     resolveExplicitProxy(options.settings.proxy),

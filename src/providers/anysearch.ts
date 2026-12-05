@@ -15,6 +15,7 @@
 // 返回带摘要的排序页面，不含成文答案，所以摘要只是机械拼接。
 import { ApiKeyFailureError, isQuotaFailureMessage, splitApiKeys } from '../util/apiKeys.ts';
 import { safeHostname } from '../util/host.ts';
+import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { asArray } from '../util/asArray.ts';
 import { requestText } from '../util/timedRequest.ts';
@@ -110,7 +111,7 @@ export async function executeAnySearch(options: EngineRequest): Promise<EngineOu
         headers,
         body: JSON.stringify({ query: options.query, max_results: maxResults }),
       },
-      AbortSignal.timeout(options.timeoutMs),
+      timeoutOrCancel(options.timeoutMs, options.signal),
       options.timeoutMs,
       [...apiKeySecrets, options.settings.baseURL],
       resolveExplicitProxy(options.settings.proxy),
