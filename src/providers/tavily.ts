@@ -8,6 +8,7 @@
 import { ApiKeyFailureError, isQuotaFailureMessage, splitApiKeys } from '../util/apiKeys.ts';
 import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
+import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
@@ -63,7 +64,7 @@ export async function executeTavilySearch(options: EngineRequest): Promise<Engin
         max_results: maxResults,
       }),
     },
-    AbortSignal.timeout(options.timeoutMs),
+    timeoutOrCancel(options.timeoutMs, options.signal),
     options.timeoutMs,
     [...apiKeySecrets, options.settings.baseURL],
     resolveExplicitProxy(options.settings.proxy),

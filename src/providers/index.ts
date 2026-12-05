@@ -47,6 +47,16 @@ export interface EngineRequest {
    * 走的是自己的 baseURL / proxy，与这里无关。
    */
   searxng?: SearxngConfig;
+  /**
+   * 本轮整轮运行的取消信号（调用方取消 + 总 deadline）。
+   *
+   * 融合路径此前用 `as EngineRequest` 强塞这个字段，类型上根本不存在，
+   * 于是七个进程内引擎一个都不读它：`Promise.race` 到点后只是不再等待，
+   * 在飞的 HTTP 请求仍各自跑满自己的 timeout（默认 180 秒）。常驻 serve 进程
+   * 里，一次客户端已取消的查询会在后台跑满六路 × 180 秒。
+   * 必须有这个字段，并让引擎把它与自己的 timeout 合并。
+   */
+  signal?: AbortSignal;
 }
 
 export interface EngineOutput {

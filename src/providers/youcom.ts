@@ -6,6 +6,7 @@
 import { requestText } from '../util/timedRequest.ts';
 import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
+import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
 import { redactSecrets } from '../util/redact.ts';
 import type { EngineOutput, EngineRequest, SearchEngine } from './index.ts';
@@ -42,7 +43,7 @@ export async function executeYoucomSearch(options: EngineRequest): Promise<Engin
     'youcom',
     url.toString(),
     { method: 'GET', headers: { accept: 'application/json' } },
-    AbortSignal.timeout(options.timeoutMs),
+    timeoutOrCancel(options.timeoutMs, options.signal),
     options.timeoutMs,
     [],
     resolveExplicitProxy(options.settings.proxy),
