@@ -9,6 +9,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 作为发布线的一部分：它是同一个产品的多轮重写，不是 0.1.0 之前的版本。本文件
 从这一版起重新记账。
 
+## [0.2.1] - 2026-12-05
+
+### Fixed
+
+- **三端 `runtime.json` 文件分支不验服务指纹，会把 Bearer token 泄漏给占端口的进程**：
+  `runtime.json` 是服务在退出时写不完就会残留的文件（`close()` 跑不到），端口随后
+  可能被任意本机程序接手——那个程序只要让 `/healthz` 返 200，三端就会把文件里的
+  `runtime.token` 当作 Bearer 发过去。CLI 侧早就修过这条（`src/serveEnsure.ts`
+  的文件分支先 `/identity` 比对指纹再探健康），但 dsh / omp / claude 三套宿主客户端
+  一直只看 `/healthz`。现三端文件分支都补上指纹校验；claude 侧连缓存命中路径也补验
+  ——缓存里存的是上一次验过的运行时，服务可能在这期间被 kill、端口被接手。
+
+- **七个进程内引擎不读调用方取消信号，留下孤儿请求**：`EngineRequest` 类型里根本
+  没有 `signal` 字段，融合路径是用 `as EngineRequest` 强塞进去的。类型系统看不见，
+  于是 anysearch / exa / firecrawl / keenable / searxng / tavily / youcom 七个引擎
+  一个都不读它，各自只用 `AbortSignal.timeout(options.timeoutMs)`。
+  `aggregate.deadlineMs`（默认 8 秒）到点后 `Promise.race` 只是不再等待，在飞的
+  HTTP 请求继续跑满自己的 timeout（默认 180 秒）。常驻 serve 进程里，一次客户端已
+  取消的查询会在后台跑满六路 × 180 秒。
+  现补 `EngineRequest.signal` 字段，并新增 `util/timeoutOrCancel.ts` 统一合并
+  超时与取消信号，七个引擎改用同一入口。
+
+- **claude 侧取消链完全缺失，用户取消会被执行成一次原生搜索**：沙箱里的
+  `$.http.fetch` 与 `$.process.run` 在用户中断这一轮时抛 AbortError。claude 侧有
+  四处把它吞成普通失败（`runKernel`、`callServe` 的 attempt、`wakeServe`、
+  `kernelPathFromSettings` / `isHostEnabled` 读 settings），最终 `fetchOrSpawn`
+  返回 undefined，上层 `return next(e)` 把这一轮交回宿主原生 WebSearch。
+  用户点了取消，搜索照旧跑一遍。dsh 与 omp 两侧都已修过这条，claude 是漏掉的
+  平行实现。现移植 `isAbortLike` 判据并在四处 catch 里判到取消就原样上抛。
+
+- **search provider 的 disposer 被丢弃，关开 bundle 会撞重名**：宿主 `dsh-web`
+  把 search provider 的注册挂在 WebRuntime 服务自己的 ctx 上，所以
+  `registerSearchProvider()` 的返回值是插件唯一的注销通道。`dsh/index.ts` 直接
+  丢掉了它。Plugins 页不重启地关掉再打开本 bundle 时，第二次 apply 会撞上同 id
+  已注册，宿主抛 `already registered`。现改用 `ctx.effect` 持有 disposer。
+
+- **omp 残留的抓页渲染分支会把带 content 的搜索结果整批丢掉**：抓页能力早已移除，
+  `mode: 'fetch'` 不可能再出现，源文件注释也明写「只有搜索一种结构」，但 `isFetch`
+  判定与整段抓页渲染一直没删。它的第二判据是 `typeof entry.content === 'string'`，
+  只要某条搜索结果意外带上 content 字段，就会走进抓页渲染、把该条的 `items` 整段
+  丢掉，最终误报「所有引擎都没有返回结果」。现删除该分支，只留搜索一条出口。
+
+### Changed
+
+- 删掉因此变成死代码的 `FETCH_CONTENT_CAP` / `FETCH_LINK_CAP` 常量与
+  `KernelEntry` 的 `content` / `links` 字段；同步清理 `ompTranslate.test.ts` 里
+  两条钉着已删能力的用例（「抓页模式把正文交出去」「正文与链接都有上限」）。
+
 ## [0.2.0] - 2026-12-04
 
 ### Removed
