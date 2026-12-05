@@ -191,4 +191,38 @@ describe('Claude hook 的第三级兜底', () => {
     // 一条 process.run 都没有：服务答了就收工。
     expect(stub.runs).toHaveLength(0);
   });
+
+  it('用户取消时上抛，不把取消吞成回退原生搜索', async () => {
+    // dsh 与 omp 两侧都已修过这条；claude 这套是漏掉的平行实现。
+    // 取消（AbortError）若被吞成 undefined，上层会 `return next(e)` 交回宿主
+    // 原生 WebSearch——用户点了取消，搜索却照旧跑一遍。
+    const abortError = new Error('aborted');
+    abortError.name = 'AbortError';
+    const dollar = {
+      settings: { read: async () => stub.settings.searchfuseHosts },
+      fs: { read: async () => '{"port": 12345, "token": "abc"}' },
+      process: {
+        run: async () => {
+          throw abortError;
+        },
+      },
+      http: {
+        // 让 callServe 先失败（连接被拒），这样流程会走到子进程路径。
+        fetch: async () => {
+          throw new Error('connect ECONNREFUSED');
+        },
+      },
+    };
+    const handler = captureHandler();
+    const nextCalls: unknown[] = [];
+    const next = Object.assign(
+      (event: unknown) => { nextCalls.push(event); },
+      { signal: undefined },
+    );
+
+    await expect(handler!(dollar, { query: 'anything' }, next)).rejects.toThrow('aborted');
+
+    // 核心断言：一次回退都没有。回退就意味着取消被执行成了搜索。
+    expect(nextCalls).toHaveLength(0);
+  });
 });

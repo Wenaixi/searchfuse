@@ -268,6 +268,22 @@ function serveTokenPathFrom(runtimePath: string): string | undefined {
 }
 
 /**
+ * 判断错误是否来自「调用方主动取消」，而不是连不上或内部超时。
+ *
+ * 与 dsh/omp 两侧同一判据：先看宿主 signal 是否真被 abort，只有它 aborted
+ * 才算取消；宿主没 abort 时，只有纯 AbortError 才算取消。
+ *
+ * 为什么必须有这个判据：沙箱里的 `$.http.fetch` 与 `$.process.run` 在用户
+ * 中断这一轮时抛 AbortError。若和「连接被拒」一样吞成 undefined，上层会
+ * 回退到宿主原生 WebSearch——用户点了取消，搜索却照旧跑一遍，且没有任何
+ * 地方说明这是取消。dsh 与 omp 两侧都已修过，claude 这套是漏掉的平行实现。
+ */
+function isAbortLike(error: unknown, signal?: unknown): boolean {
+  if ((signal as { aborted?: unknown } | null | undefined)?.aborted === true) return true;
+  return ((error as { name?: unknown } | null)?.name ?? '') === 'AbortError';
+}
+
+/**
  * 通过 HTTP 调本地服务。失败返回 undefined，调用方据此回退。
  *
  * 为什么是 HTTP 而不是 spawn 子进程：宿主的 hooks 沙箱没有 `process`，
@@ -296,7 +312,11 @@ async function callServe(
       if (response.ok) return { ok: true, text: response.text };
       // 401 意味着 token 过期（服务重启换过 token）：重读一次再试。
       return { ok: false, retry: response.status === 401 };
-    } catch {
+    } catch (error) {
+      // 取消不是「连接被拒」：原样上抛，别把它吞成一次重试。
+      // 吞掉的话取消会继续走重读 → 第二次 attempt → 再失败 → 回退原生搜索，
+      // 用户点了取消却看到搜索照旧执行。
+      if (isAbortLike(error, next.signal)) throw error;
       // 连接被拒：服务可能换端口了，重读 runtime.json 再试一次。
       return { ok: false, retry: true };
     }
@@ -374,7 +394,10 @@ async function runKernel(
     });
     if (run.exitCode !== 0) return undefined;
     return run.stdout;
-  } catch {
+  } catch (error) {
+    // 取消不是「子进程失败」。吞成 undefined 会继续走路径三去拉服务，
+    // 白等一轮后才回退原生搜索。
+    if (isAbortLike(error, next.signal)) throw error;
     return undefined;
   }
 }
@@ -410,7 +433,10 @@ async function wakeServe($: HostDollar, next: HostNext, kernelPath: string): Pro
       timeoutMs: WAKE_TIMEOUT_MS,
       signal: next.signal,
     });
-  } catch {
+  } catch (error) {
+    // 用户取消就到此为止：不再探健康、不再重试。继续走下去只会让取消
+    // 变成一次「服务没起来」的假故障，最终还在宿主侧跑一遍原生搜索。
+    if (isAbortLike(error, next.signal)) throw error;
     // 超时或失败都可能发生在服务已经起来之后，所以这里不判死，
     // 交给下面的健康检查说最后一句。
   }
@@ -427,6 +453,8 @@ async function healthOnce($: HostDollar, next: HostNext): Promise<boolean> {
     });
     return response.ok;
   } catch {
+    // 探活是只读探测：取消或连不上都只说明「现在不通」，不值得上抛。
+    // 真正需要区分取消的是上游调用，它们已经在自己的 catch 里判过 isAbortLike。
     return false;
   }
 }
@@ -439,7 +467,9 @@ async function kernelPathFromSettings($: HostDollar, next: HostNext): Promise<st
     const claude = asRecord(hosts?.claudeCode);
     const path = claude?.kernelPath;
     return typeof path === 'string' && path !== '' ? path : undefined;
-  } catch {
+  } catch (error) {
+    // 取消不能降级成「没配 kernelPath」：那会直接跳到回退原生搜索。
+    if (isAbortLike(error, next.signal)) throw error;
     return undefined;
   }
 }
@@ -517,7 +547,9 @@ async function isHostEnabled($: HostDollar, next: HostNext): Promise<boolean> {
     const hosts = asRecord(value);
     const claude = asRecord(hosts?.claudeCode);
     return claude?.enabled !== false;
-  } catch {
+  } catch (error) {
+    // 取消必须上抛。若按「读不到就当启用」处理，取消后会继续跑一次搜索。
+    if (isAbortLike(error, next.signal)) throw error;
     return true;
   }
 }
