@@ -46,6 +46,11 @@ function agyConfig(
     // Linux 机器上跑到融合路径，然后因为措辞与 attempts 为空而失败——测的
     // 却不是它想测的东西。extra 里显式给了 aggregate 就以 extra 为准。
     aggregate: { mode: 'chain' },
+    // searxng 的内嵌实例默认开着（config.ts 里 `searxng?.embedded !== false`），
+    // 会真的拉起一个约 22 MiB 的服务器：单次启动 8 秒起、超时 60 秒，还会
+    // 抢在钉住的引擎前面被选中。这些用例要的是「构造出来的那条链」，
+    // 不是随包实例，所以统一关掉。
+    searxng: { embedded: false },
     ...extra,
     engines: { ...extra.engines, 'antigravity-cli': { bin } },
   };
@@ -71,12 +76,24 @@ describe('zero-config machine', () => {
     // floor, so search is attempted rather than refused. Stub fetch so the
     // unit test stays offline; the stubbed network failure must come back as
     // an engine failure, not a crash.
+    //
+    // searxng 显式关掉。它的 embedded 开关默认是 true（见 config.ts 里
+    // `searxng?.embedded !== false`），而这条用例本来就在测「裸机上没人
+    // 装东西」，不该顺带拉起那个约 22 MiB 的内嵌实例：实测它会把这个用例
+    // 从几十毫秒拖到 8 秒，并且它的 health 轮询最长跑 60 秒——测试结束后
+    // 仍在后台发请求，串进后面用例的 fetch 计数，让 deadline 那条断言
+    // （fetchCalls 应为 0）在跑整个文件时 10 次里失败 7 次。
     vi.stubGlobal('fetch', async () => {
       throw new Error('offline unit test');
     });
     try {
       await expect(
-        runSearch({ query: 'anything', config: {}, env: BARE_ENV, timeoutMs: 5_000 }),
+        runSearch({
+          query: 'anything',
+          config: { searxng: { embedded: false } },
+          env: BARE_ENV,
+          timeoutMs: 5_000,
+        }),
         // The fused path reports a total failure in its own words and does
         // not hand the run back to the chain, because the chain would query
         // the same engines again for the same failure and spend the quota
@@ -345,6 +362,15 @@ describeSpawn('a forced --engine is strict', () => {
 });
 
 describeSpawn('a run deadline bounds the whole chain', () => {
+  beforeEach(() => {
+    // 这个块里的用例靠 stubGlobal('fetch') 计数。文件里前面那些测试
+    // （尤其是融合路径上跑满 8 秒、把引擎 promise 留在后台的那条）如果
+    // 留下任何仍在飞的请求，计数就会串到这个块里——实测跑整个文件时
+    // 10 次里失败 7 次，单独跑这个块则 8/8 通过。进入每个用例前先把
+    // 全局 stub 清干净，把它变成自包含的。
+    vi.unstubAllGlobals();
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
     cleanupTempDirs();
