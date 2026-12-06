@@ -97,11 +97,13 @@ export function stampTargets(base, pkgName) {
 export function dshInstallTargets(root, pkgName) {
   const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const escaped = escapeRe(pkgName);
-  const target = (name, file, profile) => ({
+  // 每个目标显式声明 profile 占位符怎么写：INSTALL.md 用 shell 变量 `"$PROFILE"`，
+  // README 用给读者看的 `<profile>`。pattern 不区分它，format 原样写回。
+  const target = (name, file, placeholder) => ({
     name,
     file: join(root, file),
-    pattern: new RegExp(`--profile ${escapeRe(profile)} add ${escaped}@(\\d+\\.\\d+\\.\\d+)`),
-    format: (version) => `--profile ${profile} add ${pkgName}@${version}`,
+    pattern: new RegExp(`--profile\\s+\\S+\\s+add\\s+${escaped}@(\\d+\\.\\d+\\.\\d+)`),
+    format: (version) => `--profile ${placeholder} add ${pkgName}@${version}`,
   });
   const installConfigTarget = {
     name: 'INSTALL.md dsh config',
@@ -109,12 +111,13 @@ export function dshInstallTargets(root, pkgName) {
     pattern: new RegExp(`npx -y ${escaped}@(\\d+\\.\\d+\\.\\d+)\` in place of the launcher`),
     format: (version) => `npx -y ${pkgName}@${version}\` in place of the launcher`,
   };
+  // README 的命令同时带 `<profile>` 占位符和版本号：占位符保证通用，版本号保证
+  // 复制粘贴出去装到的就是本仓库发布的这一版。两处各自戳。
   return [
     target('INSTALL.md dsh install', 'INSTALL.md', '"$PROFILE"'),
     installConfigTarget,
-    target('README.md dsh install', 'README.md', 'web'),
-    // README.zh-CN.md 是唯一保留双语的文档，所以它仍然有自己的版本号行。
-    target('README.zh-CN.md dsh install', 'README.zh-CN.md', 'web'),
+    target('README.md dsh install', 'README.md', '<profile>'),
+    target('README.zh-CN.md dsh install', 'README.zh-CN.md', '<profile>'),
   ];
 }
 
