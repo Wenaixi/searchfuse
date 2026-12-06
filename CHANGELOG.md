@@ -7,7 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 版本号从 0.1.0 重新起算。此前那轮 2.x–5.x 的开发记录仍在 git 历史里，但不再
 作为发布线的一部分：它是同一个产品的多轮重写，不是 0.1.0 之前的版本。本文件
-从这一版起重新记账。
+从这一版起重新记账。对应的旧 tag（v2.0.0 至 v5.10.14 共 55 个）于 2026-12-06
+从本地与 GitHub 一并删除，这些 tag 上没有任何 Release 挂载。
+
+## [0.2.2] - 2026-12-06
+
+### Changed
+
+- **`engines.dsh` 补上精确版本上限 `<=0.2.3-alpha.4`**：此前只有下限
+  `>=0.2.2-rc.1`，宿主升到 0.3 系列时包管理器仍判定为兼容并装上不可用的版本。
+- **README 安装命令改用 profile 占位符**：`--profile web` → `--profile <profile>`，
+  并说明可替换为 `web`、`tui`、`headless` 或 `$DSH_HOME/profiles` 下任意自定义名。
+  删掉正文里硬编码的 `@0.2.1`。
+- **新增 DSH 徽章**，文本由 `scripts/update-badges.mjs` 从 `engines.dsh` 推导，
+  当前显示 `0.2.3-alpha.4`。
+
+### Fixed
+
+- **0.2.1 的 tag 推了但没发到 npm**：远程 `v0.2.1` 指向 `1ae4b36`，npm 上仍是
+  `0.2.0`。本版把同一批修复连同上述文档改动重新发一次，`0.2.1` 视为未发布版本。
 
 ## [0.2.1] - 2026-12-05
 

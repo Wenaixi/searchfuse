@@ -1,6 +1,6 @@
 {
   "name": "@wenaixi/searchfuse",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "融合搜索插件：并发询问多个搜索引擎并用倒数排名融合结果，为原生无联网能力的模型补上网页搜索。开箱免费，免注册免密钥（Firecrawl 免注册通道每月 1,000 免费额度）。",
   "type": "module",
   "bin": {
@@ -60,7 +60,7 @@
   "homepage": "https://github.com/Wenaixi/searchfuse#readme",
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.2.2-rc.1 <0.3.0-0"
+    "dsh": ">=0.2.2-rc.1 <=0.2.3-alpha.4"
   },
   "exports": {
     ".": "./dsh/index.js",
