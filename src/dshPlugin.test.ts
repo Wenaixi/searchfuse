@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
@@ -247,6 +248,25 @@ async function serveWith(status: number, body: unknown): Promise<StubServe> {
   return stub;
 }
 
+/**
+ * 服务身份指纹，与 dsh/index.js、src/serveIdentity.ts、claude 三处逐字一致：
+ * sha256(realpathSync(stateDir).toLowerCase()).slice(0, 8)。
+ *
+ * 桩服务必须答得出这个指纹，否则 `locateServeRuntime()` 的文件分支会判定
+ * 「端口被别的程序接手」而跳过 runtime.json——于是服务明明活着，插件却报
+ * 不可达。这个缺陷在 2026-12 的指纹加固之后才暴露：加固本身是对的，桩没跟上。
+ */
+function identityFingerprintOfHome(home: string): string {
+  const stateDir = path.join(home, '.searchfuse');
+  let resolved: string;
+  try {
+    resolved = fs.realpathSync(stateDir);
+  } catch {
+    resolved = path.resolve(stateDir);
+  }
+  return crypto.createHash('sha256').update(resolved.toLowerCase()).digest('hex').slice(0, 8);
+}
+
 function startStubServe(endpoint: { path: string; status: number; body: string }): StubServe {
   const requests: StubServe['requests'] = [];
   const state = { status: endpoint.status, body: endpoint.body };
@@ -257,6 +277,14 @@ function startStubServe(endpoint: { path: string; status: number; body: string }
       params: url.searchParams,
       authorization: req.headers.authorization as string | undefined,
     });
+    // 指纹端点是定位链的第一道关：`locateServeRuntime()` 先问服务「你是谁」，
+    // 只有答出的指纹与当前 HOME 一致才认 runtime.json 里的地址。
+    if (url.pathname === '/identity') {
+      const home = process.env.USERPROFILE ?? process.env.HOME ?? '';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ fingerprint: identityFingerprintOfHome(home) }));
+      return;
+    }
     res.writeHead(state.status, { 'content-type': 'application/json' });
     res.end(state.body);
   });
@@ -343,8 +371,13 @@ describe('dsh web search provider', () => {
     expect(queries).toHaveLength(1);
     expect(queries[0]!.params.get('q')).toBe('anything');
     expect(queries[0]!.authorization).toBe('Bearer test-token');
-    // 每一发都是 HTTP，没有一次 spawn。
-    expect(stub.requests.every((r) => r.path === '/healthz' || r.path === '/v1/search')).toBe(true);
+    // 每一发都是 HTTP，没有一次 spawn。`/identity` 是定位链的指纹校验，属正常
+    // 的 HTTP 探测；它出现在请求记录里恰恰证明插件没有绕过服务去 spawn。
+    expect(
+      stub.requests.every(
+        (r) => r.path === '/healthz' || r.path === '/v1/search' || r.path === '/identity',
+      ),
+    ).toBe(true);
   });
 
   it('maps the envelope to the seam result shape', async () => {
