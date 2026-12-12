@@ -39,7 +39,7 @@ import { discoverServe, findRunningServe } from './serveEnsure.ts';
 import { identityOf } from './serveIdentity.ts';
 import { readSecret } from './util/secretInput.ts';
 import { isAlive } from './util/isAlive.ts';
-import { registerSearxngCleanup } from './providers/searxngServer.ts';
+
 
 if (process.env.MODSEARCH_NESTED) {
   process.stderr.write(
@@ -322,7 +322,7 @@ function readRuntimeFile(): { port: number } | undefined {
 
 program
   .command('serve')
-  .description('Run the local SearXNG-compatible service that omp connects to')
+  .description('Run the local HTTP search service that omp connects to')
   .option('--ensure', 'Start only if not already running; exit 0 if healthy')
   .option('--daemon', 'Run until killed (no idle exit)')
   .option('--port <n>', 'Port to listen on (default: config serve.port, or 0 for any free port)')
@@ -631,9 +631,9 @@ hosts
       const config = loadConfigFile();
       const lines: string[] = [];
 
-      // omp：**不再写 searxng.endpoint**——搜索改由扩展同名覆盖内置工具完成。
-      // 这里只清理历史遗留的 HTTP 接入（endpoint/token/Basic），因为
-      // `searxng.endpoint` 是静态配置，跟随机端口天然冲突。
+      // omp：搜索改由扩展同名覆盖内置工具完成，所以这里只清理历史遗留的
+      // HTTP 接入（endpoint/token/Basic）。那段静态配置跟随机端口天然冲突，
+      // 留着它会让 omp 指向一个早已不在的端口。
       //
       // 开关必须真的生效：早先无论 enabled 取值都调 syncOmp(undefined)，
       // 于是 `hosts disable omp` 只改配置、扩展照装，用户以为关掉了却
@@ -824,10 +824,6 @@ function hostConfigKey(name: string): string {
 // 旧目录还在，出问题能回退。放在解析命令之前，于是每条命令都享受它，
 // 而 `doctor` 也会看到搬过来的配置。
 migrateLegacyDir();
-
-// 内置 SearXNG 是子进程，进程走的时候必须带走：否则 onefile launcher 会
-// 留下持久的 server 子进程占着端口。
-registerSearxngCleanup();
 
 // parseAsync：`config set` 里的隐藏提示路径需要等待用户输入。
 await program.parseAsync(process.argv, { from: 'node' });

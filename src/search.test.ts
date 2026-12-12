@@ -46,11 +46,6 @@ function agyConfig(
     // Linux 机器上跑到融合路径，然后因为措辞与 attempts 为空而失败——测的
     // 却不是它想测的东西。extra 里显式给了 aggregate 就以 extra 为准。
     aggregate: { mode: 'chain' },
-    // searxng 的内嵌实例默认开着（config.ts 里 `searxng?.embedded !== false`），
-    // 会真的拉起一个约 22 MiB 的服务器：单次启动 8 秒起、超时 60 秒，还会
-    // 抢在钉住的引擎前面被选中。这些用例要的是「构造出来的那条链」，
-    // 不是随包实例，所以统一关掉。
-    searxng: { embedded: false },
     ...extra,
     engines: { ...extra.engines, 'antigravity-cli': { bin } },
   };
@@ -77,12 +72,9 @@ describe('zero-config machine', () => {
     // unit test stays offline; the stubbed network failure must come back as
     // an engine failure, not a crash.
     //
-    // searxng 显式关掉。它的 embedded 开关默认是 true（见 config.ts 里
-    // `searxng?.embedded !== false`），而这条用例本来就在测「裸机上没人
-    // 装东西」，不该顺带拉起那个约 22 MiB 的内嵌实例：实测它会把这个用例
-    // 从几十毫秒拖到 8 秒，并且它的 health 轮询最长跑 60 秒——测试结束后
-    // 仍在后台发请求，串进后面用例的 fetch 计数，让 deadline 那条断言
-    // （fetchCalls 应为 0）在跑整个文件时 10 次里失败 7 次。
+    // 空闲配置必须显式传入：不传就会读本机真实的 ~/.searchfuse/config.json，
+    // 那台机器上可能有密钥，于是「裸机」变成了「有钥匙的机器」，这条用例
+    // 会真的联网搜出结果。空对象才是「没有配置文件」这个前提的准确写法。
     vi.stubGlobal('fetch', async () => {
       throw new Error('offline unit test');
     });
@@ -90,7 +82,7 @@ describe('zero-config machine', () => {
       await expect(
         runSearch({
           query: 'anything',
-          config: { searxng: { embedded: false } },
+          config: {},
           env: BARE_ENV,
           timeoutMs: 5_000,
         }),
@@ -660,7 +652,6 @@ describe('fused mode records cooldown (cross-platform)', () => {
         keenable: { enabled: false },
         anysearch: { enabled: false },
         youcom: { enabled: false },
-        searxng: { enabled: false },
         'antigravity-cli': { enabled: false },
       },
     };

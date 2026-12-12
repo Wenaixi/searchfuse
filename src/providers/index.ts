@@ -1,4 +1,4 @@
-import type { EngineSettings, Role, SearxngConfig } from '../config.ts';
+import type { EngineSettings, Role } from '../config.ts';
 import { antigravityCliProvider } from './antigravity.ts';
 import { anysearchProvider } from './anysearch.ts';
 import { exaProvider } from './exa.ts';
@@ -6,7 +6,6 @@ import { firecrawlProvider } from './firecrawl.ts';
 import { keenableProvider } from './keenable.ts';
 import { tavilyProvider } from './tavily.ts';
 import { youcomProvider } from './youcom.ts';
-import { searxngProvider } from './searxng.ts';
 
 export type RunMode = 'search';
 
@@ -42,11 +41,6 @@ export interface EngineRequest {
    * 缺省即为关闭。
    */
   allowPrivateNetwork?: boolean;
-  /**
-   * 随包 SearXNG 实例的抓取配置。只有 searxng 引擎会读它：其余引擎
-   * 走的是自己的 baseURL / proxy，与这里无关。
-   */
-  searxng?: SearxngConfig;
   /**
    * 本轮整轮运行的取消信号（调用方取消 + 总 deadline）。
    *
@@ -104,7 +98,6 @@ const ENGINES: Record<string, SearchEngine> = {
   keenable: keenableProvider,
   anysearch: anysearchProvider,
   youcom: youcomProvider,
-  searxng: searxngProvider,
 };
 
 /**
@@ -116,9 +109,7 @@ export const ROLE_PREFERENCE: Record<Role, string[]> = {
   // 这正是产品「零配置」的承诺。Keenable 是第二个免密钥引擎，
   // 所以 Firecrawl 的每日额度耗尽时裸机仍有余地。You.com 是第三个、
   // 也是最小的免密钥池（每 IP 每天 100 次），留给前两个在热门 IP 上
-  // 都用尽的时候。SearXNG 排在它们之后，因为它需要一个已配置的实例
-  // 但不需要密钥：它比需要密钥的引擎更早可用，但又不像它们那样在
-  // 全新机器上就现成。agy 会合成并引用，但每周额度很小，所以只做
+  // 都用尽的时候。agy 会合成并引用，但每周额度很小，所以只做
   // 免密钥引擎的后备而不是排在链首。Tavily 与 Exa 是需要密钥的备份。
   //
   // antigravity-cli 仍然列在这里，尽管它默认不参与自动路由。AGENTS.md
@@ -131,7 +122,6 @@ export const ROLE_PREFERENCE: Record<Role, string[]> = {
     'keenable',
     'anysearch',
     'youcom',
-    'searxng',
     'antigravity-cli',
     'tavily',
     'exa',

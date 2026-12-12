@@ -34,7 +34,6 @@ interface EngineSummary {
   engines?: Record<string, Bag>;
   mcp?: Record<string, Bag>;
   readiness?: Bag;
-  searxng?: Bag;
   /** 文件里写下的引擎尝试顺序，只含用户亲手排过的名字。 */
   engineOrder?: string[];
   /** 当前的聚合模式；未写等于 'rrf'。 */
@@ -63,15 +62,6 @@ interface CardDraft {
   mcpUrl: string;
   mcpProxy: string;
   mcpEnabled: boolean;
-  searxngMode: string;
-  searxngExternalURL: string;
-  searxngExternalProxy: string;
-  searxngDefaultProxy: string;
-  searxngRules: Bag;
-  searxngFilter: string;
-  searxngScope: string;
-  searxngShowAll: boolean;
-  searxngEngineName: string;
   /** 卡片上拖动与序号输入共同维护的那份顺序。 */
   engineOrder: string[];
   /** 'rrf' 并发融合，'chain' 一次试一个。 */
@@ -124,11 +114,10 @@ hostWindow.__ModuleLoader__.load({
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
     ];
 
     // 既不需要密钥、也不需要注册就能搜索的引擎。
-    var KEYLESS_ENGINES = ['firecrawl', 'keenable', 'anysearch', 'youcom', 'searxng'];
+    var KEYLESS_ENGINES = ['firecrawl', 'keenable', 'anysearch', 'youcom'];
 
     var CHAIN_ENGINES = ENGINES;
 
@@ -160,35 +149,6 @@ hostWindow.__ModuleLoader__.load({
         mcpDisabled: 'disabled',
         expandHint: 'click to edit',
         collapseHint: 'editing',
-        searxngSection: 'SearXNG upstream engines',
-        searxngTitle: 'SearXNG',
-        searxngNetworkEmpty: 'No named networks yet. Add one, then reference it from an engine rule.',
-        searxngNoProxySet: 'no proxy set',
-        searxngModeLabel: 'How SearXNG runs',
-        searxngModeOff: 'Off',
-        searxngModeEmbedded: 'Bundled instance',
-        searxngModeExternal: 'External instance',
-        searxngModeHint:
-          'Only one source can serve SearXNG at a time. Switching starts or stops the bundled instance on save (about 1-2 seconds).',
-        searxngExternalURL: 'Service URL',
-        searxngExternalProxy: 'Request proxy',
-        searxngDefaultProxy: 'Default proxy',
-        searxngDefaultProxyHint:
-          'Applies to upstream engines that have no proxy of their own. One per line; several entries are used round-robin.',
-        searxngFilterPlaceholder: 'Filter engines by name',
-        searxngScopeModified: 'Changed',
-        searxngScopeEnabled: 'Enabled',
-        searxngScopeAll: 'All',
-        searxngShowMore: 'Show {n} more',
-        searxngFollowDefault: 'Follow default proxy',
-        searxngUpstreamTitle: 'Upstream engines',
-        searxngAdvanced: 'Named networks',
-        searxngAdvancedHint: 'Groups of proxies that engine rules can reference by name.',
-        searxngTorBadge: 'Tor',
-        searxngNetworkBadge: 'network',
-        searxngEngineDisabled: 'disabled',
-        searxngEngineName: 'Engine name',
-        searxngEngineAdd: 'Add rule',
         readyLabel: 'ready',
         notReadyLabel: 'not ready',
         keySetLabel: 'key set',
@@ -233,9 +193,6 @@ hostWindow.__ModuleLoader__.load({
         // 状态总览与引擎分组（设置界面重构）。
         overviewEngines: '{n} engines ready',
         overviewNoEngines: 'no engine ready',
-        overviewSearxngEmbedded: 'SearXNG bundled on',
-        overviewSearxngExternal: 'SearXNG external set',
-        overviewSearxngOff: 'SearXNG off',
         overviewMcp: '{n} MCP on',
         strategyTitle: 'Search strategy',
         strategyHint:
@@ -323,35 +280,6 @@ hostWindow.__ModuleLoader__.load({
         mcpDisabled: '已禁用',
         expandHint: '点击编辑',
         collapseHint: '编辑中',
-        searxngSection: 'SearXNG 上游引擎',
-        searxngTitle: 'SearXNG',
-        searxngNetworkEmpty: '还没有命名网络。先添加一个，再让某个引擎规则引用它。',
-        searxngNoProxySet: '未设代理',
-        searxngModeLabel: 'SearXNG 运行方式',
-        searxngModeOff: '关闭',
-        searxngModeEmbedded: '内置实例',
-        searxngModeExternal: '外部实例',
-        searxngModeHint:
-          '同一时间只有一种来源能服务 SearXNG。切换会在保存时启停内置实例，约需 1 到 2 秒。',
-        searxngExternalURL: '服务地址',
-        searxngExternalProxy: '请求代理',
-        searxngDefaultProxy: '默认代理',
-        searxngDefaultProxyHint:
-          '作用于没有单独配置代理的上游引擎。一行一个，多个会按顺序轮询。',
-        searxngFilterPlaceholder: '按名称过滤上游引擎',
-        searxngScopeModified: '已修改',
-        searxngScopeEnabled: '已启用',
-        searxngScopeAll: '全部',
-        searxngShowMore: '再显示 {n} 项',
-        searxngFollowDefault: '跟随默认代理',
-        searxngUpstreamTitle: '上游引擎',
-        searxngAdvanced: '命名网络',
-        searxngAdvancedHint: '实体代理组，引擎规则可以按名字引用它们。',
-        searxngTorBadge: 'Tor',
-        searxngNetworkBadge: '网络',
-        searxngEngineDisabled: '已禁用',
-        searxngEngineName: '引擎名',
-        searxngEngineAdd: '添加规则',
         readyLabel: '就绪',
         notReadyLabel: '未就绪',
         keySetLabel: '已存密钥',
@@ -396,9 +324,6 @@ hostWindow.__ModuleLoader__.load({
         // 状态总览与引擎分组（设置界面重构）。
         overviewEngines: '{n} 个引擎可用',
         overviewNoEngines: '没有可用的引擎',
-        overviewSearxngEmbedded: 'SearXNG 内置已启用',
-        overviewSearxngExternal: 'SearXNG 外部已配置',
-        overviewSearxngOff: 'SearXNG 未启用',
         overviewMcp: '{n} 个 MCP 已启用',
         strategyTitle: '搜索策略',
         strategyHint: '首选引擎先答，其余按故障转移顺序接手。',
@@ -491,7 +416,7 @@ hostWindow.__ModuleLoader__.load({
       return engine !== '' && (summary.keyed || []).indexOf(engine) >= 0;
     }
 
-    /** 这个引擎是否接受 base URL（需要密钥的引擎与 SearXNG）。 */
+    /** 这个引擎是否接受 base URL（需要密钥的那几个引擎）。 */
     function endpointable(summary: Bag, engine: string): boolean {
       return engine !== '' && (summary.endpoints || []).indexOf(engine) >= 0;
     }
@@ -570,28 +495,6 @@ hostWindow.__ModuleLoader__.load({
       return settings.toolName || engine + '_search';
     }
 
-    /**
-     * 从摘要推出当前 SearXNG 模式。
-     *
-     * 与后端 `engineSettings()` 的判据保持一致：**未写 embedded 等于开启**。
-     * 三态互斥，判据按优先级：
-     *   1. 配了 baseURL → 外部实例（后端也是这条优先）；
-     *   2. searxng 段存在且 embedded === false → 显式关闭；
-     *   3. 其余（段缺席，或 embedded 为 true）→ 内置实例。
-     *
-     * 曾经的实现把「段存在」当成内置，于是文件里显式写 false 时界面仍显示
-     * 开着；又把「段缺席」判成关闭，与后端默认相反。两种错都指向同一件事：
-     * 卡片必须在「用户看到什么」与「运行时真的做什么」之间保持一致。
-     */
-    function searxngModeOf(summary: Bag): string {
-      var base = (summary?.engines?.searxng?.baseURL || '').trim();
-      if (base !== '') return 'external';
-      var searxng = summary?.searxng;
-      if (searxng !== undefined && searxng !== null && searxng.embedded === false) {
-        return 'off';
-      }
-      return 'embedded';
-    }
 
     /**
      * 本地服务状态的三态。
@@ -658,45 +561,6 @@ hostWindow.__ModuleLoader__.load({
         mcpUrl: '',
         mcpProxy: '',
         mcpEnabled: true,
-        // SearXNG 的运行模式是三态互斥，不再是「内置开关 + 外部地址」两个
-        // 各自独立的输入：同时开着内置又填了外部地址，是一个说不清谁优先
-        // 的非法状态。这里把它收敛成一个选择。
-        //   'off'     —— 不参与
-        //   'embedded'—— 用随包实例
-        //   'external'—— 用用户给的外部实例
-        //
-        // 它是 SearXNG 实例选择的**唯一真源**。早先还并存一个布尔字段
-        // `searxngEmbedded`，两处各存一份状态，保存时按哪个算就成了运气。
-        searxngMode: carry ? carry.searxngMode : searxngModeOf(summary),
-        // 外部实例的地址与代理（草稿值，空表示不改动文件）。
-        searxngExternalURL: carry
-          ? carry.searxngExternalURL
-          : (summary?.engines?.searxng?.baseURL || ''),
-        searxngExternalProxy: carry ? carry.searxngExternalProxy : '',
-        // 默认代理（outgoing.proxies.all://），作用于没有单独配置的上游引擎。
-        searxngDefaultProxy: carry
-          ? carry.searxngDefaultProxy
-          : proxiesToText(summary?.searxng?.outgoing),
-        // 上游引擎清单的过滤词与筛选档位，只描述这张卡片此刻怎么显示。
-        searxngFilter: carry ? carry.searxngFilter : '',
-        searxngScope: carry ? carry.searxngScope : 'enabled',
-        searxngShowAll: carry ? carry.searxngShowAll : false,
-        searxngEngineName: carry ? carry.searxngEngineName : '',
-        // 逐引擎的启用/禁用与代理草稿，按引擎名索引。
-        searxngRules: carry
-          ? carry.searxngRules
-          : Object.assign(
-              {},
-              ...Object.entries(((summary?.searxng?.engines) || {}) as Bag).map(([name, rawRule]) => {
-                const rule = rawRule as Bag | undefined;
-                return {
-                  [name]: {
-                    enabled: rule?.disabled !== true,
-                    proxy: proxiesToText(rule?.proxies),
-                  },
-                };
-              }),
-        ),
       };
     }
 
@@ -881,28 +745,6 @@ hostWindow.__ModuleLoader__.load({
         if (draft.mcpUrl !== (mcpServer.url || '')) return true;
         if (draft.mcpEnabled !== (mcpServer.enabled !== false)) return true;
       }
-      // SearXNG 三态与它名下的字段。
-      if (typeof draft.searxngMode === 'string' && draft.searxngMode !== searxngModeOf(summary)) {
-        return true;
-      }
-      if (proxiesToText(summary?.searxng?.outgoing) !== (draft.searxngDefaultProxy || '')) {
-        return true;
-      }
-      // 外部实例地址。`savePayload` 会在「模式没变但地址变了」时提交它，
-      // 早先 `isDirty` 不比较这个字段，于是改了地址保存按钮仍是灰的，
-      // 用户以为没有改动可保存，直接离开。
-      if (draft.searxngMode === 'external' && draft.searxngExternalURL !== (summary?.engines?.searxng?.baseURL || '')) {
-        return true;
-      }
-      var rulesDraft = isPlainObject(draft.searxngRules) ? draft.searxngRules : {};
-      for (var ruleName of Object.keys(rulesDraft)) {
-        var before = (summary?.searxng?.engines || {})[ruleName] || {};
-        var after = rulesDraft[ruleName] || {};
-        var beforeEnabled = before.disabled !== true;
-        var beforeProxy = proxiesToText(before.proxies);
-        if ((after.enabled !== false) !== beforeEnabled) return true;
-        if ((after.proxy || '') !== beforeProxy) return true;
-      }
       // 被编辑的那个引擎自己的字段。
       var editName = draft.editTarget || '';
       if (editName !== '') {
@@ -1020,77 +862,6 @@ hostWindow.__ModuleLoader__.load({
         }
       }
 
-      // SearXNG：三态模式 + 外部地址 + 默认代理 + 上游引擎批量改动。
-      //
-      // 三态在文件里的写法必须落成明确的值，因为后端把「没有这个键」读作
-      // 开启：
-      //   off      → embedded: false          （显式关闭，而不是删键）
-      //   embedded → embedded: true
-      //   external → embedded: false + baseURL（外部优先，内置必须让位）
-      // 只提交真的变过的部分，理由与其余字段一致。
-      var searxngCurrent = (summary && summary.searxng) || {};
-      var currentMode = searxngModeOf(summary);
-      var externalCurrent = (summary?.engines?.searxng?.baseURL || '');
-
-      if (typeof draft.searxngMode === 'string' && draft.searxngMode !== currentMode) {
-        if (draft.searxngMode === 'external') {
-          // 切到外部实例：内置让位，并带上地址（若用户已填）。
-          payload.searxngEmbedded = false;
-          if (draft.searxngExternalURL !== '') {
-            payload.searxngExternalURL = draft.searxngExternalURL;
-            payload.searxngExternalProxy = draft.searxngExternalProxy;
-          }
-        } else if (draft.searxngMode === 'off') {
-          // 切到关闭：写显式 false。删键会被后端读回「默认开启」。
-          payload.searxngEmbedded = false;
-          payload.searxngExternalURL = '';
-          payload.searxngExternalProxy = '';
-        } else {
-          // 切到内置：写显式 true，并清掉外部地址让它不再优先。
-          payload.searxngEmbedded = true;
-          payload.searxngExternalURL = '';
-          payload.searxngExternalProxy = '';
-        }
-      } else if (draft.searxngMode === 'external') {
-        // 模式没变，但外部地址/代理可能被改了。
-        if (draft.searxngExternalURL !== externalCurrent) {
-          payload.searxngExternalURL = draft.searxngExternalURL;
-          payload.searxngExternalProxy = draft.searxngExternalProxy;
-        } else if (draft.searxngExternalProxy !== '') {
-          payload.searxngExternalProxy = draft.searxngExternalProxy;
-        }
-      }
-
-      // 默认代理：变化时整段替换（空字符串 = 清掉）。
-      var currentDefaultProxy = proxiesToText(searxngCurrent.outgoing);
-      if (draft.searxngDefaultProxy !== currentDefaultProxy) {
-        payload.searxngOutgoingProxies = proxiesFromText(draft.searxngDefaultProxy);
-      }
-
-      // 上游引擎：批量提交**变过的**条目。未变的绝不重发，这样后端那份
-      // 「先复制旧规则再逐字段覆盖」的保护不会因为一次无关保存被触发。
-      var rulePatch: Bag = {};
-      var rulesDraft = isPlainObject(draft.searxngRules) ? draft.searxngRules : {};
-      for (var ruleName of Object.keys(rulesDraft)) {
-        var before = (searxngCurrent.engines || {})[ruleName] || {};
-        var after = rulesDraft[ruleName] || {};
-        var beforeProxy = proxiesToText(before.proxies);
-        var beforeEnabled = before.disabled !== true;
-        var changed: Bag = {};
-        if (after.enabled !== beforeEnabled) {
-          changed.enabled = after.enabled === true;
-        }
-        if ((after.proxy || '') !== beforeProxy) {
-          changed.proxy = after.proxy || '';
-        }
-        if (Object.keys(changed).length > 0) {
-          rulePatch[ruleName] = changed;
-        }
-      }
-      if (Object.keys(rulePatch).length > 0) {
-        payload.searxngRules = rulePatch;
-      }
-
       // 拖动排序与聚合/退避模式是这张卡片的两项全局设置，与某个引擎无关。
       //
       // 只在真的变了时才发，理由同其余字段：一次只改密钥的保存不该顺手把
@@ -1131,39 +902,9 @@ hostWindow.__ModuleLoader__.load({
       return payload;
     }
 
-    /**
-     * 把文本框里的多行代理转成 `{ "all://": [...] }`。
-     *
-     * 卡片用一个 `all://` 键承载全部行：SearXNG 的 `all://` 本来就表示
-     * 「所有协议」，而在逐引擎页面上让用户为 http 与 https 各填一遍是重复
-     * 劳动。需要分协议时，用户直接在配置文件里写。
-     */
     /** 判断一个值是不是普通对象（排除 null、数组、类实例）。 */
     function isPlainObject(value: unknown): value is Bag {
       return value !== null && typeof value === 'object' && !Array.isArray(value);
-    }
-
-    function proxiesFromText(text: unknown): Bag {
-      var lines = String(text || '')
-        .split('\n')
-        .map((line) => line.trim())
-        .filter((line) => line !== '');
-      if (lines.length === 0) return {};
-      return { 'all://': lines.length === 1 ? lines[0] : lines };
-    }
-
-    /** 把一份 proxies 摊平成一行的代理清单，每行一个。 */
-    function proxiesToText(proxies: unknown): string {
-      if (!proxies || typeof proxies !== 'object') return '';
-      var lines: string[] = [];
-      Object.keys(proxies).forEach((key) => {
-        var raw = (proxies as Bag)[key];
-        var list = Array.isArray(raw) ? raw : [raw];
-        list.forEach((entry) => {
-          if (typeof entry === 'string' && entry !== '') lines.push(entry);
-        });
-      });
-      return lines.join('\n');
     }
 
     /**
@@ -2360,7 +2101,7 @@ hostWindow.__ModuleLoader__.load({
               const pick = () => {
                 if (isEditing) return;
                 // 一次切换编辑目标。nextDraft 的 carry 参数负责把「与引擎
-                // 无关」的用户改动（勾选、拖动顺序、聚合模式、SearXNG 草稿）
+                // 无关」的用户改动（勾选、拖动顺序、聚合模式、编辑区草稿）
                 // 全部带过来 —— 早先这里是逐字段手工搬运，加一个字段就得
                 // 改两处，漏一个就出现「换个引擎看看，顺序被还原了」。
                 var next = nextDraft(summary, name, draft);
@@ -2528,7 +2269,7 @@ hostWindow.__ModuleLoader__.load({
                 { key: 'edit-' + name, className: 'sf-engine-advanced' },
                     // 免密钥引擎的「它本来就能用」说明放在这里：常显会和
                     // 密钥框抢注意力，而这句话只在想确认时才需要看。
-                    canKey || name === 'searxng'
+                    canKey
                       ? null
                       : h(
                           'p',
@@ -2712,7 +2453,6 @@ hostWindow.__ModuleLoader__.load({
             const mcpEnabled = Object.keys(summary.mcp || {}).filter(
               (name) => (summary.mcp[name] || {}).enabled !== false,
             ).length;
-            const searxngNow = draft.searxngMode || searxngModeOf(summary);
             const overviewRow = h(
               'div',
               { key: 'overview', className: 'sf-row sf-overview' },
@@ -2730,22 +2470,6 @@ hostWindow.__ModuleLoader__.load({
                     : readyEngines > 0
                       ? t.overviewEngines.replace('{n}', String(readyEngines))
                       : t.overviewNoEngines,
-                ),
-              ),
-              h(
-                'span',
-                { className: 'sf-overview-item' },
-                h(StateDot, {
-                  state: searxngNow === 'off' ? 'idle' : 'done',
-                }),
-                h(
-                  'span',
-                  { className: 'sf-overview-text' },
-                  searxngNow === 'embedded'
-                    ? t.overviewSearxngEmbedded
-                    : searxngNow === 'external'
-                      ? t.overviewSearxngExternal
-                      : t.overviewSearxngOff,
                 ),
               ),
               h(
@@ -3093,376 +2817,6 @@ hostWindow.__ModuleLoader__.load({
           );
         }
 
-        // SearXNG 段。三态互斥 + 上游引擎定高列表 + 命名网络（高级）。
-        //
-        // 为什么是三态而不是「内置开关 + 外部地址两个独立输入」：两者同时
-        // 有值时无法表达谁优先，那是个非法状态。收敛成一个选择后，界面
-        // 任何时候都只有一种确定的语义。
-        var searxngBlock = null;
-        if (summary && summary.searxng) {
-          var section = summary.searxng || {};
-          var networkNames = Object.keys(section.networks || {});
-          var upstreamConfigured = Object.keys(section.engines || {});
-
-          // 上游引擎清单：内置实例自带的一份完整列表（实测 352 个，默认
-          // 启用 121 个）。卡片不内嵌这份清单——它属于实例运行时状态，
-          // 不属于用户配置；这里只列「用户已经改过的」那些，并给一个
-          // 添加框让用户按名字点名。
-          var ruleNames = Object.keys(draft.searxngRules || {});
-          var filterText = String(draft.searxngFilter || '').trim().toLowerCase();
-          var visibleRules = ruleNames.filter((n) =>
-            filterText === '' ? true : n.toLowerCase().includes(filterText),
-          );
-          // 「已修改」档：与文件里的值不同的那些。
-          var modifiedNames = ruleNames.filter((n) => {
-            var before = (section.engines || {})[n] || {};
-            var after = (draft.searxngRules || {})[n] || {};
-            var proxyChanged = (after.proxy || '') !== proxiesToText(before.proxies);
-            var enabledChanged = (after.enabled === true) === (before.disabled === true);
-            return proxyChanged || enabledChanged;
-          });
-          if (draft.searxngScope === 'modified') {
-            visibleRules = visibleRules.filter((n) => modifiedNames.includes(n));
-          }
-          // 已修改的置顶，便于核对「我到底动了什么」。
-          visibleRules.sort((a, b) => {
-            var am = modifiedNames.includes(a) ? 0 : 1;
-            var bm = modifiedNames.includes(b) ? 0 : 1;
-            return am - bm || a.localeCompare(b);
-          });
-
-          var scopeOf = (name: string) => {
-            var before = (section.engines || {})[name] || {};
-            var parts = [];
-            if (before.network) parts.push(t.searxngNetworkBadge + ' ' + before.network);
-            if (before.using_tor_proxy) parts.push(t.searxngTorBadge);
-            if (before.disabled === true && modifiedNames.indexOf(name) < 0) {
-              parts.push(t.searxngEngineDisabled);
-            }
-            return parts.join(' · ');
-          };
-
-          var setRule = (name: string, patch: Bag) => {
-            var nextRules = Object.assign({}, draft.searxngRules);
-            var current = Object.assign({ enabled: true, proxy: '' }, nextRules[name] || {});
-            nextRules[name] = Object.assign({}, current, patch);
-            draftState[1](Object.assign({}, draft, { searxngRules: nextRules }));
-            noteState[1]('');
-          };
-
-          // 一行上游引擎：名字（带非默认标记）| 代理 | 开关。
-          // 单行 40px，横向栅格；窄容器下退化为纵向（见 CSS 的 520px 断点）。
-          var upstreamRow = (name: string) => {
-            var rule = (draft.searxngRules || {})[name] || { enabled: true, proxy: '' };
-            var badges = scopeOf(name);
-            return h(
-              'div',
-              { key: 'up-' + name, className: 'sf-upstream-row' },
-              h(
-                'div',
-                { className: 'sf-row-text' },
-                h('span', { className: 'sf-row-name' }, name),
-                badges === '' ? null : h('span', { className: 'sf-row-desc' }, badges),
-              ),
-              h(PrInput, {
-                type: 'text',
-                value: rule.proxy || '',
-                placeholder: t.searxngFollowDefault,
-                'aria-label': name + ' ' + t.searxngExternalProxy,
-                className: 'sf-control',
-                onChange: (event: Bag) => setRule(name, { proxy: event.target.value }),
-              }),
-              h(Switch, {
-                checked: rule.enabled !== false,
-                label: name + ' ' + t.searxngEngineDisabled,
-                onChange: (next: boolean) => setRule(name, { enabled: next }),
-              }),
-            );
-          };
-
-          // 三态选择：官方 SegmentedControl（互斥、自带 tab 键盘语义）。
-          var modeOptions = [
-            { value: 'off', label: t.searxngModeOff },
-            { value: 'embedded', label: t.searxngModeEmbedded },
-            { value: 'external', label: t.searxngModeExternal },
-          ];
-
-          // 内置实例面板：默认代理 + 上游引擎清单。
-          var embeddedPanel =
-            draft.searxngMode === 'embedded'
-              ? h(
-                  'div',
-                  { className: 'sf-field' },
-                  h('div', { className: 'sf-label' }, t.searxngDefaultProxy),
-                  h('textarea', {
-                    rows: 2,
-                    value: draft.searxngDefaultProxy || '',
-                    placeholder: 'http://127.0.0.1:7890',
-                    className: 'sf-control sf-textarea',
-                    'aria-label': t.searxngDefaultProxy,
-                    onChange: (event: Bag) =>
-                      draftState[1](
-                        Object.assign({}, draft, { searxngDefaultProxy: event.target.value }),
-                      ),
-                  }),
-                  h('p', { className: 'sf-hint' }, t.searxngDefaultProxyHint),
-
-                  h(
-                    'div',
-                    { className: 'sf-upstream', style: { marginTop: '8px' } },
-                    h('div', { className: 'sf-label' }, t.searxngUpstreamTitle),
-                    h(
-                      'div',
-                      { className: 'sf-upstream-toolbar' },
-                      PrInput,
-                      // 过滤框：官方 Input，按名字实时过滤。
-                      h(PrInput, {
-                        type: 'text',
-                        value: draft.searxngFilter || '',
-                        placeholder: t.searxngFilterPlaceholder,
-                        'aria-label': t.searxngFilterPlaceholder,
-                        onChange: (event: Bag) =>
-                          draftState[1](
-                            Object.assign({}, draft, { searxngFilter: event.target.value }),
-                          ),
-                      }),
-                      // 档位：已修改 / 已启用 / 全部，用官方 Button.toolbar。
-                      h(
-                        Button,
-                        {
-                          variant: 'toolbar',
-                          size: 'sm',
-                          onClick: () =>
-                            draftState[1](Object.assign({}, draft, { searxngScope: 'modified' })),
-                        },
-                        t.searxngScopeModified + ' (' + modifiedNames.length + ')',
-                      ),
-                      h(
-                        Button,
-                        {
-                          variant: 'toolbar',
-                          size: 'sm',
-                          onClick: () =>
-                            draftState[1](Object.assign({}, draft, { searxngScope: 'enabled' })),
-                        },
-                        t.searxngScopeEnabled + ' (' + ruleNames.length + ')',
-                      ),
-                    ),
-                    visibleRules.length === 0
-                      ? h(
-                          'p',
-                          { className: 'sf-empty' },
-                          t.searxngNetworkEmpty,
-                        )
-                      : h(
-                          'div',
-                          {
-                            className: 'sf-upstream-list',
-                            role: 'group',
-                            'aria-label': t.searxngUpstreamTitle,
-                          },
-                          visibleRules
-                            // 「再显示 N 项」按钮把 searxngShowAll 置 true 之后，
-                            // 这里必须真的放开截断——早先它写死 60，按钮点了没反应。
-                            .slice(0, draft.searxngShowAll ? visibleRules.length : 60)
-                            .map(upstreamRow),
-                          visibleRules.length > 60
-                            ? h(
-                                'div',
-                                { className: 'sf-upstream-more' },
-                                h(
-                                  Button,
-                                  {
-                                    variant: 'ghost',
-                                    size: 'sm',
-                                    onClick: () =>
-                                      draftState[1](
-                                        Object.assign({}, draft, { searxngShowAll: true }),
-                                      ),
-                                  },
-                                  t.searxngShowMore.replace('{n}', String(visibleRules.length - 60)),
-                                ),
-                              )
-                            : null,
-                        ),
-                    // 按名字添加一条规则：上游清单随版本变化，不做白名单。
-                    h(
-                      'div',
-                      { className: 'sf-adder' },
-                      h(PrInput, {
-                        type: 'text',
-                        value: draft.searxngEngineName || '',
-                        placeholder: t.searxngEngineName,
-                        'aria-label': t.searxngEngineName,
-                        onChange: (event: Bag) =>
-                          draftState[1](
-                            Object.assign({}, draft, { searxngEngineName: event.target.value }),
-                          ),
-                      }),
-                      h(
-                        Button,
-                        {
-                          variant: 'outline',
-                          size: 'sm',
-                          onClick: () => {
-                            var name = String(draft.searxngEngineName || '').trim();
-                            if (name === '') return;
-                            var nextRules = Object.assign({}, draft.searxngRules);
-                            if (nextRules[name] === undefined) {
-                              nextRules[name] = {
-                                enabled: ((section.engines || {})[name] || {}).disabled !== true,
-                                proxy: proxiesToText(((section.engines || {})[name] || {}).proxies),
-                              };
-                            }
-                            draftState[1](
-                              Object.assign({}, draft, {
-                                searxngRules: nextRules,
-                                searxngEngineName: '',
-                              }),
-                            );
-                            noteState[1]('');
-                          },
-                        },
-                        t.searxngEngineAdd,
-                      ),
-                    ),
-                  ),
-                )
-              : null;
-
-          // 外部实例面板：地址 + 代理。
-          var externalPanel =
-            draft.searxngMode === 'external'
-              ? h(
-                  'div',
-                  { className: 'sf-field' },
-                  h('div', { className: 'sf-label' }, t.searxngExternalURL),
-                  h(PrInput, {
-                    type: 'text',
-                    value: draft.searxngExternalURL || '',
-                    placeholder: 'https://searx.example.com',
-                    'aria-label': t.searxngExternalURL,
-                    className: 'sf-control',
-                    onChange: (event: Bag) =>
-                      draftState[1](
-                        Object.assign({}, draft, { searxngExternalURL: event.target.value }),
-                      ),
-                  }),
-                  h(
-                    'div',
-                    { className: 'sf-label', style: { marginTop: '8px' } },
-                    t.searxngExternalProxy,
-                  ),
-                  h(PrInput, {
-                    type: 'text',
-                    value: draft.searxngExternalProxy || '',
-                    placeholder: t.searxngFollowDefault,
-                    'aria-label': t.searxngExternalProxy,
-                    className: 'sf-control',
-                    onChange: (event: Bag) =>
-                      draftState[1](
-                        Object.assign({}, draft, { searxngExternalProxy: event.target.value }),
-                      ),
-                  }),
-                )
-              : null;
-
-          // SearXNG 也是一张卡片，与引擎卡片同一形态。
-          //
-          // 「本地还是远程」就是卡片头上那个分段选择器：内置实例（本地）、
-          // 外部实例（远程）、关闭。三态互斥，用分段控件而不是两个勾选框，
-          // 因为后者的读法是「可以同时开」，而它们不能。
-          searxngBlock = h(
-            'section',
-            { key: 'sx-section', className: 'sf-section', 'aria-labelledby': 'sf-sx-title' },
-            h('h4', { id: 'sf-sx-title', className: 'sf-title' }, t.searxngTitle),
-            h('p', { className: 'sf-hint' }, t.searxngModeHint),
-            h(
-              'div',
-              { className: 'sf-engine-card', 'data-searxng-card': 'true' },
-              h(
-                'div',
-                { className: 'sf-card-head' },
-                h(
-                  'div',
-                  { className: 'sf-row-text' },
-                  h('span', { className: 'sf-row-name' }, 'SearXNG'),
-                  h(
-                    'div',
-                    { className: 'sf-badges' },
-                    h(
-                      'span',
-                      {
-                        key: 'sx-mode',
-                        className:
-                          draft.searxngMode === 'off' ? 'sf-badge sf-badge-muted' : 'sf-badge',
-                      },
-                      draft.searxngMode === 'off'
-                        ? t.searxngModeOff
-                        : draft.searxngMode === 'external'
-                          ? t.searxngModeExternal
-                          : t.searxngModeEmbedded,
-                    ),
-                  ),
-                ),
-              ),
-              h(
-                'div',
-                { className: 'sf-field' },
-                h('div', { className: 'sf-label' }, t.searxngModeLabel),
-                h(SegmentedControl, {
-                  id: 'sf-searxng-mode',
-                  label: t.searxngModeLabel,
-                  value: draft.searxngMode,
-                  options: modeOptions,
-                  onChange: (next: any) => {
-                    draftState[1](Object.assign({}, draft, { searxngMode: next }));
-                    noteState[1]('');
-                  },
-                }),
-              ),
-              embeddedPanel,
-              externalPanel,
-              // 命名网络：低频，收进一个折叠里（这是「全部展开」的唯一例外，
-              // 因为它属于「高级」语义，且条目数不固定）。
-              h(DisclosureRow, {
-                icon: null,
-                title: t.searxngAdvanced,
-                open: Boolean(draft.searxngShowNetworks),
-              expandable: true,
-              onToggle: () =>
-                draftState[1](
-                  Object.assign({}, draft, { searxngShowNetworks: !draft.searxngShowNetworks }),
-                ),
-              children: [
-                h('p', { className: 'sf-hint', key: 'net-hint' }, t.searxngAdvancedHint),
-                networkNames.length === 0
-                  ? h('p', { className: 'sf-empty', key: 'net-empty' }, t.searxngNetworkEmpty)
-                  : null,
-              ].concat(
-                networkNames.map((name) => {
-                  var network = (section.networks || {})[name] || {};
-                  var summaryLine = proxiesToText(network.proxies).replace(/\n/g, ', ');
-                  return h(
-                    'div',
-                    { key: 'net-' + name, className: 'sf-row' },
-                    h(
-                      'div',
-                      { className: 'sf-row-text' },
-                      h('span', { className: 'sf-row-name' }, name),
-                      h(
-                        'span',
-                        { className: 'sf-row-desc' },
-                        summaryLine || t.searxngNoProxySet,
-                      ),
-                    ),
-                  );
-                }),
-              ),
-            }),
-            ),
-          );
-        }
 
         if (view === 'page') {
           // 不做整页大卡片。
@@ -3480,7 +2834,6 @@ hostWindow.__ModuleLoader__.load({
             h('h4', { className: 'sf-panel-title' }, t.section),
             body,
             mcpBlock,
-            searxngBlock,
             footerBlock,
           );
         }
@@ -3547,7 +2900,6 @@ hostWindow.__ModuleLoader__.load({
                 { style: { margin: '0 16px', paddingBottom: '8px' } },
                 body,
                 mcpBlock,
-                searxngBlock,
                 footerBlock,
               )
             : null,

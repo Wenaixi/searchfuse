@@ -401,7 +401,6 @@ describe('a save carries only what the save is about', () => {
         keenable: true,
         anysearch: true,
         youcom: true,
-        searxng: true,
       },
       // MCP 的编辑区：draft 现在也带着它，默认不指向任何 server。
       // 这是「保存能同时改 MCP」的必然结果——卡片只有一个 draft。
@@ -412,17 +411,6 @@ describe('a save carries only what the save is about', () => {
       // 正在原地编辑的引擎：nextDraft 的入参就是它要为其准备草稿的
       // 引擎，所以 editTarget 等于首选引擎本身。
       editTarget: 'antigravity-cli',
-      // SearXNG 上游的编辑区：三态模式 + 默认代理 + 逐引擎规则。
-      // 没有独立的 embedded 布尔字段：searxngMode 是唯一真源。
-      searxngMode: 'embedded',
-      searxngExternalURL: '',
-      searxngExternalProxy: '',
-      searxngDefaultProxy: '',
-      searxngFilter: '',
-      searxngScope: 'enabled',
-      searxngShowAll: false,
-      searxngEngineName: '',
-      searxngRules: {},
       // 拖动顺序与聚合模式：卡片的两项全局设置，跟着 draft 一起走。
       // 顺序是从摘要补齐后的完整名单（本地取页器不在其中），模式在摘要
       // 没写时默认融合。
@@ -434,7 +422,6 @@ describe('a save carries only what the save is about', () => {
         'keenable',
         'anysearch',
         'youcom',
-        'searxng',
       ],
       aggregateMode: 'rrf',
       // 宿主开关的草稿初值：取自摘要里的生效值。测试摘要没有 hosts 段，
@@ -848,109 +835,6 @@ const READINESS = [
   { engine: 'firecrawl', ready: true, reason: 'keyless', keySource: null },
 ];
 
-describe('the SearXNG upstream section', () => {
-  const SUMMARY_WITH_SEARXNG = {
-    ...SUMMARY,
-    searxng: {
-      embedded: true,
-      outgoing: {},
-      networks: {
-        via_tor: { proxies: { 'all://': 'socks5h://127.0.0.1:9050' } },
-      },
-      engines: {
-        google: { network: 'via_tor' },
-        brave: { proxies: { https: ['http://a:8080', 'http://b:8080'] } },
-        startpage: { using_tor_proxy: true },
-      },
-    },
-  };
-
-  it('says nothing about a section the file does not configure', () => {
-    // 没有 searxng 段时不渲染这个区块：一个空的分区只会让人以为有东西。
-    const view = render(SUMMARY);
-    expect(view.texts.join(' ')).not.toMatch(/SearXNG upstream/i);
-  });
-
-  it('lists the configured networks and upstream engines', () => {
-    const view = render(SUMMARY_WITH_SEARXNG);
-    // 段标题与上游清单标题。
-    expect(view.texts.join(' ')).toMatch(/SearXNG/i);
-    expect(view.texts.join(' ')).toMatch(/Upstream engines/i);
-    const texts = view.texts.join(' ');
-    // 已配置的上游引擎各占一行。
-    expect(texts).toContain('google');
-    expect(texts).toContain('brave');
-    expect(texts).toContain('startpage');
-    // 已配置的命名网络出现在折叠的「Named networks」里，代理值如实回填。
-    expect(texts).toContain('via_tor');
-    expect(texts).toContain('socks5h://127.0.0.1:9050');
-    // 该引擎的规则摘要带上网络与 Tor 徽标。
-    expect(texts).toMatch(/tor/i);
-  });
-
-  it('mirrors the bundled-instance mode from the file', () => {
-    const view = render(SUMMARY_WITH_SEARXNG);
-    // 三态是唯一真源：文件里 embedded 为真时，模式就是内置。
-    expect(view.draft.searxngMode).toBe('embedded');
-  });
-
-  it('shows the bundled instance as the active mode when the file says so', () => {
-    const view = render(SUMMARY_WITH_SEARXNG);
-    // 三态互斥：文件里 embedded 为真时，记住它就是当前模式。
-    expect(view.draft.searxngMode).toBe('embedded');
-  });
-
-  it('does not render upstream rows when nothing is configured', () => {
-    const view = render({ ...SUMMARY, searxng: { embedded: false, outgoing: {}, networks: {}, engines: {} } });
-    // 三态选择器始终在，作为唯一入口；空配置下不出现任何上游行。
-    expect(view.texts.join(' ')).toMatch(/How SearXNG runs/i);
-    expect(view.texts.join(' ')).not.toMatch(/Named networks$/);
-  });
-
-  // ── 三态语义（off / embedded / external）────────────────────────
-  //
-  // 这三条覆盖的是曾经的语义分裂：后端默认「未写 = 开」，而下发给卡片的
-  // 值却按 `=== true` 算成「关」，于是全新用户看到的是一张撒谎的卡片。
-
-  it('treats an absent embedded key as on, matching the backend default', () => {
-    // 文件里没有 searxng 段 = 使用默认 = 内置实例开启。
-    const view = render({ ...SUMMARY, searxng: undefined });
-    expect(view.draft.searxngMode).toBe('embedded');
-  });
-
-  it('reads an explicit embedded:false as off, not as bundled', () => {
-    // 显式关闭时 searxng 段仍然存在；旧实现只要段存在就判成 embedded，
-    // 于是「关闭」在界面上显示成开着。
-    const view = render({ ...SUMMARY, searxng: { embedded: false, outgoing: {}, networks: {}, engines: {} } });
-    expect(view.draft.searxngMode).toBe('off');
-  });
-
-  it('reads a baseURL as external regardless of the embedded flag', () => {
-    // 外部地址优先于内置开关，这是后端既有的优先级。
-    const view = render({
-      ...SUMMARY,
-      engines: { ...SUMMARY.engines, searxng: { baseURL: 'https://sx.example.com', model: '' } },
-      searxng: { embedded: true, outgoing: {}, networks: {}, engines: {} },
-    });
-    expect(view.draft.searxngMode).toBe('external');
-  });
-
-  it('writes embedded:false instead of deleting the key when switched off', () => {
-    // 默认是开，删键等于回到默认，也就是仍然开着。关闭必须写成显式的 false。
-    const { nextDraft, savePayload } = evaluate({}).factory(() => ({})).__card;
-    const draft = nextDraft({ ...SUMMARY, searxng: { embedded: true } }, '');
-    draft.searxngMode = 'off';
-    const payload = savePayload({ ...SUMMARY, searxng: { embedded: true } }, draft);
-    expect(payload.searxngEmbedded).toBe(false);
-    expect(payload.searxngExternalURL).toBe('');
-  });
-
-  it('does not carry a second embedded source in the draft', () => {
-    // searxngMode 是唯一真源；草稿里再存一份布尔值就会在保存时打架。
-    const view = render({ ...SUMMARY, searxng: { embedded: false } });
-    expect(Object.hasOwn(view.draft, 'searxngEmbedded')).toBe(false);
-  });
-});
 
 describe('the automatic engine chain lists what this machine can actually search with', () => {
   // The chain is a set of checkboxes, one per search engine the machine is
@@ -960,7 +844,7 @@ describe('the automatic engine chain lists what this machine can actually search
 
   it('lists every search engine, marking the ones doctor cannot run here', () => {
     // 隐藏一个本机暂时跑不了的引擎，会让用户既看不到它、也无法去修它。
-    // 因此引擎组恒定列出全部八个搜索引擎，可用性由行内状态词表达。
+    // 因此引擎组恒定列出全部七个搜索引擎，可用性由行内状态词表达。
     const view = render({ ...SUMMARY, readiness: READINESS });
     expect(view.chain.map((row) => row.label)).toEqual([
       'antigravity-cli',
@@ -970,7 +854,6 @@ describe('the automatic engine chain lists what this machine can actually search
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
     ]);
     // 就绪状态是行内的 12px 小字，不是筛掉引擎的理由。
     expect(view.texts.join(' ')).toMatch(/not ready/i);
@@ -1043,7 +926,6 @@ describe('the automatic engine chain lists what this machine can actually search
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
     ]);
     expect(view.texts.some((text) => /status is unavailable/i.test(text))).toBe(true);
   });
@@ -1241,7 +1123,6 @@ describe('the preference list offers only engines a preference can mean', () => 
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
     ]);
   });
 
@@ -1714,26 +1595,6 @@ describe('the card’s stylesheet holds its design contracts', () => {
   });
 });
 
-describe('真实配置下 searxng 模式的判定', () => {
-  // 2026-11-25 实测：dsh 路由同时下发 `searxng.embedded: true`（顶层段，
-  // 判据是 `config.searxng?.embedded !== false`）与
-  // `engines.searxng.baseURL`（外部实例地址）。两者并存时，运行时按
-  // `providers/searxng.ts` 是 baseURL 优先，所以卡片也必须判成 external，
-  // 否则界面与运行时各说各话。
-  it('有 baseURL 时判 external，即使摘要里的 embedded 是 true', () => {
-    const card = evaluate({}).factory(() => ({})).__card;
-    const draft = card.nextDraft(
-      {
-        engine: '',
-        engines: { searxng: { baseURL: 'http://127.0.0.1:8888' } },
-        searxng: { embedded: true, outgoing: {}, networks: {}, engines: {} },
-        aggregateMode: 'rrf',
-      },
-      '',
-    );
-    expect(draft.searxngMode).toBe('external');
-  });
-});
 
 describe('服务状态的三态', () => {
   // 三态而不是两态：把「不知道」报成「没在跑」会让卡片一直挂着拉起按钮，

@@ -21,8 +21,6 @@ describe('engine chains per role', () => {
       'keenable',
       'anysearch',
       'youcom',
-      // 随包 SearXNG 默认开启，因此排在无密钥引擎之后参与融合。
-      'searxng',
       'tavily',
     ]);
   });
@@ -34,7 +32,6 @@ describe('engine chains per role', () => {
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
       'tavily',
       'exa',
     ]);
@@ -46,7 +43,6 @@ describe('engine chains per role', () => {
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
       'tavily',
       'exa',
     ]);
@@ -62,7 +58,6 @@ describe('engine chains per role', () => {
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
     ]);
   });
 
@@ -72,32 +67,29 @@ describe('engine chains per role', () => {
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
     ]);
   });
 
   it('follows the user order for search, keeping unlisted engines behind it', () => {
     // 拖动排序改变的是「先试谁」，而不是「谁参与」：把 tavily 拖到最前，
     // 只应移动它一个，其余引擎仍按原顺序留在链里。这台机器上没有 tavily
-    // 密钥，所以用 searxng 演示同一件事。
-    const ordered = config({ aggregate: { engineOrder: ['searxng'] } });
+    // 密钥，所以用 youcom 演示同一件事。
+    const ordered = config({ aggregate: { engineOrder: ['youcom'] } });
     expect(names(planRole('search', ordered, undefined, WITH_AGY).chain)).toEqual([
-      'searxng',
+      'youcom',
       'firecrawl',
       'keenable',
       'anysearch',
-      'youcom',
     ]);
   });
 
   it('orders only the engines the user named, then falls back to the base order', () => {
-    const ordered = config({ aggregate: { engineOrder: ['youcom', 'searxng'] } });
+    const ordered = config({ aggregate: { engineOrder: ['youcom', 'anysearch'] } });
     expect(names(planRole('search', ordered, undefined, WITH_AGY).chain)).toEqual([
       'youcom',
-      'searxng',
+      'anysearch',
       'firecrawl',
       'keenable',
-      'anysearch',
     ]);
   });
 
@@ -109,7 +101,6 @@ describe('engine chains per role', () => {
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
     ]);
   });
 
@@ -122,8 +113,6 @@ describe('engine chains per role', () => {
         keenable: { enabled: false },
         anysearch: { enabled: false },
         youcom: { enabled: false },
-        // 随包 SearXNG 默认开启，这条用例要的是「空链」，所以一并关掉。
-        searxng: { enabled: false },
         tavily: { apiKey: ', ,' },
         exa: { apiKey: ',,' },
       },
@@ -197,7 +186,6 @@ describe('cooldown reorders the chain without changing the base order', () => {
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
       'exa',
       'tavily',
     ]);
@@ -218,7 +206,6 @@ describe('cooldown reorders the chain without changing the base order', () => {
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
       'tavily',
       'exa',
     ]);
@@ -230,7 +217,6 @@ describe('cooldown reorders the chain without changing the base order', () => {
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
       'exa',
       'tavily',
     ]);
@@ -251,9 +237,6 @@ describe('cooldown reorders the chain without changing the base order', () => {
     // 留在链首，其余冷却引擎按基础顺序跟在后面。
     expect(names(chain)).toEqual([
       'anysearch',
-      // searxng 不在冷却表里（随包实例没有配额可耗尽），因此与 anysearch
-      // 一起留在非冷却组，排在所有冷却引擎之前。
-      'searxng',
       'firecrawl',
       'keenable',
       'youcom',
@@ -287,7 +270,6 @@ describe('cooldown reorders the chain without changing the base order', () => {
       'keenable',
       'anysearch',
       'youcom',
-      'searxng',
       'tavily',
       'exa',
     ]);
