@@ -12,6 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-12
+
+### Added
+
+- **用宿主真实判定函数校验兼容性上界**：`src/dshPlugin.test.ts` 新增一条用例，直接
+  import 宿主 `dsh-app-boot` 导出的 `evaluatePluginCompatibility`，拿本包 manifest
+  逐版本问它收不收——`0.2.2-rc.1`、`0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.3.0-alpha.2`、
+  `0.3.0-rc.1` 必须接受，`0.3.0` 与 `0.3.1` 必须拒绝。它比「与宿主同源的 semver
+  语义」更硬一层：两者一致才说明我们对上界的理解就是宿主运行时装插件时的理解。
+  找不到宿主安装时跳过（CI 里没有全局 dsh 是常态）。可失败检验：上界改回
+  `<0.3.0-0` 时该用例立即变红。
+
 ### Changed
 
 - **`engines.dsh` 上界改为 `<0.3.0`，对齐 DSH `0.3.0-alpha.1`**：宿主用
