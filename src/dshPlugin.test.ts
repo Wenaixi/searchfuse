@@ -59,6 +59,42 @@ const satisfiesRange: (version: string, range: string) => boolean = (() => {
   return (version, range) => inlineSatisfies(version, range, true);
 })();
 
+/**
+ * 找到并加载宿主的兼容性判定函数 `evaluatePluginCompatibility`。
+ *
+ * 这是宿主装插件时真正用的那一段代码（`dsh-app-boot`），比任何自写的
+ * semver 判断都贴近事实。找不到（CI、干净机器、桌面版）返回 null，
+ * 调用方据此跳过，而不是假装验过。
+ */
+async function loadHostCompatGate(): Promise<{
+  evaluatePluginCompatibility: (
+    manifest: unknown,
+    exemptions?: Record<string, unknown>,
+    runtimeVersion?: string,
+  ) => unknown;
+} | null> {
+  const roots = [
+    path.join(process.env.APPDATA ?? '', 'npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai'),
+    '/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai',
+    '/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai',
+  ];
+  for (const root of roots) {
+    const entry = path.join(root, 'dsh-app-boot', 'lib', 'index.js');
+    if (!fs.existsSync(entry)) continue;
+    try {
+      const mod = (await import(new URL(`file:///${entry.replace(/\\/g, '/')}`).href)) as {
+        evaluatePluginCompatibility?: unknown;
+      };
+      if (typeof mod.evaluatePluginCompatibility === 'function') {
+        return mod as { evaluatePluginCompatibility: () => unknown };
+      }
+    } catch {
+      // 换下一处
+    }
+  }
+  return null;
+}
+
 interface ParsedVersion {
   main: number[];
   pre: string[];
@@ -281,6 +317,34 @@ describe('dsh plugin bundle', () => {
     // 下限仍然成立：0.2.2-rc.1 是本插件最早支持的版本。
     expect(satisfiesRange('0.2.2-rc.1', range), `${range} 必须放行 0.2.2-rc.1`).toBe(true);
     expect(satisfiesRange('0.2.1', range), `${range} 必须拦住 0.2.1`).toBe(false);
+  });
+
+  it('agrees with the host compatibility gate when a dsh install is present', async () => {
+    // 上面那条用的是「与宿主同源的 semver 语义」。这条更硬一层：直接 import
+    // 宿主自己的 evaluatePluginCompatibility，拿它的判据问同一个 manifest。
+    // 两者一致才说明我们对上界的理解就是宿主的理解，而不是碰巧等价。
+    // 找不到宿主安装时跳过——CI 里没有全局 dsh 是常态，这不是失败。
+    const boot = await loadHostCompatGate();
+    if (boot === null) return;
+    const pkg = JSON.parse(
+      fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8'),
+    ) as { name: string; version: string; engines?: Record<string, string> };
+    const manifest = { name: pkg.name, version: pkg.version, engines: pkg.engines };
+    const verdicts: Array<[string, boolean]> = [
+      ['0.2.2-rc.1', true],
+      ['0.2.3-alpha.4', true],
+      ['0.3.0-alpha.1', true],
+      ['0.3.0-alpha.2', true],
+      ['0.3.0-rc.1', true],
+      ['0.3.0', false],
+      ['0.3.1', false],
+    ];
+    for (const [version, accepted] of verdicts) {
+      const issue = boot.evaluatePluginCompatibility(manifest, {}, version);
+      expect(issue === null || issue === undefined, `宿主在 ${version} 上的判定应${accepted ? '接受' : '拒绝'}本插件`).toBe(
+        accepted,
+      );
+    }
   });
 
   it('keeps every key of the base web row when repointing search (#43)', () => {
