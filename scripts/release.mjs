@@ -23,7 +23,16 @@ import { stampLaunchers } from './stamp.mjs';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const run = (cmd, args, options = {}) =>
   execFileSync(cmd, args, { cwd: root, encoding: 'utf-8', stdio: 'pipe', ...options }).trim();
-const runLoud = (cmd, args) => execFileSync(cmd, args, { cwd: root, stdio: 'inherit' });
+const runLoud = (cmd, args) =>
+  execFileSync(cmd, args, {
+    cwd: root,
+    stdio: 'inherit',
+    // Windows 上的 pnpm 是 .cmd 包壳，Node 20+ 禁止无 shell 启动 .cmd
+    // （CVE-2024-27980 的修复），不打 shell 会 ENOENT。这里的参数固定是
+    // typecheck / test / build 三个单词，shell 不会改写它们。run() 用于 git，
+    // 参数里有带空格的提交信息，绝不能走 shell。
+    shell: process.platform === 'win32',
+  });
 
 function fail(message) {
   console.error(`\nRelease stopped: ${message}\n`);
