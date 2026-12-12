@@ -16,7 +16,7 @@
     "lint": "biome lint",
     "format": "biome format --write",
     "release": "node scripts/release.mjs",
-    "prepublishOnly": "pnpm build",
+    "prepublishOnly": "npm run build",
     "eval": "node evals/run.mjs"
   },
   "files": [
@@ -60,7 +60,7 @@
   "homepage": "https://github.com/Wenaixi/searchfuse#readme",
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.2.2-rc.1 <=0.2.3-alpha.4"
+    "dsh": ">=0.2.2-rc.1 <0.3.0"
   },
   "exports": {
     ".": "./dsh/index.js",
@@ -73,7 +73,9 @@
       "patch": "./cordis.patch.yml"
     },
     "client": {
-      "inject": [],
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-primitives"
+      ],
       "platform": "web",
       "immediately": true
     }
@@ -85,6 +87,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
+    "@deepseek-ai/cordis": "~4.2.0-alpha.4",
     "@types/node": "26.6.11",
     "@vitest/coverage-v8": "5.1.2",
     "typescript": "7.0.2",

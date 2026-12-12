@@ -11,7 +11,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { currentConfigPath, loadConfigFile } from './config.ts';
+import { currentConfigPath, engineSettings, loadConfigFile } from './config.ts';
 import { buildCooldownController } from './cooldown.ts';
 import { runSearch } from './search.ts';
 import { identityOf } from './serveIdentity.ts';
@@ -160,10 +160,17 @@ export function toSearxngShape(raw: unknown, query: string): SearxngResponse {
 /** `config.engines` 里启用中的引擎名，供 `/config` 的壳使用。 */
 function enabledEngines(): Array<{ name: string; shortcut?: string }> {
   const config = loadConfigFile(currentConfigPath());
-  const engines = config.engines ?? {};
-  return Object.entries(engines)
-    .filter(([, settings]) => settings.enabled !== false)
-    .map(([name]) => ({ name }));
+  // 判据必须与 `engineSettings()` 同源，而不是自己再判一遍 `enabled`。
+  //
+  // 直接遍历原始条目只判 `enabled !== false` 会绕开 OFF_UNLESS_ENABLED：
+  // 那类引擎在文件里通常没有 enabled 条目，于是这里把它们列成「启用中」，
+  // 而自动路由那一侧永远跳过它们。同一规则两个出口不一致，用户就会看到
+  // 一个永远不会被使用的引擎出现在清单里。
+  // 文件里写下的引擎条目，按名字逐个问 engineSettings 要那一份合并后的设置。
+  const engines = Object.keys(config.engines ?? {});
+  return engines
+    .filter((name) => engineSettings(name, config).enabled !== false)
+    .map((name) => ({ name }));
 }
 
 /** 常量的响应头。`no-store`：这是搜索，不该被任何中间层缓存。 */

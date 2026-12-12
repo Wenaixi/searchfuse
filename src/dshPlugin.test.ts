@@ -3,11 +3,136 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
+import { createRequire } from 'module';
+import { Context } from '@deepseek-ai/cordis';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SEARCH_RESULT_SCHEMA } from './schema.ts';
 import { listEngines } from './providers/index.ts';
 
+// 创建 symlink 需要平台能力：Windows 未开开发者模式、且非管理员时必然 EPERM。
+// 这个差异必须显式建模，否则该用例在 Windows 上硬失败、只在能建链接的环境里
+// 才真正执行。探测在临时目录里做一次，用完即删，不影响任何用例。
+const CAN_SYMLINK = (() => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'modsearch-symlink-probe-'));
+  try {
+    const target = path.join(dir, 'target');
+    fs.writeFileSync(target, '');
+    fs.symlinkSync(target, path.join(dir, 'link'));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
 const SEARCH_SCHEMA_PATH = new URL('../dsh/search-schema.json', import.meta.url);
+
+/**
+ * 判一次版本区间的取真值函数。
+ *
+ * 宿主判定兼容性用的是 `semver.satisfies(runtime, range, { includePrerelease: true })`，
+ * 所以「这条区间放不放行 0.3.0-alpha.1」必须用同一个函数问，不能靠读字符串。
+ * 优先用真实 semver（本仓、全局 DSH 各可能带一份），都没有时落到下面这份内联
+ * 实现——它只覆盖 `>= > <= < =` 这套比较符，语义与 semver 的 PRERELEASE 比较一致。
+ */
+const satisfiesRange: (version: string, range: string) => boolean = (() => {
+  const resolve = createRequire(import.meta.url);
+  const candidates = [
+    'semver',
+    path.join(process.env.APPDATA ?? '', 'npm/node_modules/@deepseek-ai/dsh/node_modules/semver'),
+    path.join(process.execPath, '..', '..', 'node_modules/@deepseek-ai/dsh/node_modules/semver'),
+    '/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/semver',
+  ];
+  for (const candidate of candidates) {
+    try {
+      const semver = resolve(candidate) as {
+        satisfies: (v: string, r: string, o?: { includePrerelease?: boolean }) => boolean;
+      };
+      if (typeof semver.satisfies === 'function') {
+        return (version, range) => semver.satisfies(version, range, { includePrerelease: true });
+      }
+    } catch {
+      // 换下一份
+    }
+  }
+  return (version, range) => inlineSatisfies(version, range, true);
+})();
+
+interface ParsedVersion {
+  main: number[];
+  pre: string[];
+}
+
+function parseVersion(text: string): ParsedVersion {
+  const body = text.trim().replace(/^[v=]/, '');
+  const dash = body.indexOf('-');
+  const main = dash === -1 ? body : body.slice(0, dash);
+  const pre = dash === -1 ? '' : body.slice(dash + 1);
+  return { main: main.split('.').map(Number), pre: pre === '' ? [] : pre.split('.') };
+}
+
+/** semver 的比较规则：主版本逐位比，然后「有预发布 < 无预发布」，再比标识。 */
+function compareVersions(left: string, right: string): number {
+  const a = parseVersion(left);
+  const b = parseVersion(right);
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (a.main[i] ?? 0) - (b.main[i] ?? 0);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  if (a.pre.length === 0 && b.pre.length === 0) return 0;
+  if (a.pre.length === 0) return 1;
+  if (b.pre.length === 0) return -1;
+  for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i += 1) {
+    const p = a.pre[i];
+    const q = b.pre[i];
+    if (p === undefined) return -1;
+    if (q === undefined) return 1;
+    const pNumeric = /^\d+$/.test(p);
+    const qNumeric = /^\d+$/.test(q);
+    if (pNumeric && qNumeric) {
+      const diff = Number(p) - Number(q);
+      if (diff !== 0) return diff < 0 ? -1 : 1;
+      continue;
+    }
+    // 数字标识低于字符串标识
+    if (pNumeric) return -1;
+    if (qNumeric) return 1;
+    if (p !== q) return p < q ? -1 : 1;
+  }
+  return 0;
+}
+
+function inlineSatisfies(version: string, range: string, includePrerelease: boolean): boolean {
+  const comparators = range.trim().split(/\s+/).filter(Boolean);
+  if (!includePrerelease) {
+    // 未开 includePrerelease 时，预发布版本只有在同主版本的比较符带着预发布时才放行
+    const parsed = parseVersion(version);
+    if (parsed.pre.length > 0) {
+      const sameTuple = comparators.some((comparator) => {
+        const operand = parseVersion(comparator.replace(/^[<>=]+/, ''));
+        return (
+          operand.pre.length > 0 &&
+          operand.main.every((part, index) => part === (parsed.main[index] ?? 0))
+        );
+      });
+      if (!sameTuple) return false;
+    }
+  }
+  for (const comparator of comparators) {
+    const operator = comparator.match(/^[<>=]+/)?.[0] ?? '=';
+    const operand = comparator.slice(operator.length);
+    const order = compareVersions(version, operand);
+    const ok =
+      (operator === '>' && order > 0) ||
+      (operator === '>=' && order >= 0) ||
+      (operator === '<' && order < 0) ||
+      (operator === '<=' && order <= 0) ||
+      (operator === '=' && order === 0);
+    if (!ok) return false;
+  }
+  return true;
+}
 
 describe('dsh plugin bundle', () => {
   it('ships the search output schema in lockstep with the source of truth', () => {
@@ -71,6 +196,24 @@ describe('dsh plugin bundle', () => {
     expect(listFrom(host, 'DEFAULT_OFF_ENGINES')).toEqual(fromSource);
   });
 
+  it('starts the serve process with process.execPath and the child env', () => {
+    // 同一个文件里有两条拉起子进程的路径：doctor 用 process.execPath +
+    // childEnv()，而 serve --ensure 曾经用裸字符串 'node'、不传 env。在
+    // Electron 桌面宿主里，宿主跑 Node 代码靠的是 ELECTRON_RUN_AS_NODE +
+    // its own executable，而不是「PATH 上恰好有个 node」；裸 'node' 于是
+    // 把「用哪个运行时」交给了一个宿主不保证存在的环境变量。
+    //
+    // 这条守的是「两处用同一套契约」，不是「桌面版必然起不来」——后者需要
+    // 在桌面实例里取证，本仓测试给不出。
+    const host = fs.readFileSync(new URL('../dsh/index.js', import.meta.url), 'utf-8');
+    const call = host.match(/spawnHidden\(([^,]+), \[cliPath, 'serve', '--ensure'\]/);
+    expect(call, 'serve --ensure 的 spawn 调用没找到').not.toBeNull();
+    expect(call?.[1]?.trim()).toBe('process.execPath');
+    // env 必须显式给出 childEnv()：spawnHidden 只补 windowsHide，不碰 env。
+    const options = host.match(/spawnHidden\(process\.execPath, \[cliPath, 'serve', '--ensure'\], ({[\s\S]*?})\);/);
+    expect(options?.[1] ?? '').toContain('env: childEnv()');
+  });
+
   it('wires the bundle manifest to the patch and the patch to the plugin', () => {
     const pkg = JSON.parse(
       fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8'),
@@ -85,7 +228,15 @@ describe('dsh plugin bundle', () => {
     expect(pkg.dsh?.bundle?.patch).toBe('./cordis.patch.yml');
     // The browser half rides the same manifest: without `dsh.client` the host
     // never loads dsh/client.js and the settings card silently never exists.
-    expect(pkg.dsh?.client).toEqual({ inject: [], platform: 'web', immediately: true });
+    // inject 必须列出浏览器半边 require 的每一个包。空数组曾让
+    // `@deepseek-ai/dsh-client-ui-primitives` 落在宿主的模块表之外，
+    // require 抛错、整张设置卡片静默消失。test/client-manifest.test.ts
+    // 守同一件事，这里守住「声明本身还在」。
+    expect(pkg.dsh?.client).toEqual({
+      inject: ['@deepseek-ai/dsh-client-ui-primitives'],
+      platform: 'web',
+      immediately: true,
+    });
     expect(pkg.exports?.['.']).toBe('./dsh/index.js');
     expect(pkg.exports?.['./dsh']).toBe('./dsh/index.js');
     expect(pkg.exports?.['./client']).toBe('./dsh/client.js');
@@ -97,6 +248,39 @@ describe('dsh plugin bundle', () => {
     const patch = fs.readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf-8');
     expect(patch).toContain("name: '@wenaixi/searchfuse'");
     expect(patch).toContain('searchProvider: modsearch');
+
+    // engines.dsh 的上界必须是「0.3.0 正式版之前停住」，而不是把上界钉在
+    // 某个具体预发布上。曾经写成 `<=0.2.3-alpha.4`（正好等于当时版本）与
+    // `<0.3.0-0`：前者在宿主发 alpha.5 时静默跳过插件；后者在 semver 里把
+    // `0.3.0-alpha.1` 判成不兼容（预发布比较中 `0.3.0-0` < `0.3.0-alpha.1`），
+    // 于是刚升级到 0.3.0-alpha.1 的宿主一个插件都装不上。`<0.3.0` 放行整条
+    // 0.3.0 预发布线、在正式版前停住，是唯一既精确又不会漏掉下一个 alpha 的写法。
+    const range = (pkg as { engines?: { dsh?: string } }).engines?.dsh ?? '';
+    expect(range.startsWith('>=0.2.2-rc.1')).toBe(true);
+    expect(range.endsWith('<0.3.0')).toBe(true);
+    // 任何形如 `<=0.2.3-alpha.N` 的闭区间上界、或 `<0.3.0-0` 这种预发布上界，
+    // 都算回归。
+    expect(range).not.toMatch(/<=?0\.2\.3-alpha/);
+    expect(range).not.toMatch(/<0\.3\.0-0/);
+  });
+
+  it('accepts 0.3.0-alpha.1 and stops before 0.3.0 stable', () => {
+    // 这条是会失败的断言，不只是读字符串：拿宿主真正用的判定函数问区间。
+    // 上界写回 `<0.3.0-0` 时，第一条立即变红，这正是 restore-old-behavior
+    // 检验要看到的那一幕。
+    const pkg = JSON.parse(
+      fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8'),
+    ) as { engines?: { dsh?: string } };
+    const range = pkg.engines?.dsh ?? '';
+    expect(satisfiesRange('0.3.0-alpha.1', range), `${range} 必须放行 0.3.0-alpha.1`).toBe(true);
+    // 同一预发布线的后续版本也要放行，否则宿主再发一个 alpha 又会静默跳过。
+    expect(satisfiesRange('0.3.0-alpha.2', range), `${range} 必须放行 0.3.0-alpha.2`).toBe(true);
+    // 正式版及之后的版本必须停住：0.3 是下一个破坏性窗口的起点。
+    expect(satisfiesRange('0.3.0', range), `${range} 必须拦住 0.3.0 正式版`).toBe(false);
+    expect(satisfiesRange('0.3.1', range), `${range} 必须拦住 0.3.1`).toBe(false);
+    // 下限仍然成立：0.2.2-rc.1 是本插件最早支持的版本。
+    expect(satisfiesRange('0.2.2-rc.1', range), `${range} 必须放行 0.2.2-rc.1`).toBe(true);
+    expect(satisfiesRange('0.2.1', range), `${range} 必须拦住 0.2.1`).toBe(false);
   });
 
   it('keeps every key of the base web row when repointing search (#43)', () => {
@@ -1202,7 +1386,9 @@ describe('dsh settings card route', () => {
   it('reports a broken config instead of treating it as empty', async () => {
     await withConfig('{ this is not json', async (handler, file) => {
       const read = await callRoute(handler, { method: 'GET', url: '/searchfuse/config' });
-      expect(read.status).toBe(409);
+      // 500 而不是 409：失败的是服务端读文件，不是调用方的请求与资源状态
+      // 冲突。409 会把人往「我的请求写错了」引，而这里该查的是那份坏文件。
+      expect(read.status).toBe(500);
       expect(String(read.body.error)).toContain('JSON');
       const write = await callRoute(handler, postOf({ target: 'tavily', apiKey: 'x' }));
       expect(write.status).toBe(400);
@@ -1210,7 +1396,7 @@ describe('dsh settings card route', () => {
     });
   });
 
-  it('refuses to write through a symlinked config file', async () => {
+  it.runIf(CAN_SYMLINK)('refuses to write through a symlinked config file', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'modsearch-home-'));
     created.push(home);
     const real = path.join(home, 'real.json');
@@ -1711,12 +1897,9 @@ describe('engine tool hot reload', () => {
             file,
             JSON.stringify({ engine: 'exa', engines: { exa: { expose: { tool: true } } } }),
           );
-          // 轮询靠 mtime 判断改动。Windows 的文件时间戳粒度比 POSIX 粗，
-          // 写完立刻读可能拿到与上一份相同的时间，于是这次重载被跳过——
-          // 测试就会在本该通过的地方失败。显式把 mtime 往前推一秒，让
-          // 「文件变了」这件事不再取决于文件系统的精度的。
-          const bumped = new Date(Date.now() + 2_000);
-          fs.utimesSync(file, bumped, bumped);
+          // 不再用 utimesSync 前推时间戳。那是在替产品规避：判据只看 mtime 时，
+          // 「同毫秒内的第二次写入」会漏判，测试于是亲手把 mtime 改掉来让自己
+          // 通过。产品已把 size 并入判据，这里就按真实写入验证。
           await vi.advanceTimersByTimeAsync(6_000);
 
           expect([...stage.tools.keys()].sort()).toEqual(['exa_search']);
@@ -1750,14 +1933,75 @@ describe('engine tool hot reload', () => {
               engines: { tavily: { apiKey: 'second', expose: { tool: true } } },
             }),
           );
-          // 与上一条同理：mtime 要显式往前推，否则 Windows 上可能读到同一个
-          // 时间戳，轮询什么都不做，而这条测试要验的正是「被通知了但没重建」。
-          const bumped = new Date(Date.now() + 2_000);
-          fs.utimesSync(file, bumped, bumped);
+          // 与上一条同理，不再前推 mtime。这条要验的是「被通知了但没重建」，
+          // 前提就是产品真的发现了这次写入。
           await vi.advanceTimersByTimeAsync(6_000);
 
           expect(reRegistered).toBe(0);
           expect(stage.tools.get('tavily_search')).toBe(original);
+        },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('replaces the tool name when the config writes it under an alias key', async () => {
+    // 注册用 fileSettingsFor 按别名聚合，签名却曾直接读 engines[name]。
+    // 于是配置写成 `engines.Exa` 时签名恒为空，改名永远不触发重建。
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await withConfig(
+        { engine: 'Exa', engines: { Exa: { expose: { tool: true }, toolName: 'first_name' } } },
+        async (_handler, file, stage) => {
+          expect([...stage.tools.keys()]).toEqual(['first_name']);
+          // 别名键下改名：签名必须跟着变，工具才重建。
+          fs.writeFileSync(
+            file,
+            JSON.stringify({ engine: 'Exa', engines: { Exa: { expose: { tool: true }, toolName: 'second_name' } } }),
+          );
+          await vi.advanceTimersByTimeAsync(6_000);
+          expect([...stage.tools.keys()]).toEqual(['second_name']);
+        },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('registers a default-off engine tool when the config turns it on', async () => {
+    // antigravity-cli 在 OFF_UNLESS_ENABLED 里：没写 enabled 时算关。签名曾用
+    // `coerceBoolean(settings.enabled) !== false`，未设置时算成 true，于是
+    // 「从关到开」这一步签名不变、重载被跳过，工具永远不出现。
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await withConfig(
+        // 初始状态是「已经勾了工具形态、但还没开」：这是用户真实的中间态。
+        // 只有把 enabled 这一位翻转，才验得到签名对默认关闭引擎的判定。
+        {
+          engine: 'exa',
+          engines: {
+            exa: { expose: { tool: true } },
+            'antigravity-cli': { expose: { tool: true } },
+          },
+        },
+        async (_handler, file, stage) => {
+          expect([...stage.tools.keys()]).toEqual(['exa_search']);
+          // 只加 enabled:true，expose.tool 保持原样。签名若用
+          // `coerceBoolean(settings.enabled) !== false`，未设置时算成 true，
+          // 打开之后仍是 true——签名不变，重载被跳过，工具永远不出现。
+          fs.writeFileSync(
+            file,
+            JSON.stringify({
+              engine: 'exa',
+              engines: {
+                exa: { expose: { tool: true } },
+                'antigravity-cli': { enabled: true, expose: { tool: true } },
+              },
+            }),
+          );
+          await vi.advanceTimersByTimeAsync(6_000);
+          expect([...stage.tools.keys()].sort()).toEqual(['antigravity-cli_search', 'exa_search']);
         },
       );
     } finally {
@@ -1774,22 +2018,65 @@ describe('dsh plugin config switches', () => {
   });
 
   it('stays a tools-only plugin when the web seam surface moved', async () => {
+    // 这条用例曾经直接调 plugin.apply，因此它绕过了 inject 这道闸：真宿主里
+    // `web` 一旦写进 inject，headless 宿主上 apply 根本不会执行，而这个测试
+    // 照样绿。改成走真实 cordis fiber，让 fibre 自己决定 apply 跑不跑。
     const plugin = (await import('../dsh/index.js')) as {
+      inject: string[];
+      apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+      name: string;
+    };
+    const root = new Context();
+    const tools = new Map<string, RegisteredTool>();
+    root.provide('tools', {
+      register: (definition: RegisteredTool) => {
+        tools.set(definition.name, definition);
+      },
+    });
+    // `web` 存在但不带 registerSearchProvider：接口迁移后的那一代宿主。
+    root.provide('web', {});
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fiber = root.plugin({
+      name: 'searchfuse-under-test',
+      inject: plugin.inject,
+      apply: (ctx: unknown) => plugin.apply(ctx, {}),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    try {
+      // 插件本身只声明 tools，所以即使宿主有 web，这条也仍是「工具插件」。
+      expect(plugin.inject).toEqual(['tools']);
+      expect(fiber?.state).toBe(2);
+      expect(errors.mock.calls.map((call) => String(call[0])).join('\n')).toContain(
+        'web seam has no registerSearchProvider',
+      );
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('is activated by a tools-only host because web is not a hard dependency', async () => {
+    // 这条守住 S2-3 的根因：inject 写 ['tools','web'] 时，只有 tools 的
+    // headless 宿主会让 fiber 停在 PENDING、apply 一次都不跑（实测
+    // fiber.state=0）。把 web 移出 inject 之后，state 必须是 ACTIVE。
+    const plugin = (await import('../dsh/index.js')) as {
+      inject: string[];
       apply: (ctx: unknown, config?: Record<string, unknown>) => void;
     };
-    const tools = new Map<string, RegisteredTool>();
-    plugin.apply(
-      {
-        tools: {
-          register: (definition: RegisteredTool) => {
-            tools.set(definition.name, definition);
-          },
-        },
-        web: {},
-      } as never,
-      {},
-    );
-    expect([...tools.keys()]).toEqual([]);
+    const root = new Context();
+    let applied = 0;
+    root.provide('tools', { register: () => () => {} });
+    const fiber = root.plugin({
+      name: 'searchfuse-headless',
+      inject: plugin.inject,
+      apply: (ctx: unknown) => {
+        applied += 1;
+        plugin.apply(ctx, {});
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    // 0 = PENDING，2 = ACTIVE（见 cordis lib/types/fiber.d.ts）。
+    expect(applied).toBe(1);
+    expect(fiber?.state).toBe(2);
   });
 
   it('keeps search on a host with no scoped injects at all', async () => {

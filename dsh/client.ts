@@ -3601,14 +3601,24 @@ hostWindow.__ModuleLoader__.load({
     }
 
     function mountCard(ctx: any, localeRef: Bag): void {
+      // 两个 require 必须在同一个 try 里。ui-primitives 曾裸在 try 之外：
+      // 宿主模块表里没有它时抛的是「missed the module table」，那一次抛出
+      // 越过了这里，被 registerCard 的 fetch 回调吞成一行日志，整张卡片
+      // 静默消失。放在同一个 try 里，缺哪个都走同一条点名说出来的路径。
       var react;
+      var ui;
       try {
         react = require('react');
+        ui = require('@deepseek-ai/dsh-client-ui-primitives');
       } catch (error) {
-        console.error(`[searchfuse] settings card skipped: ${error}`);
+        // 点名缺的是哪个包：只说 "settings card skipped" 时，下一次排查要
+        // 从宿主的模块表一路倒推回来。
+        console.error(
+          `[searchfuse] settings card skipped: ${error}. Checked require targets: ` +
+            'react, @deepseek-ai/dsh-client-ui-primitives (see dsh.client.inject)',
+        );
         return;
       }
-      var ui = require('@deepseek-ai/dsh-client-ui-primitives');
       var Card = ConfigCard(react, ui, localeRef);
       // slots.inject 会等待 slot 被声明，所以每个宿主只填它自己有的那个，
       // 另一个的等待永不触发：dsh 0.1.6-alpha.2 起的宿主只声明插件页那个，

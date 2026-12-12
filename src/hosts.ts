@@ -12,6 +12,34 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+/**
+ * 原子写盘：同目录临时文件 → 改名就位。
+ *
+ * 为什么不是 writeFileSync 直写目标：写到一半被杀掉会留下半份文件。
+ * 这些文件不归我们所有——DSH、omp、Claude Code 都会去读它们，一份半截
+ * 的 config.yml 或 settings.json 会让宿主的整个启动流程失败。
+ *
+ * 备份仍在写之前由 decideWrite 完成：这个帮手只负责「要么全写进去，
+ * 要么一个字节都不改」，不改变备份的时机。
+ */
+function writeAtomic(file: string, text: string): void {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const unique = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+  const tmp = path.join(dir, `.${path.basename(file)}.${unique}.tmp`);
+  fs.writeFileSync(tmp, text, 'utf-8');
+  try {
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // 改名失败才是值得报告的那个错误
+    }
+    throw error;
+  }
+}
+
 /** omp 的配置文件位置。官方文档：用户级是 `~/.omp/agent/config.yml`。 */
 export function ompConfigPath(): string {
   return path.join(os.homedir(), '.omp', 'agent', 'config.yml');
@@ -173,8 +201,7 @@ export function syncOmp(wiring: OmpWiring | undefined, file = ompConfigPath()): 
   if (!decision.changed) {
     return { changed: false };
   }
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, text, 'utf-8');
+  writeAtomic(file, text);
   return decision.backup === undefined ? { changed: true } : { changed: true, backup: decision.backup };
 }
 
@@ -193,9 +220,8 @@ export function installOmpExtension(source: string, kernelPath: string): string 
   const escaped = JSON.stringify(kernelPath).slice(1, -1);
   const rendered = source.replaceAll('__SEARCHFUSE_KERNEL_PATH__', escaped);
   const dir = ompExtensionsDir();
-  fs.mkdirSync(dir, { recursive: true });
   const target = path.join(dir, 'searchfuse.ts');
-  fs.writeFileSync(target, rendered, 'utf-8');
+  writeAtomic(target, rendered);
   return target;
 }
 
@@ -314,8 +340,7 @@ export function syncClaudeSettings(
 
   const decision = decideWrite(file, next);
   if (!decision.changed) return { changed: false };
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, next, 'utf-8');
+  writeAtomic(file, next);
   return decision.backup === undefined ? { changed: true } : { changed: true, backup: decision.backup };
 }
 
@@ -384,8 +409,7 @@ export function installClaudeSkill(
       current = undefined;
     }
     if (current === content) continue;
-    fs.mkdirSync(path.dirname(to), { recursive: true });
-    fs.writeFileSync(to, content, 'utf-8');
+    writeAtomic(to, content);
     installed.push(relative);
   }
   return { changed: installed.length > 0, installed };
@@ -489,8 +513,7 @@ export function syncOmpMcp(searchfuseConfig: Record<string, unknown>, file = omp
   const next = `${JSON.stringify({ ...existing, mcpServers: nextServers }, null, 2)}\n`;
   const decision = decideWrite(file, next);
   if (decision.changed) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, next, 'utf-8');
+    writeAtomic(file, next);
   }
   return decision.backup === undefined
     ? { added, changed: decision.changed }

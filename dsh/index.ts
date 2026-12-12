@@ -121,7 +121,20 @@ function caughtCode(error: unknown): string {
 }
 
 export const name = 'modsearch';
-export const inject = ['tools', 'web'];
+/**
+ * 只声明 `tools`，不声明 `web`。
+ *
+ * cordis 的 inject 不是「我可能会用到」的清单，而是「缺一个就整段不跑」的
+ * 硬闸：fiber 启动时逐个查服务，任一缺失就把 epoch 设成 INACTIVE，apply
+ * 一次都不执行（cordis/lib/index.js 的 _refresh 与 _setEpoch）。实测在只
+ * 提供 tools 的宿主上，写成 ['tools','web'] 时 applyCount=0、fiber
+ * state=0（PENDING）；改成 ['tools'] 后 applyCount=1、state=2（ACTIVE）。
+ *
+ * 而 `web` 对这个插件是可选的：没有它，搜索 provider 注册不了，工具照样
+ * 工作。所以它不能出现在 inject 里，只能由 registerSearchProvider 自己
+ * 用鸭子类型判一遍，缺了就记一条日志再继续。
+ */
+export const inject = ['tools'];
 
 /**
  * 一个宿主的接入状态。
@@ -275,6 +288,18 @@ export function apply(ctx: any, config: Bag = {}): void {
   // 所以两半都搭在带作用域的 ctx.inject 调用上：闭包只在服务存在的地方运行，
   // 服务不存在的地方它根本不运行。headless profile 则原样保留插件的工具和
   // 搜索 provider。
+  // readinessCache 是全文件唯一的模块级可变状态，而宿主会原地重载插件
+  // 而不重新求值模块：没有回收时，上一代实例的探测结果会活过它自己的
+  // fiber，被下一代直接复用（键是 CLI 路径，通常不变）。
+  //
+  // 这里用 ctx.effect 而不是把缓存搬进闭包：它被 registerConfigRoute 的
+  // 两处读写（GET 的 doctor 分支、POST 保存后的清空）共用，而那条路由
+  // 住在作用域 ctx 里。归零比搬家改动小，且语义正确——卸载即失效。
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      readinessCache = null;
+    }, 'modsearch: readiness cache');
+  }
   if (config.settingsCard !== false && typeof ctx.inject === 'function') {
     ctx.inject(['webServer'], (scope: any) => {
       try {
@@ -358,9 +383,19 @@ function providerBudgets(config: Bag): Bag {
 }
 
 function registerSearchProvider(ctx: any, config: Bag): void {
-  if (typeof ctx.web?.registerSearchProvider !== 'function') {
-    // developer-preview 阶段的一次接口迁移：降级成「只有工具」的插件，但要在
-    // harness 日志里说出来，而不是无声消失。
+  // 必须用 ctx.get('web') 而不是 `ctx.web`：cordis 4.2 的 ctx 是 Proxy，
+  // 读一个没写进 inject 的服务属性会直接抛 `cannot get property "web"
+  // without inject`——连 `ctx.web?.` 一起抛，因为取值发生在问号之前。
+  // 实测：fiber 里 inject=['tools'] 且宿主无 web 时，`ctx.web` 与
+  // `ctx.web?.x` 都抛，只有 `ctx.get('web')` 安静返回 undefined。
+  // 而 `web` 又不能写回 inject（那会让 headless 宿主整段不激活），
+  // 所以「可选依赖」在这个版本里的唯一安全读法就是 get。
+  const web = typeof ctx.get === 'function' ? ctx.get('web') : ctx.web;
+  if (typeof web?.registerSearchProvider !== 'function') {
+    // 这条分支在 `web` 从 inject 里移出之后才真正可达：headless 宿主只提供
+    // tools，fiber 不再被 INACTIVE 挡住，于是这里就是「没有 web 接缝」的
+    // 那类宿主落地的地方。降级成「只有工具」的插件，但要在 harness 日志里
+    // 说出来，而不是无声消失。
     console.error('[searchfuse] web seam has no registerSearchProvider; search provider skipped');
     return;
   }
@@ -370,7 +405,7 @@ function registerSearchProvider(ctx: any, config: Bag): void {
   // apply 会撞上同 id 已注册，`dsh-web` 直接抛 `a web provider with id
   // "modsearch" is already registered`。同一个文件里 registerConfigRoute
   // 就是用 ctx.effect 持有 disposer 的，这里照同一范式。
-  ctx.effect(() => ctx.web.registerSearchProvider({
+  ctx.effect(() => web.registerSearchProvider({
     id: 'modsearch',
     available: () => true,
     async search(request: Bag, signal?: AbortSignal): Promise<Bag> {
@@ -620,10 +655,17 @@ async function startServe(
   let exitedEarly: number | undefined;
 
   try {
-    const child = spawnHidden('node', [cliPath, 'serve', '--ensure'], {
+    // 用 process.execPath + childEnv()，与本文件 doctor 那条路径同一套契约。
+    // 裸 'node' 把「用哪个运行时」交给 PATH：Electron 桌面宿主跑 Node 代码
+    // 靠的是 ELECTRON_RUN_AS_NODE + 自己的可执行文件，PATH 上有没有 node
+    // 并不被保证。childEnv() 负责在 Electron 下补那个变量。
+    //
+    // spawnHidden 只补 windowsHide，不碰 env，所以 env 必须显式传。
+    const child = spawnHidden(process.execPath, [cliPath, 'serve', '--ensure'], {
       stdio: 'ignore',
       // 让服务脱离父进程的会话：dsh 宿主退出时不该把服务带走。
       detached: true,
+      env: childEnv(),
     });
     child.unref();
     child.on('error', (error) => {
@@ -1956,6 +1998,21 @@ function writeConfigFile(config: Bag): void {
   } catch {
     // 在没有 POSIX 权限位的平台上尽力而为
   }
+  // 回读一次并与刚写的对象逐键比对。
+  //
+  // 不回读的写入是「乐观写」：配额、只读挂载、杀毒软件拦截都可能让
+  // rename 之后的文件不是我们以为的那份内容，而卡片会照常显示「保存
+  // 成功」——用户以为密钥存进去了，下一次搜索才报未配置。
+  let written: unknown;
+  try {
+    written = JSON.parse(readFileSync(file, 'utf-8'));
+  } catch (error) {
+    throw new Error(`config write did not land at ${file}: ${caughtMessage(error)}`);
+  }
+  const expected = JSON.parse(JSON.stringify(config));
+  if (JSON.stringify(written) !== JSON.stringify(expected)) {
+    throw new Error(`config write produced different content at ${file}`);
+  }
 }
 
 /**
@@ -2240,25 +2297,29 @@ function isValidProxyValue(value: string): boolean {
  */
 function watchModsearchConfigFile(ctx: any, onChange: () => void): () => void {
   const file = modsearchConfigPath();
-  let lastMtime: number | undefined;
-  try {
-    lastMtime = statSync(file).mtimeMs;
-  } catch {
-    // 还没有配置文件：把它当成「什么都没有」，第一次创建就是一次改动。
-    lastMtime = undefined;
-  }
-  const pollTimer = setInterval(() => {
-    let mtime;
+  // 判据是 mtimeMs + size 的组合，不是单独 mtime。
+  //
+  // 只比 mtimeMs 时，「内容变了、长度没变」的保存会漏判：Windows 的文件
+  // 时间戳粒度比 POSIX 粗，同一毫秒内两次写入可能拿到相同 mtime。带上
+  // size 之后，绝大多数真实编辑至少改动了其中一个维度；剩下的极端情形
+  // （同长度且同毫秒）由下一次真正改变大小的写入兜住。
+  const fingerprintOf = (): string | undefined => {
     try {
-      mtime = statSync(file).mtimeMs;
+      const stat = statSync(file);
+      return `${stat.mtimeMs}:${stat.size}`;
     } catch {
-      // 文件被删掉也是一次值得理会的改动。
-      mtime = undefined;
+      return undefined;
     }
-    if (mtime === lastMtime) {
+  };
+  // 还没有配置文件：把它当成「什么都没有」，第一次创建就是一次改动。
+  let lastFingerprint = fingerprintOf();
+  const pollTimer = setInterval(() => {
+    // 文件被删掉也是一次值得理会的改动：指纹变成 undefined。
+    const fingerprint = fingerprintOf();
+    if (fingerprint === lastFingerprint) {
       return;
     }
-    lastMtime = mtime;
+    lastFingerprint = fingerprint;
     onChange();
   }, CONFIG_POLL_MS);
   if (typeof pollTimer?.unref === 'function') {
@@ -2505,17 +2566,24 @@ function registerEngineTools(ctx: any): () => void {
    * 密钥、代理、baseURL 之类刻意不进签名：换一把密钥不该让工具在屏幕上消失
    * 又出现一次，而用户是看着那个列表点下去的。
    */
-  const signatureOf = (engines: Bag): string => {
-    // 遍历全部已知引擎而不是只遍历文件里那些条目：被默认关闭的引擎（在
-    // OFF_UNLESS_ENABLED 里的那些）在配置里往往没有条目，只遍历文件会让
-    // 签名看不出用户把它打开了——热重载于是不会重新注册它的工具。
+  const signatureOf = (config: Bag): string => {
+    // 抽取出来的每一段都必须与下面注册用的判据逐字一致，否则用户改配置
+    // 之后签名认为「没变」而注册那边其实会变——工具于是永远停在旧名字上。
+    //
+    // 两处必须同源的判据：
+    //   - 读设置一律走 fileSettingsFor：它按别名聚合（`exa` 与 `Exa` 是
+    //     同一个引擎）。直接读 engines[name] 时，配置写在别名键下会让签名
+    //     恒为空，改名永远不触发重建。
+    //   - 开关一律走 engineEnabled：默认关闭的引擎（OFF_UNLESS_ENABLED）
+    //     在配置文件里没有 enabled 条目时算关。写成 `coerceBoolean(...) !==
+    //     false` 会把「没写」算成开，于是「从关到开」这一步签名不变。
     const shape = CARD_ENGINES.map((name) => {
-      const settings = isPlainObject(engines[name]) ? engines[name] : {};
+      const settings = fileSettingsFor(name, config);
       const expose = isPlainObject(settings.expose) ? settings.expose : {};
       return [
         name,
         expose.tool === true,
-        coerceBoolean(settings.enabled) !== false,
+        engineEnabled(name, settings),
         typeof settings.toolName === 'string' ? settings.toolName.trim() : '',
       ];
     });
@@ -2543,8 +2611,7 @@ function registerEngineTools(ctx: any): () => void {
       console.error(`[searchfuse] engine tools reload skipped: ${caughtMessage(error)}`);
       return;
     }
-    const engines = isPlainObject(config.engines) ? config.engines : {};
-    const signature = signatureOf(engines);
+    const signature = signatureOf(config);
     if (signature === lastSignature) {
       return;
     }
@@ -2712,7 +2779,9 @@ function registerConfigRoute(ctx: any): void {
           }
           send(200, summary);
         } catch (error) {
-          send(409, { error: caughtMessage(error) });
+          // 500 而非 409：409 说的是「你的请求与资源当前状态冲突」，
+          // 而这里失败的是服务端读文件/拼摘要，与调用方的请求无关。
+          send(500, { error: caughtMessage(error) });
         }
         return;
       }

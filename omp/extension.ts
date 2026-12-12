@@ -38,7 +38,14 @@ const SEARCH_TIMEOUT_MS = 240_000;
  * 「让 omp 去执行一个 .js」，它把 `--query` 当作自己的参数，直接 exit 2。
  *
  * 优先级：`SEARCHFUSE_NODE` 环境变量（给非常规安装）→ `Bun.which('node')`
- * → 裸 `node`（交给 PATH 解析）。都不是就返回 undefined，调用方报错。
+ * → 返回 undefined，由调用方报错。
+ *
+ * **兜底不能再是裸 `'node'`。** 早先最后一行 `return 'node'` 让调用方的
+ * `node === undefined` 分支永远不可达：`spawn('node', …)` 在 PATH 上没有
+ * node 时只是异步抛一个 ENOENT，而 `:325` 的 error 回调是个空函数，于是
+ * 「找不到 node」被彻底吞掉，用户只看到搜索永远不可达。spawn 本身会按
+ * PATH 解析可执行名，所以返回 undefined 与返回 'node' 在成功路径上等价，
+ * 差别只在于失败时说不说得出来。
  */
 function resolveNodeBinary(): string | undefined {
   const fromEnv = process.env.SEARCHFUSE_NODE;
@@ -47,8 +54,7 @@ function resolveNodeBinary(): string | undefined {
   const bun = (globalThis as { Bun?: { which?: (name: string) => string | null } }).Bun;
   const found = bun?.which?.('node');
   if (typeof found === 'string' && found !== '') return found;
-  // 交给 spawn 自己按 PATH 找。
-  return 'node';
+  return undefined;
 }
 
 /** kernel 输出的结果条目形状（我们只关心展示要用的那几个字段）。 */
@@ -312,6 +318,8 @@ async function wakeServe(signal: AbortSignal | undefined): Promise<boolean> {
 
   const node = resolveNodeBinary();
   if (node === undefined) return false;
+  // 异步的 spawn 失败（ENOENT 之类）从这里记下来：它比轮询超时更能说明原因。
+  let spawnError: unknown;
   // kernel 与服务入口在同一个 dist 目录，所以从 KERNEL_PATH 推出 main.js。
   const cliPath = KERNEL_PATH.replace(/kernel\.js$/, 'main.js');
   try {
@@ -319,10 +327,18 @@ async function wakeServe(signal: AbortSignal | undefined): Promise<boolean> {
       stdio: 'ignore',
       // 它是常驻服务，不该跟着 omp 的会话生命周期走。
       detached: true,
+      // 与 dsh/spawnHidden.js 和 src/util/spawnHidden.ts 保持一致：omp 也
+      // 跑在无控制台的宿主里，Windows 上不补这一项，每次唤醒都会闪一个
+      // 黑窗。
+      windowsHide: true,
     });
     child.unref();
-    // 只处理起不来（例如 node 不在 PATH）。起来之后就不管它了。
-    child.on('error', () => {});
+    // 只处理起不来（例如 node 不在 PATH 或不可执行）。起来之后就不管它了。
+    // 空回调会把「为什么起不来」彻底吞掉，这里至少把原因记下来；唤醒失败
+    // 最终会由轮询超时表达，但那是后果，不是原因。
+    child.on('error', (error) => {
+      spawnError = error;
+    });
   } catch {
     return false;
   }
@@ -330,6 +346,8 @@ async function wakeServe(signal: AbortSignal | undefined): Promise<boolean> {
   // 轮询到通为止。
   const deadline = Date.now() + WAKE_TIMEOUT_MS;
   while (Date.now() < deadline) {
+    // spawn 已经报了错（ENOENT 之类）：继续轮询只是白等到超时。
+    if (spawnError !== undefined) return false;
     // 取消时立刻退出：否则 healthOnce 每次都会因 abort 返回 false，
     // 循环会白转到 WAKE_TIMEOUT_MS 才结束，用户取消后还要干等一整轮。
     if (signal?.aborted === true) return false;
