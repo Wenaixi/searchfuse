@@ -23,8 +23,12 @@ const root = dirname(fileURLToPath(import.meta.url)) + '/..';
  *
  * 三种形态，按优先级：
  *   1. 闭区间上限 `<=X`：X 就是「支持的最高版本」，原样显示。这是首选写法——
- *      它把「实测到哪一版为止」说得最清楚，而 `<0.3.0-0` 这种只看主次版本。
- *   2. 开区间上限 `<X.Y.Z`：归约成该系列，`<0.3.0-0` -> `0.2.x`。
+ *      它把「实测到哪一版为止」说得最清楚，而开区间上限只看主次版本。
+ *   2. 开区间上限 `<X.Y.Z`：归约成该系列。注意这里**不能减一**：
+ *      `<0.3.0` 在 includePrerelease 判定下放行的是整条 0.3.0 预发布线
+ *      （0.3.0-alpha.1、0.3.0-rc.1 都通过），所以徽章是 `0.3.x`。
+ *      曾经的 `<0.3.0-0` 才是「0.2 系列」，那条写法已被判定为会把
+ *      0.3.0-alpha.1 误判成不兼容，不再使用。
  *   3. 无上限：如实写明从哪个版本起，`>=0.2.2-rc.1` -> `0.2.2-rc.1+`。
  */
 export function badgeText(enginesDsh) {
@@ -32,14 +36,20 @@ export function badgeText(enginesDsh) {
   // 1. `<=0.2.3-alpha.4` 这类闭区间：直接就是最能说明问题的那个版本号
   const inclusive = enginesDsh.match(/<=\s*(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
   if (inclusive) return inclusive[1];
-  // 2. 取排他上限：`<0.3.0-0` 这类
-  const upper = enginesDsh.match(/<(\d+)\.(\d+)\./);
+  // 2. 取排他上限的系列：`<0.3.0` -> `0.3.x`。
+  //    `<0.3.0-0` 是旧写法，它的语义是「0.2 系列」，单独识别以保持历史可读性。
+  const zeroPre = enginesDsh.match(/<\s*(\d+)\.(\d+)\.\d+-0\b/);
+  if (zeroPre) {
+    const major = Number(zeroPre[1]);
+    const minor = Number(zeroPre[2]);
+    return `${major}.${minor > 0 ? minor - 1 : 0}.x`;
+  }
+  // 排他上界 `X.Y.Z` 归约成 `X.Y.x`：它放行的是整条 X.Y 预发布线，
+  // 只有上界本身是某个具体 patch 时域才更窄，此时仍按系列显示并在
+  // `--self-check` 里钉住这批边界。
+  const upper = enginesDsh.match(/<\s*(\d+)\.(\d+)\./);
   if (upper) {
-    const major = Number(upper[1]);
-    const minor = Number(upper[2]);
-    // `<0.3.0-0` 表示「小于 0.3」，即 0.2 系列
-    const shownMinor = minor > 0 ? minor - 1 : 0;
-    return `${major}.${shownMinor}.x`;
+    return `${Number(upper[1])}.${Number(upper[2])}.x`;
   }
   // 3. 没有上限：如实写明从哪个版本起
   const lower = enginesDsh.match(/>=?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)/);
@@ -64,6 +74,28 @@ export function rewriteReadme(text, label) {
 
 function main() {
   const check = process.argv.includes('--check');
+  const selfCheck = process.argv.includes('--self-check');
+  if (selfCheck) {
+    // 归约规则被三条写法共用，写错会直接让 README 徽章变成错误承诺。
+    // 这里逐条钉住，新增写法时先在这里加断言再改实现。
+    const cases = [
+      ['>=0.2.2-rc.1 <0.3.0', '0.3.x'],
+      ['>=0.2.2-rc.1 <0.3.0-0', '0.2.x'],
+      ['>=0.2.2-rc.1 <=0.2.3-alpha.4', '0.2.3-alpha.4'],
+      ['>=0.2.2-rc.1', '0.2.2-rc.1+'],
+      ['>=1.0.0 <1.1.0', '1.1.x'],
+    ];
+    let failed = 0;
+    for (const [range, expected] of cases) {
+      const actual = badgeText(range);
+      if (actual !== expected) {
+        failed += 1;
+        console.error(`[badges] ${range} -> "${actual}"，应为 "${expected}"`);
+      }
+    }
+    console.log(failed === 0 ? '[badges] self-check 通过' : `[badges] self-check ${failed} 条失败`);
+    process.exit(failed === 0 ? 0 : 1);
+  }
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const label = badgeText(pkg.engines?.dsh);
   if (label === null) {
