@@ -6,7 +6,12 @@ import {
   loadConfigFile,
   type ModsearchConfig,
 } from './config.ts';
-import { cooldownStateKey, coolingEngineEntry, coolingEntry, type CooldownController } from './cooldown.ts';
+import {
+  cooldownStateKey,
+  coolingEngineEntry,
+  coolingEntry,
+  type CooldownController,
+} from './cooldown.ts';
 import { fanout, type FanoutTarget } from './aggregate/fanout.ts';
 import { rrfFuse } from './aggregate/rrf.ts';
 import {
@@ -21,6 +26,7 @@ import {
 import { planRun, type SourcePlan } from './router.ts';
 import { runCommand } from './subprocess.ts';
 import { isApiKeyFailure, splitApiKeys } from './util/apiKeys.ts';
+import { keyRunsFor } from './util/keyRotation.ts';
 import { redactSecrets } from './util/redact.ts';
 
 export interface RunSearchOptions {
@@ -500,7 +506,8 @@ function buildFusedResult(input: {
     summary,
     items,
     uncertainty: [...failures, ...skipped, ...(cooldownNotes ?? [])],
-    warnings: items.length === 0 ? ['No results were returned by any of the eligible engines.'] : [],
+    warnings:
+      items.length === 0 ? ['No results were returned by any of the eligible engines.'] : [],
     attempts: [],
     durationSeconds,
   };
@@ -559,24 +566,12 @@ async function runOneSource(
     const settings = engineSettings(engine.name, config, env);
     const model = options.model || settings.model || engine.defaultModel;
     const apiKeys = splitApiKeys(settings.apiKey);
-    const configuredKeyRuns =
-      apiKeys.length > 0
-        ? apiKeys.map((apiKey, keyIndex) => ({ apiKey, keyIndex }))
-        : [{ apiKey: undefined, keyIndex: undefined }];
-    const keyRuns = controller
-      ? [
-          ...configuredKeyRuns.filter(
-            (run) =>
-              run.keyIndex === undefined ||
-              !coolingEntry(controller.state, engine.name, controller.now, run.keyIndex),
-          ),
-          ...configuredKeyRuns.filter(
-            (run) =>
-              run.keyIndex !== undefined &&
-              coolingEntry(controller.state, engine.name, controller.now, run.keyIndex),
-          ),
-        ]
-      : configuredKeyRuns;
+    // 没有冷却控制器时，任何 key 都不算冷却。
+    const keyRuns = keyRunsFor(apiKeys, (keyIndex) =>
+      controller
+        ? coolingEntry(controller.state, engine.name, controller.now, keyIndex) !== undefined
+        : false,
+    );
 
     let output: EngineOutput | undefined;
     let successfulStartedAt = 0;
