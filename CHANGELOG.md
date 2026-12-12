@@ -10,6 +10,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 从这一版起重新记账。对应的旧 tag（v2.0.0 至 v5.10.14 共 55 个）于 2026-12-06
 从本地与 GitHub 一并删除，这些 tag 上没有任何 Release 挂载。
 
+## [Unreleased]
+
+### Changed
+
+- **`engines.dsh` 上界改为 `<0.3.0`，对齐 DSH `0.3.0-alpha.1`**：宿主用
+  `semver.satisfies(runtime, range, { includePrerelease: true })` 判定兼容性，
+  `<0.3.0-0` 在这一模式下会把 `0.3.0-alpha.1` 判为不兼容（`0.3.0-0` 低于
+  `0.3.0-alpha.1`），升级后的宿主会静默跳过本插件。`<0.3.0` 放行 0.3.0 的
+  整条预发布线（alpha、rc），在正式版前停住。
+- **devDependencies 的 `@deepseek-ai/cordis` 由 `~4.2.0-alpha.3` 升到
+  `~4.2.0-alpha.4`**，与 0.3.0-alpha.1 随包带入的版本一致。
+- **README 徽章文本随上界归约**：`scripts/update-badges.mjs` 不再对排他上界
+  一律减一，`<0.3.0` 归约为 `0.3.x`（原先把 `<0.3.0-0` 归约成 `0.2.x` 的规则
+  会让徽章承诺错误）。新增 `--self-check` 与 `npm run badges:check` 钉住这条规则。
+
+### Fixed
+
+- **去掉文档里的精确测试计数**：这类数字每次新增用例就会漂移，写进文档即变成
+  过时的假信息。现统一为定性表述，只保留「全绿 / 受控跳过 / 真失败」三档判据
+  与可直接复跑的命令。
+
 ## [0.2.2] - 2026-12-06
 
 ### Changed
@@ -176,7 +197,7 @@ CLI 一并如此。
   它的第二判据反而会让意外带 `content` 的搜索结果静默走进抓页渲染、把 `items`
   整段丢掉。
 
-状态：689 通过 / 23 跳过 / 零失败；四份类型门禁全绿。
+状态：测试全绿，其中少量用例因平台限制受控跳过（Windows 上的 POSIX shell 脚本与 symlink 权限）；四份类型门禁全绿。
 
 ## [0.1.2] - 2026-11-28
 
