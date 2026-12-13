@@ -4,6 +4,7 @@ import { anysearchProvider } from './anysearch.ts';
 import { exaProvider } from './exa.ts';
 import { firecrawlProvider } from './firecrawl.ts';
 import { keenableProvider } from './keenable.ts';
+import { nativeFetchProvider } from './native-fetch.ts';
 import { tavilyProvider } from './tavily.ts';
 import { youcomProvider } from './youcom.ts';
 
@@ -120,6 +121,7 @@ const ENGINES: Record<string, SearchEngine> = {
   keenable: keenableProvider,
   anysearch: anysearchProvider,
   youcom: youcomProvider,
+  native: nativeFetchProvider,
 };
 
 /**
@@ -148,9 +150,10 @@ export const ROLE_PREFERENCE: Record<Role, string[]> = {
     'tavily',
     'exa',
   ],
-  // 抓页用途还没有引擎声明能力，所以这里是空的。等各引擎实现 `fetch` 后，
-  // 这里才填首选顺序；在此之前抓页链按 `fetchEngines` 配置单独排。
-  fetch: [],
+  // 抓页用途的偏好顺序。native 是纯本地实现，不依赖任何二进制或密钥，
+  // 所以在它完成前，这里是抓页链唯一无需配置就能用的一环。云端抓页引擎
+  // （firecrawl、keenable）的抓页链由 `fetchEngines` 配置单独排，不在这里抢位。
+  fetch: ['native'],
 };
 
 export function resolveEngine(engineName: string): SearchEngine {

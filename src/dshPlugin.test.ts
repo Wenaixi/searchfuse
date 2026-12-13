@@ -7,7 +7,7 @@ import { createRequire } from 'module';
 import { Context } from '@deepseek-ai/cordis';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SEARCH_RESULT_SCHEMA } from './schema.ts';
-import { listEngines } from './providers/index.ts';
+import { enginesForRole } from './providers/index.ts';
 
 // 创建 symlink 需要平台能力：Windows 未开开发者模式、且非管理员时必然 EPERM。
 // 这个差异必须显式建模，否则该用例在 Windows 上硬失败、只在能建链接的环境里
@@ -208,7 +208,10 @@ describe('dsh plugin bundle', () => {
     const host = fs.readFileSync(new URL('../dsh/index.js', import.meta.url), 'utf-8');
     const card = host.match(/const CARD_ENGINES = \[([^\]]+)\]/)?.[1] ?? '';
     const offered = [...card.matchAll(/'([^']+)'/g)].map((m) => m[1] as string);
-    const registered = listEngines();
+    // 只约束参与搜索的引擎：卡片上是密钥、二进制、端点这些搜索侧的设置。
+    // 纯抓页引擎（native）没有任何可配置项——它内置、免密钥、无端点——
+    // 在卡片上加一行空设置只会让用户以为那里有什么可调。
+    const registered = enginesForRole('search').map((engine) => engine.name);
     expect(registered.filter((name) => !offered.includes(name))).toEqual([]);
   });
 

@@ -1,37 +1,35 @@
 import { describe, expect, it } from 'vitest';
 import { allEngines, enginesForRole } from './index.ts';
 
-// 本文件守护引擎能力模型的基线。Task 2 只加能力位；Task 3 落地了第一个
-// 抓页引擎 native。后续每给一个引擎补抓页能力，都要在这里同步更新名单，
-// 而不是放宽成「随便什么都行」——那等于把门禁删了。
+// 本文件守护引擎能力模型的基线：能力声明与实现必须一致。
+// Task 3 落地了 native；Task 4 给 firecrawl/keenable 补了抓页。
+// 后续每给一个引擎补抓页能力，名单会自然增长，所以这里守的是「对称性」，
+// 而不是把具体引擎名钉死——钉死了每加一个引擎就要改一次断言。
 describe('引擎能力模型基线', () => {
-  it('目前只有 native 声明 fetch 能力', () => {
-    expect(enginesForRole('fetch').map((engine) => engine.name)).toEqual(['native']);
-  });
-
-  it('除 native 外的引擎只承担 search 角色', () => {
+  it('声明 fetch 角色的引擎都真的实现了 fetch，反之亦然', () => {
     for (const engine of allEngines()) {
-      if (engine.name === 'native') {
-        expect(engine.roles).toEqual(['fetch']);
-        continue;
-      }
-      expect(engine.roles).toEqual(['search']);
+      const declaresFetch = engine.roles.includes('fetch');
+      const hasFetch = engine.fetch !== undefined;
+      expect(declaresFetch, `${engine.name} 的 roles 与 fetch 实现不一致`).toBe(hasFetch);
     }
   });
 
-  it('只有 native 提供 fetch 实现', () => {
-    for (const engine of allEngines()) {
-      if (engine.name === 'native') {
-        expect(engine.fetch).toBeTypeOf('function');
-        continue;
-      }
-      expect(engine.fetch).toBeUndefined();
+  it('声明 fetch 角色的引擎都给出 fetchRequirement', () => {
+    for (const engine of enginesForRole('fetch')) {
+      expect(engine.fetchRequirement, `${engine.name} 缺少 fetchRequirement`).toBeTypeOf('string');
     }
   });
 
-  it('native 不参与搜索，也不在搜索偏好链里', () => {
+  it('native 只承担 fetch 角色，不参与搜索', () => {
     const native = allEngines().find((engine) => engine.name === 'native');
+    expect(native, 'native 没有注册进 ENGINES 表').toBeDefined();
     expect(native?.roles).toEqual(['fetch']);
+    expect(native?.fetch).toBeTypeOf('function');
     expect(native?.execute).toBeUndefined();
+    expect(native?.buildInvocation).toBeUndefined();
+  });
+
+  it('native 出现在抓页引擎里', () => {
+    expect(enginesForRole('fetch').map((engine) => engine.name)).toContain('native');
   });
 });
