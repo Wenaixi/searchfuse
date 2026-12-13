@@ -150,10 +150,13 @@ export const ROLE_PREFERENCE: Record<Role, string[]> = {
     'tavily',
     'exa',
   ],
-  // 抓页用途的偏好顺序。native 是纯本地实现，不依赖任何二进制或密钥，
-  // 所以在它完成前，这里是抓页链唯一无需配置就能用的一环。云端抓页引擎
-  // （firecrawl、keenable）的抓页链由 `fetchEngines` 配置单独排，不在这里抢位。
-  fetch: ['native'],
+  // 抓页用途的偏好顺序：云端优先、本地兜底。
+  //
+  // firecrawl 与 keenable 是云端阅读器，能读 JS 渲染页，且与搜索共用同一份
+  // 免费额度；native 是纯本地实现，不依赖任何二进制或密钥，作为最后兜底。
+  // 这个顺序会在 router 按 role 排引擎时被真实消费（router.ts 的
+  // `ROLE_PREFERENCE[role]`），不是装饰。
+  fetch: ['firecrawl', 'keenable', 'native'],
 };
 
 export function resolveEngine(engineName: string): SearchEngine {
