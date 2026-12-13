@@ -27,6 +27,13 @@ export interface HttpEngineItem {
 /** 非 2xx 时的错误类别。quota/auth 会被冷却层当成「换一把 key」的信号。 */
 export type HttpEngineFailureKind = 'quota' | 'auth' | 'transient' | 'hard';
 
+/** 成功路径上由 spec 覆盖的部分；缺省字段沿用骨架的机械值。 */
+export interface HttpEngineSuccess {
+  summary?: string;
+  warnings?: string[];
+  usage?: unknown;
+}
+
 /**
  * 一个 HTTP 搜索引擎的全部差异点。骨架据它生成满足 `SearchEngine` 的对象。
  */
@@ -51,6 +58,27 @@ export interface HttpEngineSpec {
   classify: (status: number, detail: string) => HttpEngineFailureKind;
   /** 可选：该引擎自己的 summary 前缀，默认 'NAME returned'。 */
   summaryPrefix?: string;
+  /**
+   * 可选：自定义非 2xx 的错误消息。返回 null 表示退回骨架默认文案。
+   * 错误类别仍由 classify 决定，因此 quota/auth 依旧包成 ApiKeyFailureError，
+   * 冷却层看到的口径不变。
+   */
+  describeError?: (
+    kind: HttpEngineFailureKind,
+    status: number,
+    statusText: string,
+    detail: string,
+  ) => string | null;
+  /**
+   * 可选：覆盖成功路径的摘要、警告与 usage。上游真的写了答案（Tavily
+   * 的 `answer`）或跟踪花费（Exa 的 `costDollars`）时，spec 用它把
+   * 这些真实值带出来，而不是让骨架一律报「只有排序结果」。
+   */
+  describeSuccess?: (
+    data: unknown,
+    items: HttpEngineItem[],
+    req: EngineRequest,
+  ) => HttpEngineSuccess | null;
 }
 
 /** 把 GET 的 body 对象摊平成 query 参数；null 与 undefined 的值直接略过。 */
@@ -76,6 +104,12 @@ function failureFor(
 ): Error {
   const quoted = detail ? ` ${detail}` : '';
   const kind = spec.classify(status, detail);
+  // 先问 spec 有没有自己的措辞；没有就退回骨架的统一文案。类别仍由
+  // classify 决定，所以 quota/auth 是不是 ApiKeyFailureError 不受措辞影响。
+  const custom = spec.describeError?.(kind, status, statusText, detail) ?? null;
+  if (custom !== null) {
+    return kind === 'quota' || kind === 'auth' ? new ApiKeyFailureError(custom) : new Error(custom);
+  }
   if (kind === 'quota') {
     // 冷却层靠 ApiKeyFailureError 识别「该换一把 key」，措辞里保留 quota
     // 一词是为了与既有的 isQuotaFailureMessage 口径一致。
@@ -155,10 +189,12 @@ export function createHttpEngine(spec: HttpEngineSpec): SearchEngine {
     const data: unknown = JSON.parse(text);
     const items = spec.mapResponse(data, request);
 
+    const success = spec.describeSuccess?.(data, items, request) ?? {};
     const summary =
-      items.length > 0
+      success.summary ??
+      (items.length > 0
         ? `${summaryPrefix} ${items.length} ranked result(s) for "${request.query}". Read items for the sources.`
-        : '';
+        : '');
 
     return {
       result: {
@@ -166,15 +202,16 @@ export function createHttpEngine(spec: HttpEngineSpec): SearchEngine {
         items,
         uncertainty: items.length === 0 ? ['No results found for this query.'] : [],
         // 声明式引擎只排序和给链接，不写综述；这条警告是七个 provider 里
-        // 各自复制过一遍的同一句话，现在只写一次。
-        warnings: [
+        // 各自复制过一遍的同一句话，现在只写一次。有的上游真的带答案：
+        // 那时由 describeSuccess 决定要不要留着这条警告。
+        warnings: success.warnings ?? [
           `${spec.name} returns ranked results without an LLM summary, so the summary is mechanical: read items directly for the evidence.`,
         ],
       },
       meta: {
         conversationId: null,
         durationSeconds: (Date.now() - startedAt) / 1000,
-        usage: { resultCount: items.length },
+        usage: success.usage ?? { resultCount: items.length },
       },
     };
   }

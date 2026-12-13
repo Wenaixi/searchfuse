@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isApiKeyFailure } from '../util/apiKeys.ts';
 import { executeExaSearch } from './exa.ts';
 import { resolveEngine } from './index.ts';
 
@@ -207,6 +208,22 @@ describe('exa provider', () => {
         settings: { apiKey: 'exa-test' },
       }),
     ).rejects.toThrow(/credit|balance|quota/i);
+  });
+
+  it('classifies a bare 402 as a key failure even when the body names no quota word', async () => {
+    // 正文刻意不含 balance/credit/quota，配额类别只能由 402 这个状态码决定。
+    // 把 classify 里的 402 分支改成 'hard'，这条会立刻变红；只断言文案的
+    // 旧用例做不到这一点，文案里总能找到「credit」而继续通过。
+    mockFetchJson({ detail: 'payment required' }, { ok: false, status: 402, text: 'payment required' });
+    const caught = await executeExaSearch({
+      mode: 'search',
+      query: 'q',
+      timeoutMs: 1000,
+      settings: { apiKey: 'exa-test' },
+    })
+      .then(() => null)
+      .catch((error: unknown) => error);
+    expect(isApiKeyFailure(caught)).toBe(true);
   });
 
   it('aborts the underlying request on timeout and reports it', async () => {
