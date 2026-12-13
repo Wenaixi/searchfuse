@@ -68,6 +68,36 @@ describe('readServeRuntimeFile', () => {
 });
 
 describe('ensureServeRunning', () => {
+  it('取消在轮询中途生效，不等满 timeoutMs', async () => {
+    // 这条守的是「一旦有人把这个模块接上生产，第二轮的 20 秒取消空窗不会复活」。
+    // 取消语义与共享轮询模块一致：抛 AbortError，而不是回收成一次假故障——
+    // 后者会让用户主动取消看起来像「服务没起来」。
+    // 判据用耗时上界：timeoutMs 给 3000，若取消不生效就会等满 3 秒。
+    const { home, restore } = withTempHome();
+    try {
+      const file = path.join(home, '.searchfuse', 'runtime.json');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ port: await closedPort(), token: 'abc' }), 'utf-8');
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 150);
+      const startedAt = Date.now();
+      let caught: unknown;
+      try {
+        await ensureServeRunning({
+          cliPath: '/nonexistent/main.js',
+          timeoutMs: 3000,
+          signal: controller.signal,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(Date.now() - startedAt).toBeLessThan(1500);
+      expect((caught as Error | undefined)?.name).toBe('AbortError');
+    } finally {
+      restore();
+    }
+  });
+
   it('文件在但服务已死时不动文件、走 spawn 并带回原因', async () => {
     // ensureServeRunning 读的是 home 下的真实位置，所以先把 home 指到
     // 临时目录，测试才不会受本机是否恰好在跑服务影响（别处也用这个办法）。

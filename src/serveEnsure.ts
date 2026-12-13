@@ -21,6 +21,12 @@ export interface EnsureOptions {
   cliPath?: string;
   /** spawn 之后等服务就绪的上限，默认 20 秒。 */
   timeoutMs?: number;
+  /**
+   * 本轮运行的取消信号。轮询里每次等待之后都复检，
+   * 否则取消要等满 `timeoutMs` 才被发现——这正是共享轮询模块
+   * （`pollUntilHealthy`）当初修掉的那个空窗。
+   */
+  signal?: AbortSignal;
 }
 
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -284,6 +290,14 @@ export async function ensureServeRunning(options: EnsureOptions = {}): Promise<E
   }
 
   const deadline = Date.now() + timeoutMs;
+  const signal = options.signal;
+  // 入口先查一次：已经取消就一次探测都不做。
+  const assertLive = () => {
+    if (signal?.aborted === true) {
+      throw new DOMException('serve ensure cancelled', 'AbortError');
+    }
+  };
+  assertLive();
   for (;;) {
     // 先看子进程是否已经给出结论，避免白等满超时。
     if (spawnError !== undefined) {
@@ -315,5 +329,8 @@ export async function ensureServeRunning(options: EnsureOptions = {}): Promise<E
       };
     }
     await sleep(POLL_INTERVAL_MS);
+    // 每次等待之后复检：只在入口查，取消就要等满下面一整轮，
+    // 那正是共享轮询模块修掉的空窗形态。
+    assertLive();
   }
 }
