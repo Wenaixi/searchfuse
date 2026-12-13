@@ -24,14 +24,6 @@ export function isPrivateAddress(address: string): boolean {
 }
 
 /**
- * 这个目标是不是天生就该留在本机：localhost 类主机名、`.local`/`.internal`
- * 后缀，或者 URL 里写死的私有/保留 IP。只读 URL 本身，不读 DNS。
- */
-export function isLocalOrPrivateTarget(url: URL): boolean {
-  return isPrivateHostname(url.hostname);
-}
-
-/**
  * 云端抓页目标的唯一入口：一次调用同时做协议、凭据、私有网段三判。
  *
  * 返回解析后的 URL。任何一条判据不通过都抛错，所以单次调用不存在 fail-open
