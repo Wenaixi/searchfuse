@@ -126,6 +126,40 @@ export const parallelProvider = createMcpEngine({
 
 ---
 
+## 五、抓页能力：让一个引擎也能读网页
+
+引擎能抓页时，加一个可选 `fetch` 实现与角色声明即可：
+
+```ts
+const spec: HttpEngineSpec = {
+  // ...搜索部分同上
+  fetchRoles: ['fetch'],           // 让该引擎进 enginesForRole('fetch')
+};
+```
+
+或手写（本地/子进程引擎）：
+
+```ts
+fetch: async (url, options) => ({
+  url, statusCode: 200, kind: 'html', content, truncated: false,
+})
+```
+
+三条不能违背的语义：
+
+1. **非 2xx 是结果不是错误**：`statusCode` 原样返回。宿主契约明文如此，
+   当成错误抛出会让 `web_fetch` 的行为与宿主不一致。
+2. **私有网段不发给云端引擎**：`allowPrivateNetwork` 关闭时直接跳过，
+   否则内网地址会被送到第三方爬虫。
+3. **`available()` 不许发网络请求**：只做本地配置检查。
+
+抓页顺序由 `ROLE_PREFERENCE.fetch` 决定（当前 `firecrawl → keenable → native`）。
+新增引擎若要参与抓页，把它加进那个数组；不参与就只声明 `search`。
+
+```sh
+searchfuse config set <name>.apiKey "k1,k2"   # 抓页同样支持多密钥轮换
+```
+
 ## 五、多密钥：什么都不用做
 
 把 key 用逗号连起来就生效：

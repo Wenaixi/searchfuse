@@ -21,9 +21,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP 搜索引擎**：新增 `src/providers/mcp-engine.ts` 的 `createMcpEngine(spec)`，
   让 MCP 搜索服务器与内置引擎同形注册进 `ENGINES`，即可被融合层消费。
   走 JSON-RPC `tools/call`，兼容 JSON 与 SSE 两种响应。
+- **引擎抓页能力（每引擎可单独声明）**：`SearchEngine` 增加可选 `fetch` 与
+  `fetchRequirement`，`Role` 扩为 `'search' | 'fetch'`。`firecrawl`、`keenable`
+  声明抓页能力，`native` 是纯本地抓页引擎；`exa`、`tavily`、`anysearch`、`youcom`
+  仍只做搜索。抓页顺序由 `ROLE_PREFERENCE.fetch` 决定（云端优先、本地兜底）。
+- **复刻宿主的本地抓取引擎 `native`**：按 `dsh-web-fetch-http` 的行为内联复刻
+  （同源重定向、字节与字符双上限、content-type 分类、charset 解析）。
+  **非 2xx 作为结果返回而不是错误**，与宿主语义一致。
+- **抓页链 `runFetchChain`**：按引擎顺序回退，第一个成功即停，失败逐条记入
+  `attempts`；单引擎内按 `keyRunsFor` 轮换多密钥。
+- **注册为宿主 `web_fetch` provider 并设为默认**：`toWebFetchProvider` 把抓页链
+  包装成宿主的 `WebFetchProvider`（`id: 'searchfuse'`），`cordis.patch.yml` 的
+  `fetchProvider` 由 `http` 改为 `searchfuse`。由此避开宿主「多个可用 fetch
+  provider → `WEB_PROVIDER_AMBIGUOUS`」的坑。
 
 ### Changed
 
+- **聚合模式默认从 `rrf` 改为 `chain`**：不配置时一次只试一个引擎，第一个成功即停。
+  `rrf` 与并发融合代码完整保留，需要时用 `aggregate.mode: rrf` 切回。
+  **这是行为变更**：默认不再做多源交叉验证。
+- **退役引擎名 `local` / `http` 映射到 `native`**：二者都是已删除的本地抓页引擎名。
+  同时锁定 `fetch.engine` 的旧值不会被搬成「搜索首选引擎」，避免旧配置悄悄改变搜索路由。
 - **exa / tavily 迁移到声明式骨架**：改由 `createHttpEngine` 生成，导出名与错误文案不变，
   既有测试保持全绿。骨架新增可选的成功钩子，让 exa 保留自己的 `costDollars` 与
   「不写综述」告诫，而不是退化成骨架的机械文案。
