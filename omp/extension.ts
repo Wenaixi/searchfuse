@@ -24,7 +24,6 @@ import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 /** 渲染时替换成真实的绝对路径。 */
 const KERNEL_PATH = '__SEARCHFUSE_KERNEL_PATH__';
 
-/** 一次搜索的墙钟上限。比聚合默认的 8 秒宽，留给慢引擎。 */
 /** 唤醒服务允许的最长等待（它通常几百毫秒就起来）。 */
 const WAKE_TIMEOUT_MS = 15_000;
 

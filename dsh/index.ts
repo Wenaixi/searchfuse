@@ -940,6 +940,10 @@ async function serveLink(): Promise<ServeLinkModule> {
         // @ts-expect-error -- 生成的 JS 模块没有类型声明
         return (await import('../dist/serve-link.js')) as ServeLinkModule;
       } catch (error) {
+        // 失败即清空缓存：留着这个被拒绝的 Promise，后续每次调用都会拿到同一个
+        // 失败，于是「补跑构建后就能用」这件事必须重启宿主才生效。omp 侧同一语义
+        // 已在 387a112 修成失败即清空，这里与之对齐。
+        serveLinkModule = undefined;
         throw new Error(
           `searchfuse serve link unavailable (build is missing): ${caughtMessage(error)}`,
         );
