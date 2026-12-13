@@ -12,6 +12,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **声明式引擎骨架**：新增 `src/providers/http-engine.ts` 的 `createHttpEngine(spec)`。
+  一个 HTTP 引擎现在只需要一份 spec（端点、鉴权头、请求体、响应映射、错误分类），
+  密钥读取、代理策略、超时取消、错误脱敏与输出形状由骨架统一负责。
+  新增引擎的操作手册见 `docs/adding-an-engine.md`。
+- **MCP 搜索引擎**：新增 `src/providers/mcp-engine.ts` 的 `createMcpEngine(spec)`，
+  让 MCP 搜索服务器与内置引擎同形注册进 `ENGINES`，即可被融合层消费。
+  走 JSON-RPC `tools/call`，兼容 JSON 与 SSE 两种响应。
+
+### Changed
+
+- **exa / tavily 迁移到声明式骨架**：改由 `createHttpEngine` 生成，导出名与错误文案不变，
+  既有测试保持全绿。骨架新增可选的成功钩子，让 exa 保留自己的 `costDollars` 与
+  「不写综述」告诫，而不是退化成骨架的机械文案。
+- **多密钥轮询顺序下沉**：`src/search.ts` 的 key 轮询顺序构造抽到
+  `src/util/keyRotation.ts` 的 `keyRunsFor(apiKeys, isCooling)`，
+  未冷却的 key 排在前面、已冷却的挪到后面，两组各自保持原 keyIndex 顺序。
+
+### Removed
+
+- **内置 SearXNG 引擎彻底移除**：随包实例、`src/providers/searxng.ts` /
+  `searxngServer.ts` / `searxngSettings.ts` 及其测试、`ModsearchConfig.searxng` 段、
+  dsh 卡片上的整个 SearXNG 设置面板、`@searxng-js/searxng` 与
+  `@searxng-js/win32-x64` 两个依赖全部删除。
+  `serve.ts` 的 `toSearxngShape`（对外兼容输出格式，omp 靠它读结果）保留；
+  `hosts.ts` 的 `syncOmp`（清 omp 宿主旧接线的唯一手段）保留。
+
 ## [0.2.3] - 2026-12-12
 
 ### Added
