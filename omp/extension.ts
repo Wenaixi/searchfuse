@@ -39,6 +39,16 @@ const WAKE_TIMEOUT_MS = 15_000;
 interface ServeLinkModule {
   SEARCH_TIMEOUT_MS: number;
   isAbortLike(error: unknown, signal?: AbortSignal): boolean;
+  /**
+   * 反复探健康直到成功或超时；取消立刻抛 AbortError。
+   *
+   * 三宿主原先各写一份轮询，omp 的循环里有取消检查、dsh 的没有——同一取消
+   * 在两家分别等 500ms 与最多 20 秒。现在循环只有这一份。
+   */
+  pollUntilHealthy(
+    health: () => Promise<boolean>,
+    options: { deadlineMs: number; signal?: AbortSignal; intervalMs?: number },
+  ): Promise<boolean>;
   locateAndRequest(
     transport: {
       health(): Promise<boolean>;
@@ -388,21 +398,26 @@ async function wakeServe(signal: AbortSignal | undefined): Promise<boolean> {
     return false;
   }
 
-  // 轮询到通为止。
-  const deadline = Date.now() + WAKE_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    // spawn 已经报了错（ENOENT 之类）：继续轮询只是白等到超时。
-    if (spawnError !== undefined) return false;
-    // 取消时立刻退出：否则 healthOnce 每次都会因 abort 返回 false，
-    // 循环会白转到 WAKE_TIMEOUT_MS 才结束，用户取消后还要干等一整轮。
-    if (signal?.aborted === true) return false;
-    await new Promise((resolve) => {
-      const timer = setTimeout(resolve, 500);
-      timer.unref();
-    });
-    if (await healthOnce(signal)) return true;
+  // 等待策略交给共享模块：到 WAKE_TIMEOUT_MS 为止、每 500ms 探一次，取消
+  // 立刻抛出而不是空转到超时。omp 原先自己写的循环已删除——它的取消检查
+  // 现在与 dsh 是同一个收口点。
+  const link = await loadServeLink();
+  try {
+    return await link.pollUntilHealthy(
+      async () => {
+        // spawn 已经报了错（ENOENT 之类）：继续轮询只是白等到超时。
+        // 抛出去由下面的 catch 收成 false，既立刻收手又不越过 wake 的契约。
+        if (spawnError !== undefined) throw spawnError;
+        return await healthOnce(signal);
+      },
+      { deadlineMs: WAKE_TIMEOUT_MS, signal },
+    );
+  } catch (error) {
+    // 取消是用户意图，照旧上抛（与 tryServeEndpoint 同一条规则）。
+    if (link.isAbortLike(error, signal)) throw error;
+    // 起不来：唤醒失败，不必空等整个预算。
+    return false;
   }
-  return false;
 }
 
 /** 探一次本地服务的 `/healthz`。文件与候选探测都找不到就是没起。 */

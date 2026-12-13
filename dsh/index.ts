@@ -97,17 +97,36 @@ const PROVIDER_DEADLINE_MS = 55_000;
 type Bag = Record<string, any>;
 
 /**
+ * 「拉起服务时确定失败」的携带形态。
+ *
+ * 轮询只知道「健康 / 不健康」，而 spawn 报错与子进程非 0 退出是**带原因**的
+ * 结构性失败，不该陪跑到 deadline 才报一句泛泛的超时。用专用的错误类型让
+ * `startServe` 的 catch 能把原因还原成原来的 `reason`，而不是上抛成一次崩。
+ */
+class StartServeFailure extends Error {}
+
+/**
  * 三宿主共享模块 `dist/serve-link.js` 的形状。
  *
  * 产物没有 .d.ts（构建不生成声明），所以只能本地声明。只写这个文件真正用到的
- * 四个成员：多声明一个就等于替产物承诺了一件没验证过的事，而漏声明会在
- * 使用处退化成 `any`——那正是 `Bag` 在这里不该继续用的原因。
+ * 成员：多声明一个就等于替产物承诺了一件没验证过的事，而漏声明会在使用处
+ * 退化成 `any`——那正是 `Bag` 在这里不该继续用的原因。
  *
  * `endpoint` 之类的字段没有：端点由 `tryServeEndpoint` 自己拼进 URL。
  */
 interface ServeLinkModule {
   SEARCH_TIMEOUT_MS: number;
   isAbortLike(error: unknown, signal?: AbortSignal): boolean;
+  /**
+   * 反复探健康直到成功或超时；取消立刻抛 AbortError。
+   *
+   * 三宿主原先各写一份轮询，dsh 那份没有取消检查——用户取消后要等满 20 秒
+   * 才由 locateAndRequest 那次复检上抛。现在循环只有这一份。
+   */
+  pollUntilHealthy(
+    health: () => Promise<boolean>,
+    options: { deadlineMs: number; signal?: AbortSignal; intervalMs?: number },
+  ): Promise<boolean>;
   locateAndRequest(
     transport: {
       health(): Promise<boolean>;
@@ -717,6 +736,7 @@ async function startServe(
   cliPath: string = process.env.SEARCHFUSE_SERVE_CLI ??
     process.env.MODSEARCH_DSH_CLI ??
     join(PACKAGE_ROOT, 'dist', 'main.js'),
+  signal?: AbortSignal,
 ): Promise<{ started: boolean; port?: number; reason?: string }> {
   // 服务已经在跑：不 spawn，直接确认。这条与 `src/serveEnsure.ts` 的
   // 第 1、2 步必须一致——否则服务在跑时点「拉起」会白起一个子进程。
@@ -773,23 +793,46 @@ async function startServe(
     return { started: false, reason: caughtMessage(error) };
   }
 
-  const deadline = Date.now() + SERVE_ENSURE_TIMEOUT_MS;
-  for (;;) {
-    if (spawnError !== undefined) {
-      return { started: false, reason: caughtMessage(spawnError) };
-    }
-    // 非 0 退出是明确的启动失败，立刻收手；退出 0 不作终局，让健康检查说了算。
-    if (exitedEarly !== undefined && exitedEarly !== 0) {
-      return { started: false, reason: `serve --ensure exited ${exitedEarly}` };
-    }
-    const probe = readServeRuntime();
-    if (probe !== undefined && (await healthOnce(probe.port))) {
-      return { started: true, port: probe.port };
-    }
-    if (Date.now() >= deadline) {
+  // 等待策略交给共享模块：到 SERVE_ENSURE_TIMEOUT_MS 为止、每 500ms 探一次，
+  // 取消立刻抛出而不是空等到超时。
+  //
+  // 这一处是本次修复的核心：dsh 原先的循环里**没有 aborted 检查**，取消后要
+  // 等满 20 秒才由 `locateAndRequest` 那次复检上抛；omp 同样的取消 500ms 内
+  // 就退场。现在两家共用同一个收口点。
+  //
+  // 两个「立刻收手」的判据（spawn 报错、子进程非 0 退出）保留在这里，但改成
+  // 抛出：轮询只认「健康 / 不健康」，这些是带原因的结构性失败，不该陪跑到
+  // deadline。下面的 catch 把它们还原成原来的返回值。
+  const link = await serveLink();
+  // 探测成功的那个端口要带出来：轮询只回答「通不通」，而调用方要的是端口。
+  // 事后再读一次 runtime 文件会引入一个竞态——服务换端口时拿到的是另一个值。
+  let healthyPort: number | undefined;
+  try {
+    const healthy = await link.pollUntilHealthy(
+      async () => {
+        if (spawnError !== undefined) throw new StartServeFailure(caughtMessage(spawnError));
+        // 非 0 退出是明确的启动失败；退出 0 不作终局，让健康检查说了算。
+        if (exitedEarly !== undefined && exitedEarly !== 0) {
+          throw new StartServeFailure(`serve --ensure exited ${exitedEarly}`);
+        }
+        const probe = readServeRuntime();
+        if (probe === undefined || !(await healthOnce(probe.port))) return false;
+        healthyPort = probe.port;
+        return true;
+      },
+      { deadlineMs: SERVE_ENSURE_TIMEOUT_MS, signal },
+    );
+    if (!healthy) {
       return { started: false, reason: `serve did not become healthy within ${SERVE_ENSURE_TIMEOUT_MS} ms` };
     }
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    return healthyPort === undefined
+      ? { started: false, reason: 'serve became healthy but no runtime file was found' }
+      : { started: true, port: healthyPort };
+  } catch (error) {
+    // 取消是用户意图：照旧上抛，由 fetchOrSpawn 的取消链承接。
+    if (link.isAbortLike(error, signal)) throw error;
+    if (error instanceof StartServeFailure) return { started: false, reason: error.message };
+    throw error;
   }
 }
 
@@ -1002,7 +1045,10 @@ async function fetchOrSpawn(args: string[], signal?: AbortSignal): Promise<strin
     request: async (): Promise<unknown> =>
       (await tryServeEndpoint(payload, request.params, signal)).text,
     wake: async (): Promise<boolean> => {
-      const outcome = await startServe();
+      // signal 必须一路传到 startServe：它转给共享模块的轮询，轮询每轮复检。
+      // 先前这里不传，于是用户在唤醒过程中取消后仍要空等满 SERVE_ENSURE_TIMEOUT_MS
+      // （20 秒）才被上面那次复检注意到。
+      const outcome = await startServe(undefined, signal);
       if (outcome.port !== undefined) return true;
       // 没起来：把失败原因带上去，让上层能区分「构建缺失」（可行动的重装
       // 指示）与「服务连不上」（去跑 doctor）。丢掉 reason 会把前者降级成后者。

@@ -24,7 +24,7 @@
 //   才能以 .ts 结尾」），而 validate 不读本目录的 tsconfig。实测 `.js` 说明符
 //   能正常解析到同目录的 `.ts` 源文件（mod 加载日志里 MARK 打印成功），
 //   这也是宿主报错信息本身推荐的形式。
-import { SEARCH_TIMEOUT_MS, isAbortLike, locateAndRequest } from './serveLink.js';
+import { SEARCH_TIMEOUT_MS, isAbortLike, locateAndRequest, pollUntilHealthy } from './serveLink.js';
 
 /**
  * 宿主的 tsconfig 不含 ESNext lib，`import.meta.url` 报 TS2339。运行时它
@@ -499,6 +499,8 @@ async function wakeServe($: HostDollar, next: HostNext, kernelPath: string): Pro
   // 路径里没有 kernel.js 说明 settings 里写的不是我们以为的那个文件，
   // 这时不猜，直接放弃。
   if (cliPath === kernelPath) return false;
+  // 唤醒窗口的预算就是 WAKE_TIMEOUT_MS，由下面 `$.process.run` 的 timeoutMs
+  // 一次用掉，随后的健康检查共用同一个预算而不是再开一份。
   try {
     await $.process.run({
       argv: ['node', cliPath, 'serve', '--ensure'],
@@ -512,7 +514,20 @@ async function wakeServe($: HostDollar, next: HostNext, kernelPath: string): Pro
     // 超时或失败都可能发生在服务已经起来之后，所以这里不判死，
     // 交给下面的健康检查说最后一句。
   }
-  return await healthOnce($, next);
+  // 就绪判据统一交给共享模块：与 omp、dsh 同一套轮询与取消收口点。
+  //
+  // **deadline 是 0，这是设计而不是退化。** 上一段 `$.process.run` 的契约是
+  // 「一直等到 timeoutMs 到点才返回」，也就是说它返回时 WAKE_TIMEOUT_MS 已经
+  // 用光了，轮询没有剩余预算可分。deadline 为 0 时共享模块先探一次再收手，
+  // 与原先「起进程之后再探一次」逐字等价。
+  //
+  // 反过来，把 15 秒再交给轮询会让预算翻倍（15 + 15）；更糟的是沙箱桩会让
+  // `run` 瞬时返回，那样就成了没有等待的空转。15 秒这个预算值本身没动，
+  // 它仍然守在 `process.run` 的 timeoutMs 上。
+  return await pollUntilHealthy(async () => await healthOnce($, next), {
+    deadlineMs: 0,
+    signal: abortSignalOf(next),
+  });
 }
 
 /** 探一次本地服务的 `/healthz`。读不到 runtime.json 就是没起。 */

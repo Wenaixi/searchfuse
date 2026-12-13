@@ -4,7 +4,12 @@
 // 前两家是两级兜底，claude 因为有 `$.process.run` 而是三级。收成一个 module 后，
 // 差别只剩「有没有提供 runKernel」这一个 adapter 事实，不再是一套策略。
 import { describe, expect, it } from 'vitest';
-import { SEARCH_TIMEOUT_MS, isAbortLike, locateAndRequest } from './serveLink.ts';
+import {
+  SEARCH_TIMEOUT_MS,
+  isAbortLike,
+  locateAndRequest,
+  pollUntilHealthy,
+} from './serveLink.ts';
 import type { ServeRequest, ServeTransport } from './serveLink.ts';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -169,6 +174,76 @@ describe('locateAndRequest：取消', () => {
     await expect(locateAndRequest(transport, baseReq, controller.signal)).rejects.toThrow(/取消|cancel/i);
     // 唤醒之后那一次 request 不该发生：取消已经把整轮结束了。
     expect(calls).toEqual(['health', 'wake']);
+  });
+});
+
+describe('pollUntilHealthy：轮询与取消', () => {
+  /** 数一次探测次数，并允许用例在每次探测后插手（例如中途取消）。 */
+  function countingHealth(
+    answer: (index: number) => boolean,
+    after?: (index: number) => void,
+  ): { health: () => Promise<boolean>; count: () => number } {
+    let calls = 0;
+    return {
+      count: () => calls,
+      health: async () => {
+        const index = calls++;
+        after?.(index);
+        return answer(index);
+      },
+    };
+  }
+
+  it('立刻健康：只探测一次就返回 true，不额外等待', async () => {
+    const probe = countingHealth(() => true);
+    const startedAt = Date.now();
+    expect(await pollUntilHealthy(probe.health, { deadlineMs: 300, intervalMs: 50 })).toBe(true);
+    expect(probe.count()).toBe(1);
+    // 一次探测之外没有等待：若实现先睡再探，这里会多出 50ms 以上。
+    expect(Date.now() - startedAt).toBeLessThan(45);
+  });
+
+  it('始终不健康：到 deadlineMs 返回 false，而不是等到天荒地老', async () => {
+    const probe = countingHealth(() => false);
+    const startedAt = Date.now();
+    expect(await pollUntilHealthy(probe.health, { deadlineMs: 300, intervalMs: 50 })).toBe(false);
+    expect(probe.count()).toBeGreaterThan(1);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(280);
+    // 时间预算必须被尊重：不能因为探测很快就把轮询拖长。
+    expect(Date.now() - startedAt).toBeLessThan(1200);
+  });
+
+  it('进入时 signal 已中止：立刻抛 AbortError，一次探测都不做', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const probe = countingHealth(() => true);
+
+    const outcome = pollUntilHealthy(probe.health, { deadlineMs: 300, signal: controller.signal });
+    await expect(outcome).rejects.toMatchObject({ name: 'AbortError' });
+    expect(probe.count()).toBe(0);
+  });
+
+  it('轮询中途取消：抛 AbortError 且探测次数立刻停止增长', async () => {
+    // 这条是整轮修复的落点：omp 曾经在取消后空转到 15 秒、dsh 空转到 20 秒。
+    //
+    // 取消特意安排在**等待期间**发生（而不是探测内部），因为那才是空窗的形状：
+    // 实现若只在入口与探测后看 signal、却不在每次等待之后复检，取消就只能在
+    // 下一次探测时才被发现——dsh 那 20 秒正是这么来的。这里间隔取 150ms、
+    // 取消在第 30ms 触发，留下足够宽的判据，不依赖调度精度。
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 30);
+    const probe = countingHealth(() => false);
+
+    await expect(
+      pollUntilHealthy(probe.health, { deadlineMs: 400, intervalMs: 150, signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    const atThrow = probe.count();
+    // 只有进入时那一次探测：等待期间的取消拦住了后续每一轮。
+    expect(atThrow).toBe(1);
+    // 再等几个周期间隔，确认轮询真的停了，而不是「抛之前刚好数完一次」。
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(probe.count()).toBe(atThrow);
   });
 });
 

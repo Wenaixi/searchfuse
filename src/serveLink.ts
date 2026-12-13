@@ -41,11 +41,18 @@ export interface ServeTransport {
   /**
    * 把服务拉起来；返回是否成功唤醒。
    *
-   * **故意不收 `signal`。** 唤醒要起进程、轮询健康，取消在它内部并没有一个
-   * 统一的收口点（adapter 自己用闭包捕获 signal 更自然，也各有各的等待方式）。
-   * 这里的契约是：唤醒过程中的取消由 `locateAndRequest` 在 `await wake()`
-   * 返回后立刻复检承接，且那处复检在 `if (woke)` 之外，唤醒报失败也不会跳过。
-   * 所以取消了照样会被抛成取消，不会被降级成「服务不可达」。
+   * **仍然不收 `signal`。** 这一半是宿主的活：怎么起进程（`spawn`、沙箱的
+   * `$.process.run`）三家各不相同，adapter 自己用闭包捕获 signal 更自然。
+   *
+   * 但「起来之后等它健康」那一半已经收进 `pollUntilHealthy`，它收 signal，
+   * 且每轮都复检，所以取消有一个统一的收口点：omp 与 dsh 曾经各写一份轮询，
+   * omp 在循环里查 aborted、dsh 完全不查，同一取消在两家分别等 500ms 与
+   * 最多 20 秒。现在两家只保留「怎么起进程」，等待与取消都在本模块里。
+   *
+   * `locateAndRequest` 在 `await wake()` 之后的复检仍然保留：它覆盖的是
+   * 「adapter 起进程阶段」的取消（那时还没进轮询），也是最后一道闸。那处复检
+   * 在 `if (woke)` 之外，唤醒报失败也不会跳过——否则取消会被降级成
+   * 「服务不可达」。
    */
   wake(): Promise<boolean>;
   /**
@@ -78,7 +85,11 @@ export function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
 
 /** 取消是用户意图，不是基础设施故障。 */
 function cancelled(): Error {
-  return new Error('searchfuse search cancelled');
+  const error = new Error('searchfuse search cancelled');
+  // 名字要标成 AbortError：`isAbortLike` 只看宿主 signal，而上游若拿不到
+  // signal（或它已被替换）时，名字是唯一还能认出「这是取消」的线索。
+  error.name = 'AbortError';
+  return error;
 }
 
 /**
@@ -91,6 +102,72 @@ function cancelled(): Error {
  */
 function assertLive(signal: AbortSignal | undefined): void {
   if (signal?.aborted === true) throw cancelled();
+}
+
+/** 轮询参数的形状。 */
+export interface PollOptions {
+  deadlineMs: number;
+  signal?: AbortSignal;
+  /** 轮询间隔，默认 500ms */
+  intervalMs?: number;
+}
+
+/** 轮询的默认间隔。三家原先都写 500ms。 */
+const DEFAULT_POLL_INTERVAL_MS = 500;
+
+/**
+ * 反复探健康直到成功或超时。signal 中止时立刻抛 AbortError。
+ *
+ * 这是三家宿主原先各手抄一份的轮询策略。抽出来的直接动因不是重复，而是
+ * **一致性**：omp 的循环里有 aborted 检查、dsh 的循环里没有，于是同一次用户
+ * 取消在 omp 里 500ms 内退场、在 dsh 里要等满 20 秒，最后才由
+ * `locateAndRequest` 那次复检上抛。模块看不见 adapter 的循环，也就没法让它们
+ * 一致——只有把循环搬进来，取消才有一个统一的收口点。
+ *
+ * 语义三句：
+ * - 立刻健康 → 一次探测后返回 true，不额外等待；
+ * - 始终不健康 → 到 deadlineMs 返回 false；
+ * - signal.aborted（进入时或轮询中）→ 立刻抛 AbortError，且不再调用 health。
+ *
+ * **每次等待之后必须复检 signal。** 这是取消唯一能“当场”生效的地方：只在
+ * 入口和探测后检查，取消就得等下一次探测才被注意，那正是 dsh 空窗的成因。
+ * 等待按剩余预算截断，所以最后一轮不会越过 deadlineMs。
+ *
+ * 预算值不在这里，由调用方传：三个宿主的唤醒上限本就不同（omp 与 claude
+ * 15 秒、dsh 20 秒），写成模块常量等于把 adapter 的事实搬进共享层。
+ */
+export async function pollUntilHealthy(
+  health: () => Promise<boolean>,
+  options: PollOptions,
+): Promise<boolean> {
+  const interval = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const deadline = Date.now() + options.deadlineMs;
+  const signal = options.signal;
+
+  // 入口就取消：一次探测都不做。
+  assertLive(signal);
+
+  for (;;) {
+    if (await health()) return true;
+    assertLive(signal);
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    // 剩余预算不够一个完整间隔时只睡剩下的部分：否则最后一轮会冲过 deadline，
+    // 把「到点就放弃」变成「到点再多等半秒」。
+    //
+    // 定时器要 `unref`：omp 原先就这么做，而这段等待最长可到 20 秒——它是一个
+    // 纯等待，不该把宿主的进程留着不让退。沙箱里没有 `process`，也没有这个
+    // 方法，所以按可选调用处理：拿不到就以普通定时器为准。
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, Math.min(interval, remaining)) as unknown as {
+        unref?: () => void;
+      };
+      timer.unref?.();
+    });
+    // 等待之后再复检：取消在这一刻终于有一个能立刻生效的位置。
+    assertLive(signal);
+  }
 }
 
 /**
