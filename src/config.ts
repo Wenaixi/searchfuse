@@ -506,7 +506,15 @@ export function migrateLegacyConfig(raw: ModsearchConfig & LegacyConfig): Modsea
     pinned && Object.hasOwn(LEGACY_ENGINE_ROLES, pinned) && LEGACY_ENGINE_ROLES[pinned] === 'search'
       ? canonicalEngineName(pinned)
       : undefined;
-  const engine = hasLegacy ? raw.engine?.trim() || legacySearch || fromPin : raw.engine;
+  const engineRaw = hasLegacy ? raw.engine?.trim() || legacySearch || fromPin : raw.engine;
+  // `local` 与 `http` 是已删除的本地抓页引擎名，现在由 `native` 承担同一职责。
+  // 不映射的话，旧配置里残留的名字会指向一个不存在的引擎：解析时报 Unknown engine，
+  // 或者更糟——被静默当成空值，抓页永远落到默认链，用户以为自己的设置生效了。
+  const RETIRED_FETCH_PINS = new Set(['local', 'http']);
+  const engine =
+    typeof engineRaw === 'string' && RETIRED_FETCH_PINS.has(engineRaw.trim())
+      ? 'native'
+      : engineRaw;
 
   const config: ModsearchConfig = { engines };
   if (engine !== undefined) {

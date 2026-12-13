@@ -341,6 +341,19 @@ describe('config file', () => {
     expect((migrated as Record<string, unknown>).providers).toBeUndefined();
   });
 
+  it('maps the retired local/http engine pin to native', () => {
+    // local 与 http 都是已删除的本地抓页引擎名；native 是它现在的实现。
+    // 不映射的话，旧配置里残留的名字会指向不存在的引擎，解析时报错或静默失效。
+    expect(chosenEngine(migrateLegacyConfig({ engine: 'local' }))).toBe('native');
+  });
+
+  it('does not let a retired fetch pin become the search engine', () => {
+    // fetch.engine 曾经是抓页引擎选择。抓页现在由 ROLE_PREFERENCE.fetch 的
+    // 固定顺序决定，配置里不再有位置；它绝不能被搬成「搜索首选引擎」，
+    // 否则旧配置会在用户不知情时改变搜索路由。
+    expect(chosenEngine(migrateLegacyConfig({ fetch: { engine: 'http' } }))).toBeUndefined();
+  });
+
   it('ignores a legacy pin that was not a search engine', () => {
     // grok was pinnable per role before; now X has no choice to make.
     const migrated = migrateLegacyConfig({ provider: 'grok-cli', providers: {} });
