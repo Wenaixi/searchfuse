@@ -148,6 +148,7 @@ export interface DoctorOptions {
 
 const ROLE_JOB: Record<Role, string> = {
   search: 'search the web',
+  fetch: 'fetch a web page',
 };
 
 const INSTALL_AGY = 'curl -fsSL https://antigravity.google/cli/install.sh | bash && agy';

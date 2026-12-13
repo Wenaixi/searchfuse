@@ -15,9 +15,10 @@ import { maskUrlCredentials, redactSecrets } from './util/redact.ts';
 // 缺省即视为启用。其余一切由引擎自身能力决定。凭据与可执行文件路径也放在
 // `engines` 下面。
 
-export type Role = 'search';
+/** 引擎能承担的工作类型：搜索网页，或抓取单个网页。 */
+export type Role = 'search' | 'fetch';
 
-export const ROLES: Role[] = ['search'];
+export const ROLES: Role[] = ['search', 'fetch'];
 
 /** 首选引擎存放在顶层字段的那个角色。 */
 export const CONFIGURED_ROLE: Role = 'search';

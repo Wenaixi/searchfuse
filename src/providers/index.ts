@@ -69,6 +69,24 @@ export interface EngineFailureContext {
   code: number | null;
 }
 
+/** 抓页引擎的一次调用参数。 */
+export interface EngineFetchOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  allowPrivateNetwork?: boolean;
+  settings: EngineSettings;
+}
+
+/** 抓页引擎的返回结果。非 2xx 也是结果，不是错误。 */
+export interface EngineFetchOutput {
+  /** 跟随重定向后的最终 URL。 */
+  url: string;
+  statusCode: number;
+  kind: 'html' | 'text';
+  content: string;
+  truncated: boolean;
+}
+
 export interface SearchEngine {
   name: string;
   /** 这个引擎能做的活儿。 */
@@ -86,6 +104,10 @@ export interface SearchEngine {
   execute?: (request: EngineRequest) => Promise<EngineOutput>;
   /** 把非零退出码转成可行动的消息；返回 null 表示用默认处理。 */
   describeFailure?: (context: EngineFailureContext) => string | null;
+  /** 声明抓页能力时要补的一句话：缺什么才能抓页。 */
+  fetchRequirement?: string;
+  /** 抓取单个网页。只有声明了 fetch 角色的引擎才提供。 */
+  fetch?: (url: string, options: EngineFetchOptions) => Promise<EngineFetchOutput>;
 }
 
 const ENGINES: Record<string, SearchEngine> = {
@@ -126,6 +148,9 @@ export const ROLE_PREFERENCE: Record<Role, string[]> = {
     'tavily',
     'exa',
   ],
+  // 抓页用途还没有引擎声明能力，所以这里是空的。等各引擎实现 `fetch` 后，
+  // 这里才填首选顺序；在此之前抓页链按 `fetchEngines` 配置单独排。
+  fetch: [],
 };
 
 export function resolveEngine(engineName: string): SearchEngine {

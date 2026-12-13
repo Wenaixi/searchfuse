@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import { afterEach, describe, expect, it } from 'vitest';
+import { ROLES } from './config.ts';
 import { formatDoctorReport, MIN_NODE, runDoctor } from './doctor.ts';
 import {
   BARE_ENV,
@@ -181,7 +182,7 @@ describe('doctor: config file', () => {
     const report = runDoctor({ env: BARE_ENV, configPath: p });
     expect(report.configFile.problem).toBeTruthy();
     // The rest of the report still populates.
-    expect(report.roles).toHaveLength(1);
+    expect(report.roles).toHaveLength(ROLES.length);
   });
 
   it.skipIf(IS_WINDOWS)('still judges permissions when the file does not parse', () => {
