@@ -10,6 +10,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 从这一版起重新记账。对应的旧 tag（v2.0.0 至 v5.10.14 共 55 个）于 2026-12-06
 从本地与 GitHub 一并删除，这些 tag 上没有任何 Release 挂载。
 
+## [Unreleased]
+
+### Changed
+
+- **抓取目标判据收成单一 module `src/fetchTarget.ts`**：此前云端与本地各写一份，
+  已经漂移——URL 内嵌凭据只有云端拒（本地引擎恰恰能真正连内网），`240.0.0.0/4`
+  与 `192.0.0.0/24` 两个网段各只有一份表覆盖。合并后两表取并集，凭据拒绝对
+  云端与本地**同时**生效。
+- **URL 长度上限统一为 2048（有意的行为变更）**：旧云端实现没有长度限制，
+  现在与本地引擎统一。超长签名 URL 会在 firecrawl/keenable 上被拒，而不是被
+  发到上游再失败。
+
+### Fixed
+
+- **`isPrivateAddress` 保持 fail-closed 语义**：认不出的输入一律视为不可信。
+  收编时若简单别名到 `isPrivateHostname`，方向会反转成放行（fail-open）。
+- **云端入口门禁自己查凭据**：`assertCloudFetchTarget` 现在不再依赖调用方
+  先走 `normalizeFetchUrl`，任何入口都拦得住 URL 内嵌凭据。
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
