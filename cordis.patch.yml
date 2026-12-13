@@ -1,15 +1,19 @@
 # dsh bundle layer: mount the searchfuse web plugin (dsh/index.js via the
 # package root export; bin stays the CLI, nothing imports the root otherwise)
-# and route the web seam's search capability to it. A patch row replaces the
-# targeted row's whole config, so this row restates every base key: the base
-# layer pins `searchProvider: deepseek-official` and `fetchProvider: http`,
-# and dropping the fetch pin makes web_fetch ambiguous once the host also
-# registers deepseek-fetch-api (#43). A later profile patch can pin any
-# provider back.
+# and route both web capabilities to it. A patch row replaces the targeted
+# row's whole config, so this row restates every base key: the base layer
+# pins `fetchProvider: http`, and searchProvider has no base default. Dropping
+# a key here would leave the host selecting by registration order. A later
+# profile patch can pin any provider back.
+#
+# fetchProvider: searchfuse means web_fetch goes through our fetch chain
+# (firecrawl -> keenable -> native) instead of the host's native http fetcher.
+# This is the "default replacement" decision: both remain registered, and this
+# pin is what keeps web_fetch from being ambiguous between them.
 - id: web
   config:
     searchProvider: modsearch
-    fetchProvider: http
+    fetchProvider: searchfuse
 
 - insert:
     - id: modsearch

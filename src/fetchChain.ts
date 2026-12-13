@@ -153,6 +153,21 @@ export async function runFetchChain(
   );
 }
 
+/**
+ * 当前配置下是否至少有一个引擎能抓页。只做本地检查（安装状态、密钥、开关），
+ * 不发任何网络请求——宿主的 `WebFetchProvider.available()` 要求如此。
+ *
+ * 与 `runFetchChain` 共用 `engineCanFetch` 这一个判据，是因为「界面说可用、
+ * 执行时却没有引擎」是这类插件最常见的静默失效：两处各写一套判定就会分叉。
+ */
+export function hasFetchEngine(config: FetchChainConfig, env: NodeJS.ProcessEnv): boolean {
+  const order = config.fetchEngines ?? ROLE_PREFERENCE.fetch;
+  return order.some((name) => {
+    const engine = findEngine(name);
+    return engine !== undefined && engineCanFetch(engine, config, env);
+  });
+}
+
 /** 引擎是否参与抓页链：声明了 fetch 角色、没被 enabled 关掉、且当前可用。 */
 function engineCanFetch(
   engine: SearchEngine,

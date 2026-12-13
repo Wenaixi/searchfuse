@@ -44,6 +44,11 @@ export default defineConfig({
         // 能直接 import 它（`import('./dist/serve-ensure.js')`），
         // 而不必绕经 CLI 的 commander 参数解析。
         'serve-ensure': resolve(import.meta.dirname, 'src/serveEnsure.ts'),
+        // dsh/index.js 同样是手写 JavaScript，够不到抓页链的 TypeScript 源码，
+        // 所以把「链 + 宿主适配层」打成独立模块，让插件在运行期动态 import。
+        // 入口在这里多导出一次 runFetchChain：适配层需要的正是它，而插件
+        // 无法自己去 import src/fetchChain.ts。
+        'web-fetch-provider': resolve(import.meta.dirname, 'src/providers/web-fetch-provider.ts'),
       },
       formats: ['es'],
     },

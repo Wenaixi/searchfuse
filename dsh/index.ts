@@ -248,6 +248,9 @@ export function apply(ctx: any, config: Bag = {}): void {
   if (config.searchProvider !== false) {
     registerSearchProvider(ctx, config);
   }
+  if (config.fetchProvider !== false) {
+    registerFetchProvider(ctx, config);
+  }
   // 两条热重载入口。它们登记在下面唯一的那套监视器上：插件自己拥有
   // ~/.searchfuse/config.json，宿主的 profile 重载信号永远不会为它触发，所以
   // 只能自己定时看一看。
@@ -434,6 +437,73 @@ function registerSearchProvider(ctx: any, config: Bag): void {
       };
     },
   }), 'modsearch: search provider');
+}
+
+/**
+ * 把抓页链注册成宿主的 web_fetch provider，默认替代宿主原生的 `http`。
+ *
+ * 与 `registerSearchProvider` 同一范式：用 `ctx.get('web')` 拿接缝（cordis
+ * 4.2 的 Proxy 会为没 inject 的服务属性抛错），用 `ctx.effect` 持有 disposer
+ * （宿主对同 id 重复注册直接抛错，Plugins 页不重启地关开本 bundle 会撞名）。
+ *
+ * 适配器是 TypeScript，只有构建产物 dist/web-fetch-provider.js 能被这个手写
+ * 插件文件够到，所以走动态 import，并在注册时立刻预热一次：宿主的
+ * `available()` 是同步方法，得让它在第一条 web_fetch 到来前就拿到真身。
+ * 加载失败只让抓页缺席（`available()` 恒为 false，宿主不会选中空壳），
+ * 不连带影响搜索与工具。
+ */
+function registerFetchProvider(ctx: any, config: Bag): void {
+  const web = typeof ctx.get === 'function' ? ctx.get('web') : ctx.web;
+  if (typeof web?.registerFetchProvider !== 'function') {
+    console.error('[searchfuse] web seam has no registerFetchProvider; fetch provider skipped');
+    return;
+  }
+  let mod: Bag | undefined;
+  const load = (): void => {
+    if (mod !== undefined) return;
+    void (async () => {
+      try {
+        // 这是构建产物，随包发布而不在本仓库的编译范围里；它没有 .d.ts，
+        // 所以显式忽略缺失的声明。
+        // @ts-expect-error -- 生成的 JS 模块没有类型声明
+        mod = await import('../dist/web-fetch-provider.js');
+      } catch (error) {
+        console.error(`[searchfuse] fetch provider unavailable: ${caughtMessage(error)}`);
+      }
+    })();
+  };
+  // 适配器按当前配置现造：配置文件是 CLI、卡片与插件共用的唯一真相，改了
+  // 引擎顺序不必重启插件。`available()` 与 `fetch()` 都走这一个工厂，于是
+  // 「界面说可用」与「执行时的判定」不可能分叉。
+  const providerFor = (): Bag | undefined => {
+    if (mod === undefined) return undefined;
+    try {
+      return mod.toWebFetchProvider(mod.runFetchChain, readModsearchConfig() as never, process.env);
+    } catch (error) {
+      console.error(`[searchfuse] fetch provider build failed: ${caughtMessage(error)}`);
+      return undefined;
+    }
+  };
+  load();
+  ctx.effect(() => web.registerFetchProvider({
+    id: 'searchfuse',
+    title: 'searchfuse',
+    description: {
+      en: 'Free by default: a cloud reader first, then the local fetcher as a fallback. Does not support pages behind a sign-in that the engines cannot reach.',
+      zh: '默认免费：先云端阅读器，失败再落到本地抓取。引擎够不到的登录墙之后的内容不受支持。',
+    },
+    // 惰性到适配器就位为止。它在注册时就开始加载，第一条 web_fetch 到来时
+    // 通常已经就绪；未就绪时如实回答 false，而不是假装可用。
+    available: () => providerFor()?.available() === true,
+    async fetch(request: Bag, signal?: AbortSignal): Promise<Bag> {
+      load();
+      const provider = providerFor();
+      if (provider === undefined) {
+        throw new Error('searchfuse 的抓页适配器未能加载，web_fetch 无法执行。');
+      }
+      return provider.fetch(request, signal);
+    },
+  }), 'searchfuse: fetch provider');
 }
 
 /** 给插件自有工具用的 CLI 预算参数。 */

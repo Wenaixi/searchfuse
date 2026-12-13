@@ -364,7 +364,21 @@ describe('dsh plugin bundle', () => {
         .split('\n')
         .map((line) => line.trim().split(/:\s*/)),
     );
-    expect(config).toEqual({ searchProvider: 'modsearch', fetchProvider: 'http' });
+    expect(config).toEqual({ searchProvider: 'modsearch', fetchProvider: 'searchfuse' });
+  });
+
+  it('defaults web_fetch to searchfuse so the host native provider is not the one in use', () => {
+    // 「默认替代」的落地动作就是这一行：patch 把 fetchProvider 指向我们。
+    // 少了它，宿主原生的 http 与我们的 provider 同时在表里，未配 id 时
+    // 宿主按 available() 选，谁被选中全看注册顺序——这正是要靠 patch 消灭的
+    // 不确定性。这条用例是最廉价的可失败检验：把 patch 改回 http 就变红。
+    const patch = fs.readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf-8');
+    // 只看 web 行的配置块，不看注释：注释里提到宿主默认的 `http` 是解释，
+    // 不是配置，扫全文会把解释当成回归。
+    const webRow = /^- id: web\n {2}config:\n((?: {4}\S.*\n)+)/m.exec(patch);
+    expect(webRow).not.toBeNull();
+    expect(webRow![1]).toContain('fetchProvider: searchfuse');
+    expect(webRow![1]).not.toContain('fetchProvider: http');
   });
 });
 
@@ -400,6 +414,7 @@ async function load(config?: Record<string, unknown>) {
   };
   const tools = new Map<string, RegisteredTool>();
   const providers: RegisteredProvider[] = [];
+  const fetchProviders: RegisteredProvider[] = [];
   const ctx = {
     tools: {
       register: (definition: RegisteredTool) => {
@@ -414,6 +429,13 @@ async function load(config?: Record<string, unknown>) {
           if (index >= 0) providers.splice(index, 1);
         };
       },
+      registerFetchProvider: (provider: RegisteredProvider) => {
+        fetchProviders.push(provider);
+        return () => {
+          const index = fetchProviders.indexOf(provider);
+          if (index >= 0) fetchProviders.splice(index, 1);
+        };
+      },
     },
     // 真 cordis ctx 一定带 effect（是基础 API，不是可选服务）。
     // 插件用 ctx.effect 持有注册句柄，假宿主也必须提供，
@@ -421,7 +443,7 @@ async function load(config?: Record<string, unknown>) {
     effect: (execute: () => () => void) => execute(),
   };
   plugin.apply(ctx as never, config);
-  return { tools, providers };
+  return { tools, providers, fetchProviders };
 }
 
 /** The named registered tool, or a loud failure when registration skipped it. */
@@ -780,6 +802,7 @@ function house(options: { settings?: Record<string, unknown> | null } = {}) {
   const injected: string[][] = [];
   const tools = new Map<string, RegisteredTool>();
   const providers: RegisteredProvider[] = [];
+  const fetchProviders: RegisteredProvider[] = [];
   let disposers: Array<() => void> = [];
   const scope = (services: Record<string, unknown>) => ({
     ...services,
@@ -799,6 +822,25 @@ function house(options: { settings?: Record<string, unknown> | null } = {}) {
         delete routes[route.name];
       };
     },
+  };
+  // 真宿主把 provider 注册挂在 WebRuntime 服务自己的 ctx 上，返回的 disposer
+  // 是插件唯一的注销通道；同 id 重复注册会直接抛错。这两点都必须复现，
+  // 否则「关开 bundle 两次 apply 抛重名」这条真实隐患在验收里完全不可见。
+  // 只返回撤销句柄、不自己登记：插件必须用 ctx.effect 持有这个返回值，
+  // 才会在卸载时被执行；假宿主若直接 push disposers 就等于替插件把活干完了，
+  // 「插件丢掉 disposer」这个缺陷在测试里永远看不见。
+  const registerInto = (store: RegisteredProvider[]) => (provider: RegisteredProvider) => {
+    if (store.some((existing) => existing.id === provider.id)) {
+      throw new Error(`a web provider with id "${provider.id}" is already registered`);
+    }
+    store.push(provider);
+    let live = true;
+    return () => {
+      if (!live) return;
+      live = false;
+      const index = store.indexOf(provider);
+      if (index >= 0) store.splice(index, 1);
+    };
   };
   const ctx = {
     tools: {
@@ -822,23 +864,8 @@ function house(options: { settings?: Record<string, unknown> | null } = {}) {
       // disposer 是插件唯一的注销通道；同 id 重复注册会直接抛错。这两点
       // 都必须复现，否则「关开 bundle 两次 apply 抛重名」这条真实隐患
       // 在验收里完全不可见。
-      registerSearchProvider: (provider: RegisteredProvider) => {
-        if (providers.some((existing) => existing.id === provider.id)) {
-          throw new Error(`a web provider with id "${provider.id}" is already registered`);
-        }
-        providers.push(provider);
-        let live = true;
-        // 只返回撤销句柄，不自己登记：真宿主的注册挂在 WebRuntime 自己的 ctx 上，
-        // 插件必须用 ctx.effect 持有这个返回值，才会在卸载时被执行。
-        // 假宿主若在这里直接 push disposers，就等于替插件把活干完了，
-        // 「插件丢掉 disposer」这个缺陷在测试里永远看不见。
-        return () => {
-          if (!live) return;
-          live = false;
-          const index = providers.indexOf(provider);
-          if (index >= 0) providers.splice(index, 1);
-        };
-      },
+      registerSearchProvider: registerInto(providers),
+      registerFetchProvider: registerInto(fetchProviders),
     },
     inject: (deps: string[], run: (scope: unknown) => void) => {
       injected.push(deps);
@@ -873,7 +900,7 @@ function house(options: { settings?: Record<string, unknown> | null } = {}) {
     }
     disposers = [];
   };
-  return { routes, namespaces, injected, tools, providers, ctx, unload };
+  return { routes, namespaces, injected, tools, providers, fetchProviders, ctx, unload };
 }
 
 async function callRoute(
@@ -1621,6 +1648,40 @@ describe('dsh settings card route', () => {
     } finally {
       errors.mockRestore();
     }
+  });
+
+  it('registers the fetch provider under the id the patch pins, and takes it back on unload', async () => {
+    // 这条用例守住「默认替代」的两个必要环节：注册本身，以及 disposer 被
+    // 真的持有。id 必须等于 cordis.patch.yml 里 fetchProvider 的值，否则
+    // 宿主的 resolveProvider 会报 configured provider missing，web_fetch
+    // 直接不可用——两边写死同一个字符串的好处就是这里能断言。
+    const plugin = (await import('../dsh/index.js')) as {
+      apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+    };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const stage = house();
+      plugin.apply(stage.ctx as never, {});
+      expect(stage.fetchProviders).toHaveLength(1);
+      expect(stage.fetchProviders[0].id).toBe('searchfuse');
+      stage.unload();
+      expect(stage.fetchProviders).toHaveLength(0);
+      plugin.apply(stage.ctx as never, {});
+      expect(stage.fetchProviders).toHaveLength(1);
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('skips the fetch provider when the plugin config switches it off', async () => {
+    const stage = house();
+    const plugin = (await import('../dsh/index.js')) as {
+      apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+    };
+    plugin.apply(stage.ctx as never, { fetchProvider: false });
+    expect(stage.fetchProviders).toHaveLength(0);
+    expect(stage.providers).toHaveLength(1);
   });
 
 
