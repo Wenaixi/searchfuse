@@ -156,13 +156,22 @@ export async function pollUntilHealthy(
     // 剩余预算不够一个完整间隔时只睡剩下的部分：否则最后一轮会冲过 deadline，
     // 把「到点就放弃」变成「到点再多等半秒」。
     //
-    // 定时器要 `unref`：omp 原先就这么做，而这段等待最长可到 20 秒——它是一个
-    // 纯等待，不该把宿主的进程留着不让退。沙箱里没有 `process`，也没有这个
-    // 方法，所以按可选调用处理：拿不到就以普通定时器为准。
-    await new Promise((resolve) => {
-      const timer = setTimeout(resolve, Math.min(interval, remaining)) as unknown as {
-        unref?: () => void;
-      };
+    // 计时器从 `globalThis` 上按名字取，而不是直接写 `setTimeout`：claude 的
+    // mod 沙箱只注入显式声明的全局，那里连 `process` 都没有（实测），计时器
+    // 同样可能缺席——直写会在沙箱的类型检查里报 TS2304，运行期还可能崩。
+    // 取不到就立刻 resolve：少睡一次远好于整条链失败，而 claude 传的是
+    // `deadlineMs: 0`，本来就走不到这里。
+    //
+    // 取到时要 `unref`：omp 原先就这么做，而这段等待最长可到 20 秒——它是一个
+    // 纯等待，不该把宿主的进程留着不让退。
+    await new Promise<void>((resolve) => {
+      const schedule = (globalThis as { setTimeout?: (cb: () => void, ms: number) => unknown })
+        .setTimeout;
+      if (typeof schedule !== 'function') {
+        resolve();
+        return;
+      }
+      const timer = schedule(resolve, Math.min(interval, remaining)) as { unref?: () => void };
       timer.unref?.();
     });
     // 等待之后再复检：取消在这一刻终于有一个能立刻生效的位置。
