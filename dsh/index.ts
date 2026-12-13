@@ -97,6 +97,30 @@ const PROVIDER_DEADLINE_MS = 55_000;
 type Bag = Record<string, any>;
 
 /**
+ * 三宿主共享模块 `dist/serve-link.js` 的形状。
+ *
+ * 产物没有 .d.ts（构建不生成声明），所以只能本地声明。只写这个文件真正用到的
+ * 四个成员：多声明一个就等于替产物承诺了一件没验证过的事，而漏声明会在
+ * 使用处退化成 `any`——那正是 `Bag` 在这里不该继续用的原因。
+ *
+ * `endpoint` 之类的字段没有：端点由 `tryServeEndpoint` 自己拼进 URL。
+ */
+interface ServeLinkModule {
+  SEARCH_TIMEOUT_MS: number;
+  isAbortLike(error: unknown, signal?: AbortSignal): boolean;
+  locateAndRequest(
+    transport: {
+      health(): Promise<boolean>;
+      request(payload: unknown, signal?: AbortSignal): Promise<unknown>;
+      wake(): Promise<boolean>;
+      runKernel?(payload: unknown, signal?: AbortSignal): Promise<unknown>;
+    },
+    payload: unknown,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
+}
+
+/**
  * 把 catch 抓到的未知值收窄成「有 message 的错误」。
  *
  * 严格模式下 catch 的绑定推断不出 `.message`（它被推成一个空对象类型），
@@ -902,17 +926,19 @@ function toServeRequest(args: string[]): Bag | undefined {
  * 这也是本仓三个手写入口（本文件、`client.ts`、`spawnHidden.js`）一贯的
  * 取法：构建产物没有 .d.ts，所以显式忽略缺失的声明。
  *
- * 加载失败不致命：调用方会拿到 undefined，退化成一句可行动的报错，而不是
- * 让整个插件在 apply 时崩掉。
+ * 加载失败不致命，但**不静默**：`serveLink()` 抛出一条点名构建产物缺失的
+ * 错误，由 `fetchOrSpawn` 上抛到宿主工具层。裸的 `ERR_MODULE_NOT_FOUND` 只说
+ * 「找不到某个文件」，看不出修法；从源码安装的包里没有 `dist/`，用户需要
+ * 知道的是「重新装成包名 / 重新构建」。
  */
-let serveLinkModule: Promise<Bag> | undefined;
+let serveLinkModule: Promise<ServeLinkModule> | undefined;
 
-async function serveLink(): Promise<Bag> {
+async function serveLink(): Promise<ServeLinkModule> {
   if (serveLinkModule === undefined) {
-    serveLinkModule = (async (): Promise<Bag> => {
+    serveLinkModule = (async (): Promise<ServeLinkModule> => {
       try {
         // @ts-expect-error -- 生成的 JS 模块没有类型声明
-        return await import('../dist/serve-link.js');
+        return (await import('../dist/serve-link.js')) as ServeLinkModule;
       } catch (error) {
         throw new Error(
           `searchfuse serve link unavailable (build is missing): ${caughtMessage(error)}`,

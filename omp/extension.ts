@@ -58,6 +58,15 @@ interface ServeLinkModule {
  * **用 file:// URL 而不是裸绝对路径**：Node 的 `import()` 不接受
  * `D:\x\serve-link.js` 这种写法（会当成说明符解析失败）。omp 跑在 Bun 上，
  * 两种写法都能用，但统一成 URL 才两边都对。
+ *
+ * **加载失败必须包装成可行动的报错，且不能留下一个永远失败的缓存。**
+ * 裸 `import()` 的拒绝会把 `ERR_MODULE_NOT_FOUND` 一路抛到宿主的工具层，那句话
+ * 只说「找不到某个文件」，用户看不出修法是「重新构建」。从源码安装的包里没有
+ * `dist/`，这正是最常见的失败原因，所以错误里点名它，句式与 dsh 侧一致。
+ *
+ * 缓存语义取「失败即清空」：补跑一次构建后下一次调用就能成功，不必重启 omp。
+ * 代价只是失败期间每次调用多试一次 import，而失败本来就要抛一次错误，
+ * 不改变可观察行为。
  */
 let serveLinkModule: Promise<ServeLinkModule> | undefined;
 
@@ -65,7 +74,14 @@ function loadServeLink(): Promise<ServeLinkModule> {
   if (serveLinkModule === undefined) {
     // 与 kernel 同目录：服务入口和它都是 dist/ 的产物。
     const path = KERNEL_PATH.replace(/kernel\.js$/, 'serve-link.js');
-    serveLinkModule = import(pathToFileURL(path).href) as Promise<ServeLinkModule>;
+    serveLinkModule = import(pathToFileURL(path).href).then(
+      (loaded) => loaded as ServeLinkModule,
+      (error: unknown) => {
+        serveLinkModule = undefined;
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`searchfuse serve link unavailable (build is missing): ${reason}`);
+      },
+    );
   }
   return serveLinkModule;
 }
@@ -273,20 +289,19 @@ async function locateServeRuntime(): Promise<{ port: number; token: string } | u
 /**
  * 把 kernel 的 argv 翻译成服务的查询参数。
  *
- * 三个工具的参数不同（`--query` vs `--url`），但服务端点也是分开的，
- * 所以这里只负责挑出「用哪个端点、带哪些查询串」。
+ * omp 只注册了一个 `web_search`，端点固定是 `/v1/search`（由调用处直接拼进
+ * URL），所以这里只挑查询串，不返回端点。同理 `--max-results` 不在这里处理：
+ * 本扩展的工具定义只接受 `query`，唯一的调用点也只传 `['--query', query]`，
+ * 补一条透传管道等于给一个没人用的能力造管道。
  */
-function toServeRequest(args: string[]): { endpoint: string; params: Record<string, string> } | undefined {
+function toServeRequest(args: string[]): { params: Record<string, string> } | undefined {
   const flag = (name: string): string | undefined => {
     const index = args.indexOf(name);
     return index === -1 ? undefined : args[index + 1];
   };
   const query = flag('--query');
   if (query === undefined) return undefined;
-  const params: Record<string, string> = { q: query };
-  const max = flag('--max-results');
-  if (max !== undefined) params.max = max;
-  return { endpoint: '/v1/search', params };
+  return { params: { q: query } };
 }
 
 /**

@@ -38,7 +38,15 @@ export interface ServeTransport {
   health(): Promise<boolean>;
   /** 一次搜索请求；失败时返回 undefined（取消必须上抛，见 isAbortLike）。 */
   request(payload: ServeRequest, signal?: AbortSignal): Promise<unknown>;
-  /** 把服务拉起来；返回是否成功唤醒。 */
+  /**
+   * 把服务拉起来；返回是否成功唤醒。
+   *
+   * **故意不收 `signal`。** 唤醒要起进程、轮询健康，取消在它内部并没有一个
+   * 统一的收口点（adapter 自己用闭包捕获 signal 更自然，也各有各的等待方式）。
+   * 这里的契约是：唤醒过程中的取消由 `locateAndRequest` 在 `await wake()`
+   * 返回后立刻复检承接，且那处复检在 `if (woke)` 之外，唤醒报失败也不会跳过。
+   * 所以取消了照样会被抛成取消，不会被降级成「服务不可达」。
+   */
   wake(): Promise<boolean>;
   /**
    * 可选：直接跑 kernel 子进程。
