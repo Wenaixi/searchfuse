@@ -105,13 +105,24 @@ export interface EngineFetchOutput {
 新增配置开关：`engines.<name>.fetchEnabled`（默认：能抓的引擎为 true，不能抓的无此字段）。
 与既有的 `enabled` 分开，语义是「是否允许参与抓页」，互不影响搜索。
 
-### 3.2 默认串行（对应需求 1、5）
+### 3.2 默认串行，保留融合能力（对应需求 1、5）
 
-`src/config.ts` 的 `aggregateMode()` 默认返回值由 `'rrf'` 改为 `'chain'`。
-保留 `'rrf'` 作为**显式可选值**（主人要求默认串行，但没有要求删掉融合能力）。
-`schema` 的默认值与代码默认值必须同时改，否则界面与实际不一致。
+主人确认：**默认是串行（`chain`），但 `rrf` 保留**，可手动切回并发融合。
 
-### 3.3 复刻原生抓取引擎（对应需求 4、6）
+做法：
+
+- `src/config.ts` 的 `aggregateMode()` 默认返回值由 `'rrf'` 改为 `'chain'`。
+- `AggregateMode` 类型保持 `'rrf' | 'chain'` 不变，`aggregate.mode` 配置字段保留。
+- 界面（`dsh/client.ts` 的模式切换按钮）与 `doctor` 的模式输出都保留，只是默认选中项变成串行。
+- **schema 默认值与代码默认值必须同时改**，否则界面显示与实际行为不一致——这类「两处默认值分叉」是本仓反复出过的缺陷。
+
+保留的理由：融合是多源交叉验证能力的唯一入口，删掉等于永久失去；而默认串行只是改变「不配置时的行为」。两者不冲突。
+
+实测影响面（确认保留后不用改）：`src/aggregate/rrf.ts`、`rrf.test.ts`、`fanout.ts`、`search.ts` 的 `runFused` 路径全部原样保留。
+
+### 3.3 复刻原生抓取引擎并**默认替代**宿主（对应需求 4、6）
+
+主人确认：**不用开关，默认就用我们的 `native` 替代宿主原生 `http`**。
 
 新增 `src/providers/native-fetch.ts`，实现 `SearchEngine` 且 `roles: ['fetch']`：
 
@@ -132,12 +143,17 @@ function toWebFetchProvider(engine: SearchEngine): WebFetchProvider
 
 配置迁移：若旧配置里出现 `engine: local` 或 `fetchEngine: local`，映射成 `native` 并在迁移日志里记一笔（`local` 已不存在，不迁移会让该字段指向一个无效名，静默失效）。
 
-### 3.4 歧义规避
+### 3.4 歧义规避（默认替代，不做开关）
 
-注册 `WebFetchProvider` 时必须二选一，不能两个都开：
+宿主 `dsh-web/lib/index.js:91` 的约束：**未配 id 且存在多个可用 fetch provider 时报 `WEB_PROVIDER_AMBIGUOUS`**。
+所以既然默认用我们的 `native` 替代宿主原生，就必须保证同一时刻只有一个可用。
 
-- 由 `hosts` 配置决定：`hosts.dsh.fetchProvider` = `native` 或 `http`（默认 `http`，即宿主原生）。
-- searchfuse 只在被要求时才注册自己的 fetch provider；注册前检查 `ctx.web.listProviders().fetch`，若已有原生 `http` 且未要求替代，则**不注册**并在日志里说明原因。
+做法：
+
+- profile 的 `web` 行把 `fetchProvider` 指向 searchfuse 注册的 provider（id 例如 `searchfuse`）。
+- searchfuse 注册自己的 fetch provider 时，**先检查** `ctx.web.listProviders().fetch`：
+  若宿主原生 `http` 仍在表中且未被要求替代，则不注册并给出可行动的日志（说明「web_fetch 仍走宿主原生」）。
+- 由于宿主原生 provider 是否可停用取决于宿主，最稳妥的落地是：searchfuse 注册自己的 provider，**由 profile patch 把 `fetchProvider` 显式指向它**；未指向我们时，我们的 provider 虽在表里但不会被选中，不会触发歧义（歧义只在「未配 id」时发生）。
 
 ### 3.5 抓页链（修链）
 
@@ -179,4 +195,5 @@ WebFetchResult { url, statusCode, body{kind,content}, truncated }
 
 1. **复刻会随宿主版本漂移**：宿主改了 `WebFetchResult` 形状，我们的复刻要跟进。降低风险的办法是在适配层做形状校验，不匹配时明确报错而不是静默退化。
 2. **`native` 是全新引擎，没有存量用户**：`local` 早已删除，所以不存在「删掉 local 影响用户」的问题；但仍要处理旧配置里可能残留的 `local` 字面值（映射到 `native`），否则该字段指向无效名会静默失效。
-3. **默认改 chain 会降低搜索质量**：多源共识没了。这是主人明确要求的取舍，文档里如实写明。
+3. **默认改 chain 会改变搜索行为，但能力没丢**：不配置时一次只试一个引擎，拿不到多源交叉验证；需要时用 `aggregate.mode: rrf` 切回并发融合。这不是能力删除，只是默认值改变，因此对既有用户的行为变化必须在 CHANGELOG 里写明。
+4. **`agents` 之类宿主 schema 的硬删除风险**：本轮已实测过 `dsh-agent-loop` 的 `agents` 字段被改成 `z.never()`（写任何值都算错）。复刻宿主 provider 时要留意同类「字段被删但配置还写着」的情形，改完必须在 0.3.0-alpha.1 真机上启动验证，不能只看 dump-config（那次就是静态全绿、启动即崩）。
