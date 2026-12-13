@@ -8,8 +8,15 @@ import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
+import { assertCloudFetchTarget, normalizeFetchUrl } from './cloud-fetch-guard.ts';
 import { resolveEndpoint } from './endpoint.ts';
-import type { EngineRequest, EngineOutput, SearchEngine } from './index.ts';
+import type {
+  EngineFetchOptions,
+  EngineFetchOutput,
+  EngineRequest,
+  EngineOutput,
+  SearchEngine,
+} from './index.ts';
 
 const DEFAULT_LIMIT = 10;
 const FIRECRAWL_DEFAULT_BASE = 'https://api.firecrawl.dev';
@@ -21,6 +28,9 @@ const TIMEOUT_FLOOR_MS = 1_000;
 function clampTimeout(timeoutMs: number): number {
   return Math.min(Math.max(timeoutMs, TIMEOUT_FLOOR_MS), TIMEOUT_CEILING_MS);
 }
+
+/** 单页正文的字符上限，与本地抓取引擎一致，免得超大页面冲爆模型上下文。 */
+const MAX_CONTENT_CHARS = 50_000;
 
 interface FirecrawlWebResult {
   title?: string;
@@ -189,11 +199,83 @@ async function firecrawlSearch(options: EngineRequest): Promise<EngineOutput> {
   };
 }
 
+/**
+ * 云端抓页：POST 到 Firecrawl v2 的 `/v2/scrape`，把返回的 markdown 作为正文。
+ *
+ * 端点与请求体沿用承重依据：`config.ts` 的 baseURL 注释明写引擎会追加
+ * `/v2/scrape`，响应形状由本文件既有的 `FirecrawlScrapeResponse` 描述。
+ *
+ * 非 2xx 的分类在 `ensureOk` 里一次做完（402/credits → ApiKeyFailureError，
+ * 401/403 → ApiKeyFailureError，5xx → 普通 Error），抓页与搜索共用同一口径。
+ */
+async function firecrawlFetch(
+  url: string,
+  options: EngineFetchOptions,
+): Promise<EngineFetchOutput> {
+  const target = normalizeFetchUrl(url);
+  // 云端爬虫够不到内网，发出去既无意义又泄露内网地址，所以在发请求之前就挡住。
+  assertCloudFetchTarget(target, options.allowPrivateNetwork === true);
+
+  const timeoutMs = clampTimeout(options.timeoutMs ?? 30_000);
+  const apiKeys = splitApiKeys(options.settings.apiKey);
+  const apiKey = apiKeys[0] ?? null;
+  const apiKeySecrets = [...new Set(apiKeys)];
+
+  const data = await firecrawlPost<FirecrawlScrapeResponse>(
+    resolveEndpoint(options.settings.baseURL, FIRECRAWL_DEFAULT_BASE, '/v2/scrape'),
+    apiKey,
+    apiKeySecrets,
+    {
+      url: target.toString(),
+      formats: ['markdown'],
+      onlyMainContent: true,
+      // 现抓现用：maxAge: 0 拒绝读 Firecrawl 的多天缓存，storeInCache: false
+      // 阻止被抓住的页面写进它的缓存与索引，skipTlsVerification: false 把上游
+      // 默认关闭的证书校验重新打开。
+      maxAge: 0,
+      storeInCache: false,
+      skipTlsVerification: false,
+      timeout: timeoutMs,
+    },
+    timeoutOrCancel(timeoutMs, options.signal),
+    timeoutMs,
+    resolveExplicitProxy(options.settings.proxy),
+  );
+
+  const metadata = data.data?.metadata ?? {};
+  // 非 2xx 是结果不是错误（宿主契约）：页面本身的状态码原样带出，不抛。
+  const statusCode = typeof metadata.statusCode === 'number' ? metadata.statusCode : 200;
+  const rawContent = data.data?.markdown ?? '';
+  const truncated = rawContent.length > MAX_CONTENT_CHARS;
+  const content = truncated ? rawContent.slice(0, MAX_CONTENT_CHARS) : rawContent;
+
+  return {
+    // 跟随重定向后的最终地址由 Firecrawl 在 metadata.sourceURL 里给出。
+    url: metadata.sourceURL ?? target.toString(),
+    statusCode,
+    // Firecrawl 抓回来的是 markdown，不是原始 HTML。
+    kind: 'text',
+    content,
+    truncated,
+  };
+}
+
 export const firecrawlProvider: SearchEngine = {
   name: 'firecrawl',
-  roles: ['search'],
+  roles: ['search', 'fetch'],
   requirement: 'nothing: search works keyless (free, no signup)',
+  // 免密钥抓取默认开启，用显式 `keylessFetch: false` 关闭。这项检查刻意
+  // 严格：任何格式错误的值都算作关闭，这样损坏的配置会安全地回退到本地
+  // 引擎，而不是凭猜测把 URL 发往云端。已配置的密钥永远可以开启它。
+  fetchRequirement:
+    'nothing: public-page fetch works keyless (free, no signup). Opt out of cloud fetch with firecrawl.keylessFetch false',
   // 搜索没有抓页那种「要不要把 URL 发往云端」的顾虑：一个查询词而已。
-  isAvailable: () => true,
+  isAvailable: (settings, env, role) =>
+    role === 'search' ||
+    splitApiKeys(settings.apiKey).length > 0 ||
+    splitApiKeys(env.FIRECRAWL_API_KEY).length > 0 ||
+    settings.keylessFetch === undefined ||
+    settings.keylessFetch === true,
   execute: executeFirecrawl,
+  fetch: firecrawlFetch,
 };

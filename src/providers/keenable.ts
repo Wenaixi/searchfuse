@@ -10,8 +10,15 @@ import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
+import { assertCloudFetchTarget, normalizeFetchUrl } from './cloud-fetch-guard.ts';
 import { resolveEndpoint } from './endpoint.ts';
-import type { EngineOutput, EngineRequest, SearchEngine } from './index.ts';
+import type {
+  EngineFetchOptions,
+  EngineFetchOutput,
+  EngineOutput,
+  EngineRequest,
+  SearchEngine,
+} from './index.ts';
 
 const DEFAULT_MAX_RESULTS = 10;
 /** Keenable 只接受 1-50 范围内的 max_results。 */
@@ -143,13 +150,123 @@ export async function executeKeenableSearch(options: EngineRequest): Promise<Eng
   };
 }
 
+/** 抓页响应里的单页条目：要么是一页正文，要么是这一页的失败原因。 */
+interface KeenableFetchEntry {
+  url?: string;
+  content?: string;
+  truncated?: boolean;
+  total_chars?: number;
+  error?: { status?: number; code?: string; message?: string };
+}
+
+interface KeenableFetchResponse {
+  results?: KeenableFetchEntry[];
+}
+
+/**
+ * 云端抓页：POST 到 Keenable 的 `/v1/fetch`（有 key）或 `/v1/fetch/public`
+ * （无 key，须带 `X-Keenable-Title`）。
+ *
+ * 依据是官方 API 文档（https://docs.keenable.ai/api-reference/fetch-post）：
+ * 请求体为 `{ urls: [url] }`，响应 `results` 按入参顺序一项一页，`content`
+ * 是该页的 markdown，`truncated` 表示是否被 `content.max_chars` 截断。
+ *
+ * 分页失败与整次失败要分开处理：整次失败（400/401/402/403/429/5xx）才抛错，
+ * 单页失败（`results[i].error`）是结果，按宿主语义原样把状态码带出去。
+ */
+async function keenableFetch(
+  url: string,
+  options: EngineFetchOptions,
+): Promise<EngineFetchOutput> {
+  const target = normalizeFetchUrl(url);
+  // 云端爬虫够不到内网，发出去既无意义又泄露内网地址，所以在发请求之前就挡住。
+  assertCloudFetchTarget(target, options.allowPrivateNetwork === true);
+
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const apiKeys = splitApiKeys(options.settings.apiKey);
+  const apiKey = apiKeys[0] ?? null;
+  const apiKeySecrets = [...new Set(apiKeys)];
+
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (apiKey) {
+    headers['x-api-key'] = apiKey;
+  } else {
+    // 免密钥抓页必填：Keenable 用它归属匿名流量。
+    headers['x-keenable-title'] = APP_TITLE;
+  }
+  const { response, text } = await requestText(
+    'keenable',
+    resolveEndpoint(
+      options.settings.baseURL,
+      KEENABLE_DEFAULT_BASE,
+      apiKey ? '/v1/fetch' : '/v1/fetch/public',
+    ),
+    { method: 'POST', headers, body: JSON.stringify({ urls: [target.toString()] }) },
+    timeoutOrCancel(timeoutMs, options.signal),
+    timeoutMs,
+    [...apiKeySecrets, options.settings.baseURL],
+    resolveExplicitProxy(options.settings.proxy),
+  );
+
+  if (!response.ok) {
+    const detail = redactSecrets(text.trim(), [...apiKeySecrets, options.settings.baseURL]);
+    const message = `keenable returned ${response.status} ${response.statusText}.${detail ? ` ${detail}` : ''}`;
+    if (response.status >= 500) {
+      throw new Error(message);
+    }
+    if (response.status === 402 || isQuotaFailureMessage(detail)) {
+      throw new ApiKeyFailureError(
+        `keenable is out of credits (HTTP ${response.status}).${detail ? ` ${detail}` : ''} Buy credits at https://app.keenable.ai/console, wait for the monthly reset, or fetch with another engine.`,
+      );
+    }
+    if (response.status === 401 || response.status === 403 || response.status === 429) {
+      throw new ApiKeyFailureError(
+        response.status === 429
+          ? message
+          : `keenable rejected the API key (${response.status}). Fix it: searchfuse config set keenable.apiKey <key>${detail ? ` (${detail})` : ''}`,
+      );
+    }
+    throw new Error(message);
+  }
+
+  const data = JSON.parse(text) as KeenableFetchResponse;
+  const entry = asArray<KeenableFetchEntry>(data.results)[0];
+  if (!entry) {
+    throw new Error('keenable returned no page for the requested URL.');
+  }
+
+  // 单页失败是结果不是错误：把该页的状态码原样带出，正文为空。
+  if (entry.error) {
+    return {
+      url: entry.url ?? target.toString(),
+      statusCode: typeof entry.error.status === 'number' ? entry.error.status : 502,
+      kind: 'text',
+      content: '',
+      truncated: false,
+    };
+  }
+
+  const content = entry.content ?? '';
+  return {
+    url: entry.url ?? target.toString(),
+    statusCode: 200,
+    // Keenable 返回 markdown，不是原始 HTML。
+    kind: 'text',
+    content,
+    truncated: entry.truncated === true,
+  };
+}
+
 export const keenableProvider: SearchEngine = {
   name: 'keenable',
-  roles: ['search'],
+  roles: ['search', 'fetch'],
   requirement:
     'nothing: search works keyless (1,000 requests/hour per IP, no signup). A free key lifts the hourly cap (100,000 requests/month)',
+  fetchRequirement:
+    'nothing: page fetch works keyless (per-IP rate limit, no signup). A free key lifts the cap and reads sites that refuse anonymous fetches',
   // 免密钥搜索什么都不需要，所以它永远可用。密钥只会改变
   // 这次调用打到哪个端点。
   isAvailable: () => true,
   execute: executeKeenableSearch,
+  fetch: keenableFetch,
 };

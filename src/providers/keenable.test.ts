@@ -41,7 +41,7 @@ describe('keenable provider', () => {
   it('is a search engine that needs no setup', () => {
     const engine = resolveEngine('keenable');
     expect(engine.name).toBe('keenable');
-    expect(engine.roles).toEqual(['search']);
+    expect(engine.roles).toEqual(['search', 'fetch']);
     expect(engine.isAvailable({}, {}, 'search')).toBe(true);
     expect(engine.execute).toBeTypeOf('function');
   });
@@ -175,5 +175,148 @@ describe('keenable provider', () => {
     const error = await search({ apiKey: 'keen_ok' }).catch((caught: unknown) => caught);
     expect(isApiKeyFailure(error)).toBe(false);
     expect((error as Error).message).toMatch(/keenable returned 500/);
+  });
+});
+
+describe('keenable 抓页', () => {
+  const page = 'https://example.com/article';
+  const engine = resolveEngine('keenable');
+
+  /** 抓一页的常用参数；允许覆盖任意字段。 */
+  function options(overrides: Record<string, unknown> = {}) {
+    return { settings: {}, timeoutMs: 30_000, ...overrides };
+  }
+
+  /** 造型化抓页响应：一条结果，content 是 markdown。 */
+  function fetchBody(entry: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+    return { results: [entry], ...extra };
+  }
+
+  it('声明 fetch 角色并暴露 fetch 实现', () => {
+    expect(engine.roles).toEqual(['search', 'fetch']);
+    expect(engine.fetch).toBeTypeOf('function');
+    expect(engine.fetchRequirement).toMatch(/keyless|key/i);
+  });
+
+  it('无 key 时走 /v1/fetch/public，带上应用标识头', async () => {
+    const calls = mockFetchJson(fetchBody({ url: page, content: '正文', truncated: false }));
+
+    await engine.fetch!(page, options());
+
+    expect(calls[0].url).toBe('https://api.keenable.ai/v1/fetch/public');
+    expect(calls[0].init.method).toBe('POST');
+    const headers = calls[0].init.headers as Record<string, string>;
+    expect(headers['x-keenable-title']).toBe('modsearch');
+    expect(headers['x-api-key']).toBeUndefined();
+    expect(JSON.parse(calls[0].init.body as string).urls).toEqual([page]);
+  });
+
+  it('有 key 时走 /v1/fetch，只发第一把 key', async () => {
+    const calls = mockFetchJson(fetchBody({ url: page, content: '正文', truncated: false }));
+
+    await engine.fetch!(page, options({ settings: { apiKey: 'keen_one, keen_two' } }));
+
+    expect(calls[0].url).toBe('https://api.keenable.ai/v1/fetch');
+    const headers = calls[0].init.headers as Record<string, string>;
+    expect(headers['x-api-key']).toBe('keen_one');
+    expect(headers['x-keenable-title']).toBeUndefined();
+  });
+
+  it('200 时把 markdown 正文映射成 text 结果，保留最终 URL 与截断标记', async () => {
+    mockFetchJson(
+      fetchBody(
+        { url: 'https://example.com/final', content: '# 标题\n\n正文内容', truncated: true },
+        { total_chars: 90 },
+      ),
+    );
+
+    const out = await engine.fetch!(page, options());
+
+    expect(out.statusCode).toBe(200);
+    // Keenable 返回 markdown，不是原始 HTML。
+    expect(out.kind).toBe('text');
+    expect(out.content).toContain('正文内容');
+    expect(out.url).toBe('https://example.com/final');
+    expect(out.truncated).toBe(true);
+  });
+
+  it('逐页失败不是整次失败：结果条目里的 error 映射成非 2xx 结果', async () => {
+    mockFetchJson(fetchBody({ url: page, error: { status: 404, code: 'page_not_found' } }));
+
+    const out = await engine.fetch!(page, options());
+
+    // 宿主语义：非 2xx 是结果不是错误。
+    expect(out.statusCode).toBe(404);
+    expect(out.content).toBe('');
+    expect(out.url).toBe(page);
+  });
+
+  it('402 配额不足抛 ApiKeyFailureError，让多密钥轮询换 key', async () => {
+    mockFetchJson({}, { status: 402, text: '{"error":"insufficient_credits"}' });
+
+    const error = await engine
+      .fetch!(page, options({ settings: { apiKey: 'keen_ok' } }))
+      .catch((caught: unknown) => caught);
+
+    expect(isApiKeyFailure(error)).toBe(true);
+    expect((error as Error).message).toMatch(/credits|quota|payment/i);
+  });
+
+  it('429 限流在带 key 时同样抛 ApiKeyFailureError', async () => {
+    mockFetchJson({}, { status: 429, text: '{"error":"fetch_rate_limited"}' });
+
+    const error = await engine
+      .fetch!(page, options({ settings: { apiKey: 'keen_ok' } }))
+      .catch((caught: unknown) => caught);
+
+    expect(isApiKeyFailure(error)).toBe(true);
+  });
+
+  it('5xx 是普通错误，不伪装成密钥问题', async () => {
+    mockFetchJson({}, { status: 500, text: '{"error":"fetcher_unavailable"}' });
+
+    const error = await engine.fetch!(page, options()).catch((caught: unknown) => caught);
+
+    expect(isApiKeyFailure(error)).toBe(false);
+    expect((error as Error).message).toMatch(/keenable returned 500/);
+  });
+
+  it('私有网段且未放行时不发请求，直接抛错', async () => {
+    const calls = mockFetchJson(fetchBody({ url: page, content: 'never sent', truncated: false }));
+
+    const error = await engine
+      .fetch!('http://10.0.0.5/internal', options({ allowPrivateNetwork: false }))
+      .catch((caught: unknown) => caught);
+
+    // Keenable 自己也会拒私有地址，但我们连发都不发，免得泄露内网地址。
+    expect(calls).toHaveLength(0);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/private|私有|reserved/i);
+  });
+
+  it('放行后私有网段才真的发请求', async () => {
+    const calls = mockFetchJson(fetchBody({ url: page, content: 'sent', truncated: false }));
+
+    await engine.fetch!('http://10.0.0.5/internal', options({ allowPrivateNetwork: true }));
+
+    expect(calls).toHaveLength(1);
+  });
+
+  it('响应 options.signal 的取消', async () => {
+    vi.stubGlobal(
+      'fetch',
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () =>
+            reject(new DOMException('The operation was aborted.', 'AbortError')),
+          );
+        }),
+    );
+
+    const controller = new AbortController();
+    const pending = engine.fetch!(page, options({ signal: controller.signal }));
+    controller.abort();
+
+    await expect(pending).rejects.toThrow(/keenable timed out/);
   });
 });

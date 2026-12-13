@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runSearch } from '../search.ts';
 import { BARE_ENV } from '../testing/helpers.ts';
+import { isApiKeyFailure } from '../util/apiKeys.ts';
 import { executeFirecrawl } from './firecrawl.ts';
 import { resolveEngine } from './index.ts';
 
@@ -44,7 +45,7 @@ describe('firecrawl provider registration', () => {
   it('resolves by name and serves search', () => {
     const engine = resolveEngine('firecrawl');
     expect(engine.name).toBe('firecrawl');
-    expect(engine.roles).toEqual(['search']);
+    expect(engine.roles).toEqual(['search', 'fetch']);
     expect(engine.execute).toBeTypeOf('function');
     expect(engine.buildInvocation).toBeUndefined();
     expect(engine.isAvailable({}, {}, 'search')).toBe(true);
@@ -294,5 +295,110 @@ describe('timeout clamping', () => {
     });
     const sent = JSON.parse(calls[0].init.body as string);
     expect(sent.timeout).toBe(1000);
+  });
+});
+
+describe('firecrawl 抓页', () => {
+  const page = 'https://example.com/article';
+  const engine = resolveEngine('firecrawl');
+
+  /** 抓一页的常用参数；允许覆盖任意字段。 */
+  function options(overrides: Record<string, unknown> = {}) {
+    return { settings: {}, timeoutMs: 30_000, ...overrides };
+  }
+
+  it('声明 fetch 角色并暴露 fetch 实现', () => {
+    expect(engine.roles).toEqual(['search', 'fetch']);
+    expect(engine.fetch).toBeTypeOf('function');
+    expect(engine.fetchRequirement).toMatch(/keyless|key/i);
+  });
+
+  it('200 时把云端 markdown 映射成 text 结果', async () => {
+    const calls = mockFetchJson({
+      success: true,
+      data: {
+        markdown: '# 标题\n\n正文内容',
+        metadata: { statusCode: 200, sourceURL: 'https://example.com/final' },
+      },
+    });
+
+    const out = await engine.fetch!(page, options());
+
+    expect(calls[0].url).toBe('https://api.firecrawl.dev/v2/scrape');
+    expect(calls[0].init.method).toBe('POST');
+    expect(JSON.parse(calls[0].init.body as string).url).toBe(page);
+    expect(out.statusCode).toBe(200);
+    // Firecrawl 抓回来的是 markdown，不是原始 HTML。
+    expect(out.kind).toBe('text');
+    expect(out.content).toContain('正文内容');
+    expect(out.url).toBe('https://example.com/final');
+    expect(out.truncated).toBe(false);
+  });
+
+  it('402 配额耗尽抛 ApiKeyFailureError，让多密钥轮询换 key', async () => {
+    mockFetchJson({}, { ok: false, status: 402, text: 'insufficient credits' });
+
+    const error = await engine.fetch!(page, options()).catch((caught: unknown) => caught);
+
+    expect(isApiKeyFailure(error)).toBe(true);
+    expect((error as Error).message).toMatch(/credits|quota|payment/i);
+  });
+
+  it('429 限流在带 key 时同样抛 ApiKeyFailureError', async () => {
+    mockFetchJson({}, { ok: false, status: 429, text: 'rate limited' });
+
+    const error = await engine
+      .fetch!(page, options({ settings: { apiKey: 'fc-test' } }))
+      .catch((caught: unknown) => caught);
+
+    expect(isApiKeyFailure(error)).toBe(true);
+  });
+
+  it('5xx 是普通错误，不伪装成密钥问题', async () => {
+    mockFetchJson({}, { ok: false, status: 503, text: 'upstream down' });
+
+    const error = await engine.fetch!(page, options()).catch((caught: unknown) => caught);
+
+    expect(isApiKeyFailure(error)).toBe(false);
+    expect((error as Error).message).toMatch(/firecrawl returned 503/);
+  });
+
+  it('私有网段且未放行时不发请求，直接抛错', async () => {
+    const calls = mockFetchJson({ success: true, data: { markdown: 'never sent' } });
+
+    const error = await engine
+      .fetch!('http://127.0.0.1:8080/internal', options({ allowPrivateNetwork: false }))
+      .catch((caught: unknown) => caught);
+
+    // 云端爬虫够不到内网，发出去既无意义又泄露内网地址。
+    expect(calls).toHaveLength(0);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/private|私有|reserved/i);
+  });
+
+  it('放行后私有网段才真的发请求', async () => {
+    const calls = mockFetchJson({ success: true, data: { markdown: 'sent' } });
+
+    await engine.fetch!('http://127.0.0.1:8080/internal', options({ allowPrivateNetwork: true }));
+
+    expect(calls).toHaveLength(1);
+  });
+
+  it('响应 options.signal 的取消', async () => {
+    vi.stubGlobal(
+      'fetch',
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () =>
+            reject(new DOMException('The operation was aborted.', 'AbortError')),
+          );
+        }),
+    );
+
+    const controller = new AbortController();
+    const pending = engine.fetch!(page, options({ signal: controller.signal }));
+    controller.abort();
+
+    await expect(pending).rejects.toThrow(/firecrawl timed out/);
   });
 });
