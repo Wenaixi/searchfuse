@@ -288,37 +288,39 @@ describe('dsh plugin bundle', () => {
     expect(patch).toContain("name: '@wenaixi/searchfuse'");
     expect(patch).toContain('searchProvider: modsearch');
 
-    // engines.dsh 的上界必须是「0.3.0 正式版之前停住」，而不是把上界钉在
-    // 某个具体预发布上。曾经写成 `<=0.2.3-alpha.4`（正好等于当时版本）与
-    // `<0.3.0-0`：前者在宿主发 alpha.5 时静默跳过插件；后者在 semver 里把
-    // `0.3.0-alpha.1` 判成不兼容（预发布比较中 `0.3.0-0` < `0.3.0-alpha.1`），
-    // 于是刚升级到 0.3.0-alpha.1 的宿主一个插件都装不上。`<0.3.0` 放行整条
-    // 0.3.0 预发布线、在正式版前停住，是唯一既精确又不会漏掉下一个 alpha 的写法。
+    // engines.dsh 的上界必须是精确的「最高只支持到 0.3.0-rc.1」，不能是放行
+    // 整条预发布线的宽松写法。曾经写过三种错法：`<=0.2.3-alpha.4`（正好等于
+    // 当时版本）在宿主发 alpha.5 时静默跳过插件；`<0.3.0-0` 在 semver 里把
+    // `0.3.0-alpha.1` 判成不兼容；裸 `0.3.0-rc.1` 只认那一个点，连 alpha.1 都
+    // 拒掉。而宽松的 `<0.3.0` 会连 rc.2 一起放行，等于对未来任何 rc 无限表态。
+    // `<=0.3.0-rc.1` 是闭区间：alpha 与 rc.1 放行、rc.2 起停住，实测如此。
     const range = (pkg as { engines?: { dsh?: string } }).engines?.dsh ?? '';
-    expect(range.startsWith('>=0.2.2-rc.1')).toBe(true);
-    expect(range.endsWith('<0.3.0')).toBe(true);
-    // 任何形如 `<=0.2.3-alpha.N` 的闭区间上界、或 `<0.3.0-0` 这种预发布上界，
-    // 都算回归。
+    expect(range).toMatch(/^>=0\.2\.2-rc\.1\s+<=0\.3\.0-rc\.1$/);
+    // 三种回归写法都要拦住：等于当时版本的闭区间、预发布上界、以及没有任何
+    // 比较符的裸版本号（后者不是一个合法区间，只认那一个点）。
     expect(range).not.toMatch(/<=?0\.2\.3-alpha/);
     expect(range).not.toMatch(/<0\.3\.0-0/);
+    expect(range).not.toMatch(/<0\.3\.0(?!-)/);
   });
 
-  it('accepts 0.3.0-alpha.1 and stops before 0.3.0 stable', () => {
-    // 这条是会失败的断言，不只是读字符串：拿宿主真正用的判定函数问区间。
-    // 上界写回 `<0.3.0-0` 时，第一条立即变红，这正是 restore-old-behavior
-    // 检验要看到的那一幕。
+  it('accepts 0.3.0-rc.1 as the top supported version and rejects rc.2 and later', () => {
+    // 这条不是读字符串，而是拿真实 semver 判定（与宿主同源、带 includePrerelease）。
+    // 上界写回宽松的 `<0.3.0` 时，`0.3.0-rc.2` 那条断言会立即变红——这正是
+    // restore-old-behavior 检验要看到的那一幕。
     const pkg = JSON.parse(
       fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8'),
     ) as { engines?: { dsh?: string } };
     const range = pkg.engines?.dsh ?? '';
-    expect(satisfiesRange('0.3.0-alpha.1', range), `${range} 必须放行 0.3.0-alpha.1`).toBe(true);
-    // 同一预发布线的后续版本也要放行，否则宿主再发一个 alpha 又会静默跳过。
-    expect(satisfiesRange('0.3.0-alpha.2', range), `${range} 必须放行 0.3.0-alpha.2`).toBe(true);
-    // 正式版及之后的版本必须停住：0.3 是下一个破坏性窗口的起点。
-    expect(satisfiesRange('0.3.0', range), `${range} 必须拦住 0.3.0 正式版`).toBe(false);
-    expect(satisfiesRange('0.3.1', range), `${range} 必须拦住 0.3.1`).toBe(false);
-    // 下限仍然成立：0.2.2-rc.1 是本插件最早支持的版本。
-    expect(satisfiesRange('0.2.2-rc.1', range), `${range} 必须放行 0.2.2-rc.1`).toBe(true);
+    // 正向：下限与整条 0.3.0 预发布线都放行，最高到 rc.1。
+    for (const version of ['0.2.2-rc.1', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.1']) {
+      expect(satisfiesRange(version, range), `${range} 必须放行 ${version}`).toBe(true);
+    }
+    // 反向：rc.1 之后的一切都必须停住。rc.2 是最关键的一条——宽松写法会
+    // 错误接受它，而那正是精确上界要消灭的沉默放行。
+    for (const version of ['0.3.0-rc.2', '0.3.0', '0.3.1-alpha.1', '0.4.0-alpha.1']) {
+      expect(satisfiesRange(version, range), `${range} 必须拦住 ${version}`).toBe(false);
+    }
+    // 下限仍然成立：0.2.2-rc.1 是本插件最早支持的版本，0.2.1 必须拦住。
     expect(satisfiesRange('0.2.1', range), `${range} 必须拦住 0.2.1`).toBe(false);
   });
 
@@ -339,8 +341,10 @@ describe('dsh plugin bundle', () => {
       ['0.3.0-alpha.1', true],
       ['0.3.0-alpha.2', true],
       ['0.3.0-rc.1', true],
+      ['0.3.0-rc.2', false],
       ['0.3.0', false],
-      ['0.3.1', false],
+      ['0.3.1-alpha.1', false],
+      ['0.4.0-alpha.1', false],
     ];
     for (const [version, accepted] of verdicts) {
       const issue = boot.evaluatePluginCompatibility(manifest, {}, version);

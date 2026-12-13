@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 从这一版起重新记账。对应的旧 tag（v2.0.0 至 v5.10.14 共 55 个）于 2026-12-06
 从本地与 GitHub 一并删除，这些 tag 上没有任何 Release 挂载。
 
-## [Unreleased]
+## [0.3.0] - 2026-12-13
 
 ### Added
 
@@ -51,8 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **对齐 DSH `0.3.0-rc.1`**：宿主从 `0.3.0-alpha.1` 升到 `0.3.0-rc.1`，
   随包带入的 `@deepseek-ai/cordis` 由 `4.2.0-alpha.4` 改为正式版 `4.2.0`。
   本仓 devDependencies 的 `@deepseek-ai/cordis` 同步改为 `~4.2.0`。
-  `engines.dsh` 无需改动：`>=0.2.2-rc.1 <0.3.0` 在 rc.1 上判定为接受
-  （宿主用 `includePrerelease: true` 判，`<0.3.0` 放行整条 0.3.0 预发布线）。
+- **`engines.dsh` 上界改为精确值 `<=0.3.0-rc.1`**：从宽松的 `<0.3.0` 改为
+  `>=0.2.2-rc.1 <=0.3.0-rc.1`。宽松写法在 `includePrerelease: true` 下放行 0.3.0
+  的整条预发布线（含未来的 rc.2、rc.3），等于对未来一切 rc 预先表态；精确上界
+  只认到当前这一版。宿主真实判定函数实测：`0.2.2-rc.1`、`0.2.3-alpha.4`、
+  `0.3.0-alpha.1`、`0.3.0-rc.1` 接受；`0.3.0-rc.2`、`0.3.0`、`0.3.1-alpha.1`、
+  `0.4.0-alpha.1` 拒绝。**不要写成裸 `0.3.0-rc.1`**：那不是区间而是单点要求，
+  会把 `0.3.0-alpha.1` 一并拒掉。
 - **`ctx.web` 契约两个版本之间无差异**（读 rc.1 的 `dsh-web/lib/types/types.d.ts`
   与 `lib/index.js` 逐项核对）：`registerSearchProvider` / `registerFetchProvider`
   仍在，`WebSearchProvider` / `WebFetchProvider` 形状未变，
@@ -536,7 +541,9 @@ CLI 一并如此。
   `rootDir`（否则退出码 2、`dsh/index.js` 不生成，包装不上）；undici 8 对
   `http://` 目标改用标准代理转发而非 CONNECT 隧道，测试里的假代理两条路都要接。
 
-[Unreleased]: https://github.com/Wenaixi/searchfuse/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/Wenaixi/searchfuse/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Wenaixi/searchfuse/compare/v0.2.3...v0.3.0
+[0.2.3]: https://github.com/Wenaixi/searchfuse/compare/v0.2.2...v0.2.3
 [0.1.2]: https://github.com/Wenaixi/searchfuse/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Wenaixi/searchfuse/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Wenaixi/searchfuse/releases/tag/v0.1.0
