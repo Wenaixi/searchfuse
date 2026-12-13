@@ -1,8 +1,11 @@
 // 抓页链的契约测试。全部用桩引擎，不碰真实网络：注册表用 vi.mock 换掉，
 // 这样既能构造「只有 search 角色」的桩，也能精确断言哪个引擎的 fetch 被调过。
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadConfigFile, setConfigValue } from './config.ts';
 import { runFetchChain } from './fetchChain.ts';
+import { assertFetchTarget, isFetchTargetAllowed } from './fetchTarget.ts';
 import type { EngineFetchOutput, SearchEngine } from './providers/index.ts';
+import { cleanupTempDirs, tempConfigPath } from './testing/helpers.ts';
 import { ApiKeyFailureError } from './util/apiKeys.ts';
 
 /**
@@ -201,5 +204,68 @@ describe('runFetchChain 的引擎筛选', () => {
     ).rejects.toThrow(/取消/);
 
     expect(stub.calls).toEqual([]);
+  });
+});
+
+describe('allowPrivateNetwork 的端到端行为', () => {
+  afterEach(() => cleanupTempDirs());
+
+  // 这条测试要走真实的配置写入与读取，而不是手搓一个对象喂进去：
+  // 「设置能存进去」和「设置真的改变了抓页行为」是两件事，前者绿了后者
+  // 照样可能静默失效（这正是这个开关曾经的病）。
+  it('setConfigValue 写入 true 后，传给引擎的开关为 true，内网目标被放行', async () => {
+    const seen: Array<boolean | undefined> = [];
+    registerStub('native', {
+      fetch: async (_url, options) => {
+        seen.push(options.allowPrivateNetwork);
+        return page('内网页面');
+      },
+    });
+
+    const p = tempConfigPath();
+    setConfigValue('allowPrivateNetwork', 'true', p);
+
+    await runFetchChain(loadConfigFile(p), {}, 'http://192.168.1.1/', {});
+
+    expect(seen).toEqual([true]);
+    // 用链上实际传出的那个值判定，确认它不是「写进配置」而已。
+    const policy = { allowPrivateNetwork: seen[0] === true };
+    expect(isFetchTargetAllowed('http://192.168.1.1/', policy)).toBe(true);
+  });
+
+  it('默认（未设置）时传给引擎的开关为 false，内网目标被 fetchTarget 拒掉', async () => {
+    const seen: Array<boolean | undefined> = [];
+    registerStub('native', {
+      fetch: async (_url, options) => {
+        seen.push(options.allowPrivateNetwork);
+        return page('不该成功');
+      },
+    });
+
+    const p = tempConfigPath();
+    await runFetchChain(loadConfigFile(p), {}, 'http://192.168.1.1/', {});
+
+    expect(seen).toEqual([false]);
+    expect(() =>
+      assertFetchTarget('http://192.168.1.1/', { allowPrivateNetwork: seen[0] === true }),
+    ).toThrow(/allowPrivateNetwork/);
+  });
+
+  it('显式设为 false 与默认一致，也拒内网目标', async () => {
+    const seen: Array<boolean | undefined> = [];
+    registerStub('native', {
+      fetch: async (_url, options) => {
+        seen.push(options.allowPrivateNetwork);
+        return page('不该成功');
+      },
+    });
+
+    const p = tempConfigPath();
+    setConfigValue('allowPrivateNetwork', 'false', p);
+
+    await runFetchChain(loadConfigFile(p), {}, 'http://192.168.1.1/', {});
+
+    expect(seen).toEqual([false]);
+    expect(isFetchTargetAllowed('http://192.168.1.1/', { allowPrivateNetwork: seen[0] === true })).toBe(false);
   });
 });

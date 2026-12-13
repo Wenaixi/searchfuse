@@ -388,15 +388,28 @@ describe('config file', () => {
     expect(() => setConfigValue('cooldown', 'maybe', p)).toThrow('Use on or off');
   });
 
-  it('refuses to set allowPrivateNetwork now that page fetch is gone', () => {
-    // 抓页移除后这个开关没有任何消费者（`allowsPrivateNetwork` 只有测试在调）。
-    // 继续接受它就是骗用户：配置里写着 true、config show 回显，行为却不变。
+  it('sets and reads the allowPrivateNetwork switch, off by default, rejecting other values', () => {
+    // 抓页恢复后这个开关重新有了消费者：`fetchChain` 把它传进 `TargetPolicy`，
+    // 内网与保留地址段的放行由它决定。默认关闭。
     const p = tempConfigPath();
-    expect(() => setConfigValue('allowPrivateNetwork', 'true', p)).toThrow(
-      /no longer settable/,
-    );
-    // 读取路径仍然容忍老文件里的值——老配置不该因为含这个键就报错。
     expect(allowsPrivateNetwork(loadConfigFile(p))).toBe(false);
+    setConfigValue('allowPrivateNetwork', 'true', p);
+    expect(loadConfigFile(p).allowPrivateNetwork).toBe(true);
+    expect(allowsPrivateNetwork(loadConfigFile(p))).toBe(true);
+    setConfigValue('allowPrivateNetwork', 'false', p);
+    expect(loadConfigFile(p).allowPrivateNetwork).toBe(false);
+    expect(allowsPrivateNetwork(loadConfigFile(p))).toBe(false);
+    // 大小写与空白容忍，与 on/off 一样。
+    setConfigValue('allowPrivateNetwork', ' ON ', p);
+    expect(allowsPrivateNetwork(loadConfigFile(p))).toBe(true);
+    setConfigValue('allowPrivateNetwork', 'Off', p);
+    expect(allowsPrivateNetwork(loadConfigFile(p))).toBe(false);
+    // 其它值一律拒收，并点名接受的写法。
+    for (const bad of ['yes', '1', 'maybe', '']) {
+      expect(() => setConfigValue('allowPrivateNetwork', bad, p)).toThrow(
+        /Use true\/false\/on\/off/,
+      );
+    }
   });
 
   it('stores an engine enabled override as a boolean and rejects other values', () => {

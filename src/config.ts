@@ -922,13 +922,20 @@ export function setConfigValue(
     }
     config.cooldown = normalized;
   } else if (parts.length === 1 && parts[0] === 'allowPrivateNetwork') {
-    // 抓页能力移除后，这个开关没有任何消费者：`allowsPrivateNetwork()`
-    // 只有测试在调，providers 里零读取。**继续接受它就是骗用户**——配置会
-    // 显示 `true (file)`、`config show` 会回显，而搜索行为逐字节不变。
-    // 显式拒绝，并说清原因。
-    throw new Error(
-      'allowPrivateNetwork is no longer settable: page fetch was removed, and with it the reserved-address filter it guarded.',
-    );
+    // 抓页恢复后这个开关重新有了消费者：`fetchChain` 把它转成 `TargetPolicy`
+    // 的 allowPrivateNetwork，决定内网与保留地址段是否放行。默认关闭。
+    // 与 cooldown 一样：大小写与空白容忍，布尔与 on/off 两种写法等价。
+    const normalized = value.trim().toLowerCase();
+    const parsed =
+      normalized === 'true' || normalized === 'on'
+        ? true
+        : normalized === 'false' || normalized === 'off'
+          ? false
+          : undefined;
+    if (parsed === undefined) {
+      throw new Error(`Invalid allowPrivateNetwork value: ${value}. Use true/false/on/off.`);
+    }
+    config.allowPrivateNetwork = parsed;
   } else if (parts[0] === 'hosts') {
     // `hosts.<name>.enabled` 是宿主开关。名字必须是我们认识的那几个，
     // 否则用户以为自己关掉了某个宿主，实际什么也没发生。
