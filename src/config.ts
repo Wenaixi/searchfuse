@@ -1266,6 +1266,10 @@ export function renderEffectiveConfig(
   const out: Record<string, unknown> = {};
   out.engine = config.engine ? tag(config.engine, 'file') : '(unset: automatic)';
   out.cooldown = config.cooldown ? tag(config.cooldown, 'file') : 'on (default)';
+  // 这个开关可以改了（抓页恢复后它是 TargetPolicy 的唯一来源），所以必须回显：
+  // 设了却看不到，用户会以为没生效。
+  out.allowPrivateNetwork =
+    config.allowPrivateNetwork === true ? tag('on', 'file') : 'off (default)';
 
   const engines: Record<string, Record<string, string>> = {};
   const notes: string[] = [];

@@ -459,11 +459,14 @@ describe('config file', () => {
     expect(loadConfigFile(p).allowPrivateNetwork).toBe(true);
   });
 
-  it('stops advertising allowPrivateNetwork in the effective config view', () => {
-    // 它已经不起作用，继续回显会让用户以为设置生效了。
-    expect(JSON.parse(renderEffectiveConfig({ allowPrivateNetwork: true }, {}))).not.toHaveProperty(
-      'allowPrivateNetwork',
-    );
+  it('advertises allowPrivateNetwork in the effective config view, now that it works again', () => {
+    // 抓页恢复后这个开关是 TargetPolicy 的唯一来源，所以必须回显——
+    // 设了却不显示，用户会以为没生效。旧行为（刻意不回显）守的是
+    // 「抓页已移除」那个已经不存在的世界。
+    const on = JSON.parse(renderEffectiveConfig({ allowPrivateNetwork: true }, {}));
+    expect(on.allowPrivateNetwork).toBe('on (file)');
+    const off = JSON.parse(renderEffectiveConfig({}, {}));
+    expect(off.allowPrivateNetwork).toBe('off (default)');
   });
 
   it('lets env vars override the file', () => {
