@@ -203,6 +203,21 @@ describe('pollUntilHealthy：轮询与取消', () => {
     expect(Date.now() - startedAt).toBeLessThan(45);
   });
 
+  it('deadlineMs 为 0 时恰好探测一次，不返回零探测的 false', async () => {
+    // claude 侧把等待交给宿主的 process.run({timeoutMs})，返回时预算已用光，
+    // 所以它传 deadlineMs: 0 —— 语义是「先探这最后一次再收手」。
+    //
+    // 这条契约不能只靠注释：若将来有人把循环改成「先判 deadline 再探」，
+    // claude 会静默退化成零探测，健康检查永远不被执行、服务明明活着也判失败。
+    const healthy = countingHealth(() => true);
+    expect(await pollUntilHealthy(healthy.health, { deadlineMs: 0 })).toBe(true);
+    expect(healthy.count()).toBe(1);
+
+    const unhealthy = countingHealth(() => false);
+    expect(await pollUntilHealthy(unhealthy.health, { deadlineMs: 0 })).toBe(false);
+    expect(unhealthy.count()).toBe(1);
+  });
+
   it('始终不健康：到 deadlineMs 返回 false，而不是等到天荒地老', async () => {
     const probe = countingHealth(() => false);
     const startedAt = Date.now();

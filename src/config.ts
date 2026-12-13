@@ -547,8 +547,9 @@ export function migrateLegacyConfig(raw: ModsearchConfig & LegacyConfig): Modsea
   // 的事实来源（`config-schema.ts`），dsh 侧也读同一份。已经搬过的键在这里
   // 是空操作（上面那些 if 已赋值），没搬过的会被捞回来。
   //
-  // 注意 `allowPrivateNetwork` 等已失效的键也在清单里——搬它们是为了
-  // **兼容老文件**：不该因为文件里有这个键就报未知字段。
+  // 注意 `allowPrivateNetwork` 也在清单里。它一度是「已失效的键」（抓页能力
+  // 移除后无人读），但抓页恢复后它又是 `TargetPolicy` 的唯一来源了。搬它既是
+  // 兼容老文件，也是让这个开关真的能落盘。
   for (const key of KNOWN_TOP_LEVEL_KEYS) {
     if (raw[key] !== undefined && (config as Record<string, unknown>)[key] === undefined) {
       (config as Record<string, unknown>)[key] = raw[key];
