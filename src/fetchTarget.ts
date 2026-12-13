@@ -165,16 +165,6 @@ export function assertFetchTarget(input: string, policy: TargetPolicy): URL {
   return parsed;
 }
 
-/** 只判定不告惩，供测试与预检用。同样不发 DNS 查询。 */
-export function isFetchTargetAllowed(input: string, policy: TargetPolicy): boolean {
-  try {
-    assertFetchTarget(input, policy);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * 本地引擎的 DNS 解析预检：主机名先解析，再把每个解析结果都判一遍。
  *

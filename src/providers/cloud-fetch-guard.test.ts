@@ -1,7 +1,7 @@
 // 云端抓页门禁薄壳的行为测试。这里只测门禁本身：真实请求的语义由
 // firecrawl.test.ts 与 keenable.test.ts 覆盖，不在这里重复。
 import { describe, expect, it } from 'vitest';
-import { assertCloudFetchTarget, isPrivateAddress, normalizeFetchUrl } from './cloud-fetch-guard.ts';
+import { assertCloudFetchTarget, assertCloudTarget, isPrivateAddress } from './cloud-fetch-guard.ts';
 
 describe('云端抓页门禁', () => {
   // 凭据检查必须下沉到 assertCloudFetchTarget 自己，不能靠调用方先走
@@ -23,9 +23,48 @@ describe('云端抓页门禁', () => {
     expect(() => assertCloudFetchTarget(new URL('https://example.com/'), false)).not.toThrow();
   });
 
-  it('normalizeFetchUrl 拒绝内嵌凭据并返回解析后的 URL', () => {
-    expect(() => normalizeFetchUrl('https://u:p@example.com/')).toThrow(/credentials|凭据/i);
-    expect(normalizeFetchUrl('https://example.com/').hostname).toBe('example.com');
+  it('拒绝内嵌凭据并返回解析后的 URL', () => {
+    expect(() => assertCloudTarget('https://u:p@example.com/', { allowPrivateNetwork: true })).toThrow(
+      /credentials|凭据/i,
+    );
+    expect(assertCloudTarget('https://example.com/', { allowPrivateNetwork: true }).hostname).toBe(
+      'example.com',
+    );
+  });
+});
+
+// assertCloudTarget 是云端目标的唯一入口：一次调用要同时做完协议、凭据、
+// 私有网段三判。下面这几条都在「只调一次」的前提下断言，任何一条绿不了，
+// 就说明还留着必须配合两步舞才能拦住目标的 fail-open 路径。
+describe('assertCloudTarget 单次调用即三判齐备', () => {
+  it('私有目标在未放行时单次调用即被拒', () => {
+    expect(() => assertCloudTarget('http://192.168.1.1/', { allowPrivateNetwork: false })).toThrow(
+      /private|私有|reserved|保留/i,
+    );
+  });
+
+  it('URL 内嵌凭据单次调用即被拒', () => {
+    expect(() =>
+      assertCloudTarget('https://u:p@example.com/', { allowPrivateNetwork: false }),
+    ).toThrow(/credentials|凭据/i);
+  });
+
+  it('放行私有网段时私有目标不抛', () => {
+    expect(() =>
+      assertCloudTarget('http://192.168.1.1/', { allowPrivateNetwork: true }),
+    ).not.toThrow();
+  });
+
+  it('协议白名单单次调用即生效（用 hostname 非空的非 http 协议）', () => {
+    expect(() =>
+      assertCloudTarget('ftp://example.com/', { allowPrivateNetwork: true }),
+    ).toThrow(/http|protocol|协议/i);
+  });
+
+  it('公网目标单次调用即通过并返回解析后的 URL', () => {
+    expect(assertCloudTarget('https://example.com/', { allowPrivateNetwork: false }).hostname).toBe(
+      'example.com',
+    );
   });
 });
 

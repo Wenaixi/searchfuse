@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfigFile, setConfigValue } from './config.ts';
 import { runFetchChain } from './fetchChain.ts';
-import { assertFetchTarget, isFetchTargetAllowed } from './fetchTarget.ts';
+import { assertFetchTarget } from './fetchTarget.ts';
 import type { EngineFetchOutput, SearchEngine } from './providers/index.ts';
 import { cleanupTempDirs, tempConfigPath } from './testing/helpers.ts';
 import { ApiKeyFailureError } from './util/apiKeys.ts';
@@ -230,7 +230,7 @@ describe('allowPrivateNetwork 的端到端行为', () => {
     expect(seen).toEqual([true]);
     // 用链上实际传出的那个值判定，确认它不是「写进配置」而已。
     const policy = { allowPrivateNetwork: seen[0] === true };
-    expect(isFetchTargetAllowed('http://192.168.1.1/', policy)).toBe(true);
+    expect(() => assertFetchTarget('http://192.168.1.1/', policy)).not.toThrow();
   });
 
   it('默认（未设置）时传给引擎的开关为 false，内网目标被 fetchTarget 拒掉', async () => {
@@ -266,6 +266,8 @@ describe('allowPrivateNetwork 的端到端行为', () => {
     await runFetchChain(loadConfigFile(p), {}, 'http://192.168.1.1/', {});
 
     expect(seen).toEqual([false]);
-    expect(isFetchTargetAllowed('http://192.168.1.1/', { allowPrivateNetwork: seen[0] === true })).toBe(false);
+    expect(() =>
+      assertFetchTarget('http://192.168.1.1/', { allowPrivateNetwork: seen[0] === true }),
+    ).toThrow(/allowPrivateNetwork/);
   });
 });

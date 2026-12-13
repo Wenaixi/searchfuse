@@ -10,7 +10,7 @@ import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
-import { assertCloudFetchTarget, normalizeFetchUrl } from './cloud-fetch-guard.ts';
+import { assertCloudTarget } from './cloud-fetch-guard.ts';
 import { resolveEndpoint } from './endpoint.ts';
 import type {
   EngineFetchOptions,
@@ -178,9 +178,9 @@ async function keenableFetch(
   url: string,
   options: EngineFetchOptions,
 ): Promise<EngineFetchOutput> {
-  const target = normalizeFetchUrl(url);
-  // 云端爬虫够不到内网，发出去既无意义又泄露内网地址，所以在发请求之前就挡住。
-  assertCloudFetchTarget(target, options.allowPrivateNetwork === true);
+  // 云端爬虫够不到内网，发出去既无意义又泄露内网地址；带凭据的 URL 等于把
+  // 密码送给第三方。协议、凭据、私有网段三判都在这一次调用里做完。
+  const target = assertCloudTarget(url, { allowPrivateNetwork: options.allowPrivateNetwork === true });
 
   const timeoutMs = options.timeoutMs ?? 30_000;
   const apiKeys = splitApiKeys(options.settings.apiKey);
