@@ -48,6 +48,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **多密钥轮询顺序下沉**：`src/search.ts` 的 key 轮询顺序构造抽到
   `src/util/keyRotation.ts` 的 `keyRunsFor(apiKeys, isCooling)`，
   未冷却的 key 排在前面、已冷却的挪到后面，两组各自保持原 keyIndex 顺序。
+- **对齐 DSH `0.3.0-rc.1`**：宿主从 `0.3.0-alpha.1` 升到 `0.3.0-rc.1`，
+  随包带入的 `@deepseek-ai/cordis` 由 `4.2.0-alpha.4` 改为正式版 `4.2.0`。
+  本仓 devDependencies 的 `@deepseek-ai/cordis` 同步改为 `~4.2.0`。
+  `engines.dsh` 无需改动：`>=0.2.2-rc.1 <0.3.0` 在 rc.1 上判定为接受
+  （宿主用 `includePrerelease: true` 判，`<0.3.0` 放行整条 0.3.0 预发布线）。
+- **`ctx.web` 契约两个版本之间无差异**（读 rc.1 的 `dsh-web/lib/types/types.d.ts`
+  与 `lib/index.js` 逐项核对）：`registerSearchProvider` / `registerFetchProvider`
+  仍在，`WebSearchProvider` / `WebFetchProvider` 形状未变，
+  `WebFetchResult`（`url` / `statusCode` / `body` / `truncated`）未变，
+  `web/providers-changed` 事件与 `listProviders()` 返回值（`{ search, fetch }`）未变。
+  本仓的 `src/providers/web-fetch-provider.ts` 与 `dsh/index.ts` 无需改适配。
 
 ### Removed
 
