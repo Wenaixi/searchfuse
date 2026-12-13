@@ -273,6 +273,13 @@ describe('Claude Code mod 的常驻安装', () => {
     return dir;
   }
 
+  /** 带 serveLink.ts 的源目录：register.ts 静态 import 它，所以必须一起落地。 */
+  function fakeSourceWithServeLink(): string {
+    const dir = fakeSource();
+    fs.writeFileSync(path.join(dir, 'hooks', 'serveLink.ts'), 'export const SEARCH_TIMEOUT_MS = 240_000;\n', 'utf-8');
+    return dir;
+  }
+
   function fakeTarget(): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'searchfuse-dst-'));
     created.push(dir);
@@ -287,6 +294,36 @@ describe('Claude Code mod 的常驻安装', () => {
     expect(result.installed).toContain(path.join('hooks', 'register.ts'));
     const copied = fs.readFileSync(path.join(target, 'hooks', 'register.ts'), 'utf-8');
     expect(copied).toBe('export function register() {}\n');
+  });
+
+  it('serveLink.ts 与 register.ts 一起落地', () => {
+    // register.ts 用静态相对 import 引用 serveLink.ts。少了这个副本，
+    // claude 侧的 mod 加载会失败、钩子静默失效。
+    const source = fakeSourceWithServeLink();
+    const result = installClaudeSkill(source, fakeTarget());
+    expect(result.installed).toContain(path.join('hooks', 'serveLink.ts'));
+  });
+
+  it('两份 CLAUDE 落地清单必须一致，都含 serveLink.ts', () => {
+    // 复制用的清单在 src/hosts.ts，状态计算用的清单在 dsh/index.ts。它们是
+    // 两份手抄，靠下面这条断言同步。曾经 dsh 那份漏了 serveLink.ts，于是
+    // 缺文件时 missing 仍为空、卡片显示「已安装」而钩子加载失败。
+    const readList = (relative: string, constant: string): string[] => {
+      const text = fs.readFileSync(new URL(`../${relative}`, import.meta.url), 'utf-8');
+      const body = text.match(new RegExp(`const ${constant} = \\[([\\s\\S]*?)\\] as const`));
+      expect(body, `${relative} 里找不到 ${constant}`).not.toBeNull();
+      return (body as RegExpMatchArray)[1]!
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith("'") || line.startsWith('join(') || line.startsWith('path.join('))
+        .map((line) => line.replace(/^\s*path\./, ''))
+        .map((line) => line.replace(/,\s*$/, ''));
+    };
+
+    const fromHosts = readList('src/hosts.ts', 'CLAUDE_MOD_FILES');
+    const fromDsh = readList('dsh/index.ts', 'CLAUDE_MOD_FILES');
+    expect(fromDsh).toEqual(fromHosts);
+    expect(fromHosts.join('\n')).toContain('serveLink.ts');
   });
 
   it('第二次同步 content 相同，返回 changed=false（幂等）', () => {

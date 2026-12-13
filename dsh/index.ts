@@ -203,6 +203,11 @@ const CLAUDE_MOD_FILES = [
   join('.claude-plugin', 'plugin.json'),
   join('hooks', 'hooks.json'),
   join('hooks', 'register.ts'),
+  // register.ts 用静态相对 import 引用它。mod 沙箱禁止动态 import，所以三宿主
+  // 共用的服务定位逻辑只能作为同目录源码副本一起落地。少了这一项，卡片会报
+  // 「已安装」而 claude 侧的 import 加载失败——钩子静默失效，用户只看到
+  // 「装好了但搜索没变化」。
+  join('hooks', 'serveLink.ts'),
   'tsconfig.json',
 ] as const;
 
