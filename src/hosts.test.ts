@@ -324,6 +324,9 @@ describe('Claude Code mod 的常驻安装', () => {
     const fromDsh = readList('dsh/index.ts', 'CLAUDE_MOD_FILES');
     expect(fromDsh).toEqual(fromHosts);
     expect(fromHosts.join('\n')).toContain('serveLink.ts');
+    // tsconfig.json 是构建期文件：运行期不读、发布包的 files 白名单也排除它。
+    // 列进清单会让从 npm 安装的卡片永久显示「不完整」，所以两份都不许有。
+    expect(fromHosts.join('\n')).not.toContain('tsconfig.json');
   });
 
   it('第二次同步 content 相同，返回 changed=false（幂等）', () => {

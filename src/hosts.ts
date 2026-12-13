@@ -370,8 +370,11 @@ const CLAUDE_MOD_FILES = [
   // 所以三宿主共用的服务定位逻辑只能作为同目录源码副本一起落地。
   // 源仍是 `src/serveLink.ts`，`claude/hooks/serveLink.ts` 由测试看守逐字一致。
   path.join('hooks', 'serveLink.ts'),
-  'tsconfig.json',
 ] as const;
+// 刻意不含 `tsconfig.json`：它是构建期的类型检查配置，运行期从不被读取
+// （mod 加载器 validate 不读本目录的 tsconfig）。而 `package.json` 的 files
+// 白名单明确排除了它，所以从 npm 安装时源里根本没有这一项——把它列进清单，
+// 目标目录就永远缺它，卡片会永久显示「不完整」，needsSync 常真。
 
 /**
  * 把仓库里的 `claude/` 同步到 `~/.claude/skills/searchfuse-mod/`。

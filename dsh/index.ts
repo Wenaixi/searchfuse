@@ -208,8 +208,9 @@ const CLAUDE_MOD_FILES = [
   // 「已安装」而 claude 侧的 import 加载失败——钩子静默失效，用户只看到
   // 「装好了但搜索没变化」。
   join('hooks', 'serveLink.ts'),
-  'tsconfig.json',
 ] as const;
+// 刻意不含 `tsconfig.json`：它是构建期配置、运行期不读，而发布包的 files
+// 白名单排除了它——列进清单会让从 npm 装的卡片永久显示「不完整」。
 
 /** 读一个文件，读不到返回 undefined。 */
 function slurp(file: string): string | undefined {
