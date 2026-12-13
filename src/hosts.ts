@@ -366,6 +366,10 @@ const CLAUDE_MOD_FILES = [
   path.join('.claude-plugin', 'plugin.json'),
   path.join('hooks', 'hooks.json'),
   path.join('hooks', 'register.ts'),
+  // register.ts 用静态相对 import 引用它。mod 沙箱**禁止动态 import**（实测），
+  // 所以三宿主共用的服务定位逻辑只能作为同目录源码副本一起落地。
+  // 源仍是 `src/serveLink.ts`，`claude/hooks/serveLink.ts` 由测试看守逐字一致。
+  path.join('hooks', 'serveLink.ts'),
   'tsconfig.json',
 ] as const;
 

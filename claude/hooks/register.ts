@@ -14,6 +14,17 @@
 // - 不能 import 任何非相对路径、非 `claude-code` 的模块——所以在本地声明
 //   用到的形状，而不是从宿主导入类型（那个模块在安装包里不存在）
 // - 参数必须显式标注类型，否则 `TS7006`
+// - **只允许静态相对 import，明确禁止动态 `import()`**（实测报
+//   「a dynamic import(); a hooks module imports its own files with an import
+//   declaration」）。所以三宿主共用的服务定位逻辑不是动态加载的产物，而是
+//   同目录的一份源码副本，由 `hosts sync` 随这个文件一起复制过去。
+//
+//   说明符写成 `./serveLink.js` 而不是 `./serveLink.ts`：后者会被
+//   `claude plugin validate` 判成 TS5097（「只有开了 allowImportingTsExtensions
+//   才能以 .ts 结尾」），而 validate 不读本目录的 tsconfig。实测 `.js` 说明符
+//   能正常解析到同目录的 `.ts` 源文件（mod 加载日志里 MARK 打印成功），
+//   这也是宿主报错信息本身推荐的形式。
+import { SEARCH_TIMEOUT_MS, isAbortLike, locateAndRequest } from './serveLink.js';
 
 /**
  * 宿主的 tsconfig 不含 ESNext lib，`import.meta.url` 报 TS2339。运行时它
@@ -24,8 +35,6 @@ const moduleUrl = (import.meta as unknown as { url: string }).url;
 /** kernel 的绝对路径。插件根在 `hooks/` 的上一级，产物在同级 `dist/`。 */
 /** kernel 的绝对路径同样来自 settings（见 runtimePathFromSettings）。 */
 
-/** 一次搜索的墙钟上限。比聚合默认的 8 秒宽，留给慢引擎。 */
-const SEARCH_TIMEOUT_MS = 240_000;
 /** 唤醒服务的上限。与 omp 扩展侧的 WAKE_TIMEOUT_MS 保持一致。 */
 const WAKE_TIMEOUT_MS = 15_000;
 
@@ -87,6 +96,17 @@ interface ToolCallEvent {
 interface HostNext {
   (event: unknown): unknown;
   signal?: unknown;
+}
+
+/**
+ * 把宿主给的不透明 `signal` 收窄成 `AbortSignal`。
+ *
+ * 沙箱里 `next.signal` 的类型是 `unknown`（本地没有 AbortSignal 的声明来源），
+ * 但它运行时就是宿主的取消信号。共享模块要的是具体类型，所以在这里收窄一次，
+ * **只改类型不改语义**：传下去的还是同一个对象。
+ */
+function abortSignalOf(next: HostNext): AbortSignal | undefined {
+  return next.signal as AbortSignal | undefined;
 }
 
 /** `on(...)` 的返回值：只有一个 `.catch`。 */
@@ -309,22 +329,6 @@ function serveTokenPathFrom(runtimePath: string): string | undefined {
 }
 
 /**
- * 判断错误是否来自「调用方主动取消」，而不是连不上或内部超时。
- *
- * 与 dsh/omp 两侧同一判据：先看宿主 signal 是否真被 abort，只有它 aborted
- * 才算取消；宿主没 abort 时，只有纯 AbortError 才算取消。
- *
- * 为什么必须有这个判据：沙箱里的 `$.http.fetch` 与 `$.process.run` 在用户
- * 中断这一轮时抛 AbortError。若和「连接被拒」一样吞成 undefined，上层会
- * 回退到宿主原生 WebSearch——用户点了取消，搜索却照旧跑一遍，且没有任何
- * 地方说明这是取消。dsh 与 omp 两侧都已修过，claude 这套是漏掉的平行实现。
- */
-function isAbortLike(error: unknown, signal?: unknown): boolean {
-  if ((signal as { aborted?: unknown } | null | undefined)?.aborted === true) return true;
-  return ((error as { name?: unknown } | null)?.name ?? '') === 'AbortError';
-}
-
-/**
  * 通过 HTTP 调本地服务。失败返回 undefined，调用方据此回退。
  *
  * 为什么是 HTTP 而不是 spawn 子进程：宿主的 hooks 沙箱没有 `process`，
@@ -357,7 +361,7 @@ async function callServe(
       // 取消不是「连接被拒」：原样上抛，别把它吞成一次重试。
       // 吞掉的话取消会继续走重读 → 第二次 attempt → 再失败 → 回退原生搜索，
       // 用户点了取消却看到搜索照旧执行。
-      if (isAbortLike(error, next.signal)) throw error;
+      if (isAbortLike(error, abortSignalOf(next))) throw error;
       // 连接被拒：服务可能换端口了，重读 runtime.json 再试一次。
       return { ok: false, retry: true };
     }
@@ -396,28 +400,55 @@ async function callServe(
  *
  * 失败返回 undefined，调用方据此回退。
  */
+/**
+ * 取一次搜索结果：**三级**，因为这里提供了 `runKernel`。
+ *
+ * 三条路：HTTP → kernel 子进程 → 拉起服务再试 HTTP。顺序、放弃时机与取消
+ * 判定都在 `serveLink` 那一份里，与 dsh、omp 共用；本函数只提供传输 adapter。
+ *
+ * **三级与两级的差别收窄成「有没有 runKernel」这一个事实**：这个沙箱没有
+ * `process`，但宿主注入了 `$.process.run`，所以能走子进程；dsh 与 omp 的
+ * 服务本身就是入口，不需要绕过它，于是它们的 adapter 上不出现这一环。
+ * 也就是说这不是三套策略，而是同一段流程里多一个可选的环节。
+ *
+ * 为什么 `$.process.run` 用裸名 `'node'`：mod 沙箱里没有 `globalThis.process`
+ * （实测 undefined），拿不到 `process.execPath`。宿主会按 PATH 解析裸名。
+ *
+ * 失败返回 undefined，调用方据此回退。
+ */
 async function fetchOrSpawn(
   $: HostDollar,
   next: HostNext,
   target: { endpoint: string; params: Record<string, string>; kernelArgs: string[] },
 ): Promise<string | undefined> {
-  // 路径一：HTTP。
-  const runtime = await readServeRuntime($, next);
-  if (runtime !== undefined) {
-    const text = await callServe($, next, target.endpoint, target.params);
-    if (text !== undefined) return text;
-  }
-
-  // 路径二：子进程。kernel 的绝对路径同样来自 settings。
+  // kernel 路径要先拿到：它既是路径二的入口，也是路径三推出 CLI 的依据。
+  // 拿不到就直接说明这个宿主没配上，与既有行为一致。
   const kernelPath = await kernelPathFromSettings($, next);
   if (kernelPath === undefined) return undefined;
-  const spawned = await runKernel($, next, kernelPath, target.kernelArgs);
-  if (spawned !== undefined) return spawned;
 
-  // 路径三：把服务拉起来，再试一次 HTTP。子进程能跑通说明 kernel 存在，
-  // 所以这次拉起用的 CLI 也一定在同一个 dist 目录里。
-  if (!(await wakeServe($, next, kernelPath))) return undefined;
-  return await callServe($, next, target.endpoint, target.params);
+  const payload = {
+    query: target.params.q ?? '',
+    timeoutMs: SEARCH_TIMEOUT_MS,
+  };
+  // 宿主的 signal 是 `unknown`（沙箱拿不到真 AbortSignal 类型），而共享模块
+  // 要的是 `AbortSignal | undefined`。运行时它就是宿主的取消信号，这里只是
+  // 把类型收窄一次，不改语义。
+  const signal = next.signal as AbortSignal | undefined;
+
+  const result = await locateAndRequest(
+    {
+      // 定位得到即视为「服务在」：`readServeRuntime` 自己已经带指纹校验，
+      // 再探一次 /healthz 只是多发一发请求。
+      health: async () => (await readServeRuntime($, next)) !== undefined,
+      request: async () => await callServe($, next, target.endpoint, target.params),
+      wake: async () => await wakeServe($, next, kernelPath),
+      // 三级兜底的中间那一级：**有它才叫三级**。
+      runKernel: async () => await runKernel($, next, kernelPath, target.kernelArgs),
+    },
+    payload,
+    signal,
+  );
+  return typeof result === 'string' ? result : undefined;
 }
 
 /** 跑一次 kernel 子进程；失败返回 undefined。 */
@@ -438,7 +469,7 @@ async function runKernel(
   } catch (error) {
     // 取消不是「子进程失败」。吞成 undefined 会继续走路径三去拉服务，
     // 白等一轮后才回退原生搜索。
-    if (isAbortLike(error, next.signal)) throw error;
+    if (isAbortLike(error, abortSignalOf(next))) throw error;
     return undefined;
   }
 }
@@ -477,7 +508,7 @@ async function wakeServe($: HostDollar, next: HostNext, kernelPath: string): Pro
   } catch (error) {
     // 用户取消就到此为止：不再探健康、不再重试。继续走下去只会让取消
     // 变成一次「服务没起来」的假故障，最终还在宿主侧跑一遍原生搜索。
-    if (isAbortLike(error, next.signal)) throw error;
+    if (isAbortLike(error, abortSignalOf(next))) throw error;
     // 超时或失败都可能发生在服务已经起来之后，所以这里不判死，
     // 交给下面的健康检查说最后一句。
   }
@@ -510,7 +541,7 @@ async function kernelPathFromSettings($: HostDollar, next: HostNext): Promise<st
     return typeof path === 'string' && path !== '' ? path : undefined;
   } catch (error) {
     // 取消不能降级成「没配 kernelPath」：那会直接跳到回退原生搜索。
-    if (isAbortLike(error, next.signal)) throw error;
+    if (isAbortLike(error, abortSignalOf(next))) throw error;
     return undefined;
   }
 }
@@ -590,7 +621,7 @@ async function isHostEnabled($: HostDollar, next: HostNext): Promise<boolean> {
     return claude?.enabled !== false;
   } catch (error) {
     // 取消必须上抛。若按「读不到就当启用」处理，取消后会继续跑一次搜索。
-    if (isAbortLike(error, next.signal)) throw error;
+    if (isAbortLike(error, abortSignalOf(next))) throw error;
     return true;
   }
 }

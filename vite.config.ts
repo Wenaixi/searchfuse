@@ -49,6 +49,10 @@ export default defineConfig({
         // 入口在这里多导出一次 runFetchChain：适配层需要的正是它，而插件
         // 无法自己去 import src/fetchChain.ts。
         'web-fetch-provider': resolve(import.meta.dirname, 'src/providers/web-fetch-provider.ts'),
+        // 三宿主共用的「服务定位与唤醒」。dsh 与 omp 在运行期按绝对路径拉这个
+        // 产物；claude 的 mod 沙箱不允许动态 import（宿主直接拒绝），所以它拿到
+        // 的是 hosts sync 复制过去的一份源码副本。源码仍是 src/serveLink.ts 一处。
+        'serve-link': resolve(import.meta.dirname, 'src/serveLink.ts'),
       },
       formats: ['es'],
     },

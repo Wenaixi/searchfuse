@@ -1,0 +1,211 @@
+// 服务定位与唤醒的合一逻辑，只用注入的假传输驱动：不碰真网络、不起真子进程。
+//
+// 这三段逻辑原先是三宿主各自手写的一份（dsh / omp / claude），语义已经漂移：
+// 前两家是两级兜底，claude 因为有 `$.process.run` 而是三级。收成一个 module 后，
+// 差别只剩「有没有提供 runKernel」这一个 adapter 事实，不再是一套策略。
+import { describe, expect, it } from 'vitest';
+import { SEARCH_TIMEOUT_MS, isAbortLike, locateAndRequest } from './serveLink.ts';
+import type { ServeRequest, ServeTransport } from './serveLink.ts';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const baseReq: ServeRequest = { query: '常驻服务定位', timeoutMs: 20_000 };
+
+/** 记录调用顺序的假传输；每个动作都可以按用例改写行为。 */
+function fakeTransport(overrides: Partial<ServeTransport>): { transport: ServeTransport; calls: string[] } {
+  const calls: string[] = [];
+  const transport: ServeTransport = {
+    health: async () => {
+      calls.push('health');
+      return false;
+    },
+    request: async () => {
+      calls.push('request');
+      return undefined;
+    },
+    wake: async () => {
+      calls.push('wake');
+      return false;
+    },
+    ...overrides,
+  };
+  return { transport, calls };
+}
+
+describe('locateAndRequest：定位顺序', () => {
+  it('健康时直接走 http，不唤醒', async () => {
+    const { transport, calls } = fakeTransport({
+      health: async () => {
+        calls.push('health');
+        return true;
+      },
+      request: async () => {
+        calls.push('request');
+        return 'ok';
+      },
+    });
+
+    expect(await locateAndRequest(transport, baseReq)).toBe('ok');
+    expect(calls).toEqual(['health', 'request']);
+  });
+
+  it('健康失败 → 唤醒 → 再试 http', async () => {
+    const { transport, calls } = fakeTransport({
+      request: async () => {
+        calls.push('request');
+        return 'from-http-after-wake';
+      },
+      wake: async () => {
+        calls.push('wake');
+        return true;
+      },
+    });
+
+    expect(await locateAndRequest(transport, baseReq)).toBe('from-http-after-wake');
+    // 健康不通时不盲发业务请求：定位失败就不请求，否则 runtime.json 残留时
+    // 会把 token 发给恰好占着那个端口的别的程序。
+    expect(calls).toEqual(['health', 'wake', 'request']);
+  });
+
+  it('提供了 runKernel 时走三级兜底；未提供时走两级', async () => {
+    // 三级：健康不通 → kernel 成功，于是根本不唤醒。
+    const kernelCalls: string[] = [];
+    const withKernel = fakeTransport({
+      runKernel: async () => {
+        kernelCalls.push('kernel');
+        return 'from-kernel';
+      },
+    });
+    expect(await locateAndRequest(withKernel.transport, baseReq)).toBe('from-kernel');
+    expect([...withKernel.calls, ...kernelCalls]).toEqual(['health', 'kernel']);
+
+    // 两级：没有 kernel 可走，唤醒之后再试 http。
+    const withoutKernel = fakeTransport({
+      request: async () => {
+        withoutKernel.calls.push('request');
+        return 'from-http-after-wake';
+      },
+      wake: async () => {
+        withoutKernel.calls.push('wake');
+        return true;
+      },
+    });
+    expect(await locateAndRequest(withoutKernel.transport, baseReq)).toBe('from-http-after-wake');
+    expect(withoutKernel.calls).toEqual(['health', 'wake', 'request']);
+  });
+
+  it('kernel 也失败时才唤醒，唤醒后的 http 仍能答上', async () => {
+    const { transport, calls } = fakeTransport({
+      request: async () => {
+        calls.push('request');
+        return 'after-kernel-wake';
+      },
+      wake: async () => {
+        calls.push('wake');
+        return true;
+      },
+      runKernel: async () => {
+        calls.push('kernel');
+        return undefined;
+      },
+    });
+
+    expect(await locateAndRequest(transport, baseReq)).toBe('after-kernel-wake');
+    expect(calls).toEqual(['health', 'kernel', 'wake', 'request']);
+  });
+
+  it('全部失败时返回 undefined，不虚构结果', async () => {
+    const { transport } = fakeTransport({});
+    expect(await locateAndRequest(transport, baseReq)).toBeUndefined();
+  });
+});
+
+describe('locateAndRequest：取消', () => {
+  it('取消是用户意图，不是故障：signal 已中止时立刻抛，且不触发 wake', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { transport, calls } = fakeTransport({});
+
+    await expect(locateAndRequest(transport, baseReq, controller.signal)).rejects.toThrow(/取消|cancel/i);
+    // 一次探测与一次唤醒都不该发生：那会把用户取消变成一次基础设施排查。
+    expect(calls).toEqual([]);
+  });
+
+  it('等待之后必须复检：探测期间被取消就不能再唤醒', async () => {
+    // 这条是可失败检验的落点。把复检从「每次等待之后」移到「只在开头」，
+    // 它就检测不到探测期间的取消，于是照样去唤醒 —— 用例立刻变红。
+    const controller = new AbortController();
+    const { transport, calls } = fakeTransport({
+      health: async () => {
+        calls.push('health');
+        controller.abort();
+        return false;
+      },
+      wake: async () => {
+        calls.push('wake');
+        return false;
+      },
+    });
+
+    await expect(locateAndRequest(transport, baseReq, controller.signal)).rejects.toThrow(/取消|cancel/i);
+    expect(calls).toEqual(['health']);
+  });
+
+  it('唤醒期间的取消同样在返回后立刻上抛，不再重试 http', async () => {
+    const controller = new AbortController();
+    const { transport, calls } = fakeTransport({
+      request: async () => {
+        calls.push('request');
+        return '不该走到这里';
+      },
+      wake: async () => {
+        calls.push('wake');
+        controller.abort();
+        return true;
+      },
+    });
+
+    await expect(locateAndRequest(transport, baseReq, controller.signal)).rejects.toThrow(/取消|cancel/i);
+    // 唤醒之后那一次 request 不该发生：取消已经把整轮结束了。
+    expect(calls).toEqual(['health', 'wake']);
+  });
+});
+
+describe('isAbortLike', () => {
+  it('isAbortLike 对 AbortError 与 signal.aborted 都判真', () => {
+    const abortError = new Error('aborted');
+    abortError.name = 'AbortError';
+    expect(isAbortLike(abortError)).toBe(true);
+
+    const controller = new AbortController();
+    controller.abort();
+    expect(isAbortLike(new Error('connect ECONNREFUSED'), controller.signal)).toBe(true);
+  });
+
+  it('宿主没 abort 时，超时不算取消（那是真故障）', () => {
+    const timeoutError = new Error('t');
+    timeoutError.name = 'TimeoutError';
+    const controller = new AbortController();
+    expect(isAbortLike(timeoutError, controller.signal)).toBe(false);
+  });
+});
+
+describe('SEARCH_TIMEOUT_MS', () => {
+  it('是三家共用的单一来源：240 秒', () => {
+    expect(SEARCH_TIMEOUT_MS).toBe(240_000);
+  });
+});
+
+describe('claude 侧的源码副本', () => {
+  it('与 src/serveLink.ts 逐字一致，否则副本会悄悄腐化', () => {
+    // claude 的 mod 沙箱禁止动态 import（实测报「a dynamic import(); a hooks
+    // module imports its own files with an import declaration」），所以它拿到
+    // 的是同目录的一份源码副本。副本必须与单一来源逐字相同——这里就是那条
+    // 看守。改了 src/serveLink.ts 而忘了同步副本，这一条立刻红。
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const source = fs.readFileSync(path.join(root, 'src', 'serveLink.ts'), 'utf-8');
+    const copy = fs.readFileSync(path.join(root, 'claude', 'hooks', 'serveLink.ts'), 'utf-8');
+    expect(copy).toBe(source);
+  });
+});

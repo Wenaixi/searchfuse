@@ -58,7 +58,7 @@ const OWN_TOOL_DEADLINE_MS = 180_000;
 const OWN_TOOL_BACKSTOP_MS = OWN_TOOL_DEADLINE_MS + 20_000;
 // HTTP 请求的墙钟上限。服务端自己有整轮 deadline（默认 180 秒），这里比它
 // 多留一点余量，免得客户端先放弃、把一个仍在正常工作的轮次掐断。
-const SEARCH_TIMEOUT_MS = 240_000;
+// 该值现在是三宿主共用的单一来源，见 `serveLinkModule()`。
 // provider 路径运行在 tool-web 的预算之下（随包发布的搜索路由是 60 秒）：
 // 单个引擎给 40 秒，就能在 55 秒的一整轮里给一次快速回退留出余地。
 /**
@@ -893,57 +893,153 @@ function toServeRequest(args: string[]): Bag | undefined {
   return { endpoint: '/v1/search', params };
 }
 
-/** 调一次服务；拿到文本就返回，否则 undefined。 */
-async function tryServe(args: string[], signal?: AbortSignal): Promise<string | undefined> {
-  const runtime = await locateServeRuntime();
-  if (runtime === undefined) return undefined;
+/**
+ * 三宿主共用的「服务定位与唤醒」模块（构建产物 `dist/serve-link.js`）。
+ *
+ * 为什么走动态 import 而不是静态 import `../src/serveLink.ts`：本插件受
+ * `tsconfig.dsh.json` 管辖，那份配置的 `files` 只有两个入口，一旦静态跨进
+ * `src/`，TypeScript 会顺着依赖树把整个 `src/` 拉进这次编译，满屏 TS5097。
+ * 这也是本仓三个手写入口（本文件、`client.ts`、`spawnHidden.js`）一贯的
+ * 取法：构建产物没有 .d.ts，所以显式忽略缺失的声明。
+ *
+ * 加载失败不致命：调用方会拿到 undefined，退化成一句可行动的报错，而不是
+ * 让整个插件在 apply 时崩掉。
+ */
+let serveLinkModule: Promise<Bag> | undefined;
+
+async function serveLink(): Promise<Bag> {
+  if (serveLinkModule === undefined) {
+    serveLinkModule = (async (): Promise<Bag> => {
+      try {
+        // @ts-expect-error -- 生成的 JS 模块没有类型声明
+        return await import('../dist/serve-link.js');
+      } catch (error) {
+        throw new Error(
+          `searchfuse serve link unavailable (build is missing): ${caughtMessage(error)}`,
+        );
+      }
+    })();
+  }
+  return await serveLinkModule;
+}
+
+/**
+ * 定位并取一次结果：**共用的两级**——HTTP -> 唤醒并重试。
+ *
+ * 这里只提供传输 adapter（找端口、发请求、拉起服务）；「按什么顺序试、什么
+ * 时候放弃、什么时候算用户取消」全在 `src/serveLink.ts` 那一份里，与 omp、
+ * Claude 共用。没有第三级「搜完就 spawn 一个一次性 kernel」：那条路会绕过
+ * 服务，让三宿主共享的缓存与冷却状态失去意义，而且等于给同一个查询维护
+ * 第二套代码路径。服务起不来就如实报错，把故障暴露出来。
+ *
+ * 唤醒本身要起一个进程（`serve --ensure`），这是服务的入口，不是兜底的
+ * 重复实现。注意它**不等退出码**（`startServe` 只 spawn + 轮询 `/healthz`），
+ * 那正是 118 个僵尸进程事故的修法。
+ */
+async function fetchOrSpawn(args: string[], signal?: AbortSignal): Promise<string> {
+  const link = await serveLink();
   const request = toServeRequest(args);
-  if (request === undefined) return undefined;
+  if (request === undefined) {
+    throw new Error('searchfuse could not translate this call into a service request');
+  }
+  // 预算原样带走：`toServeRequest` 已经把 `--timeout` / `--deadline` 收进
+  // `params`，这里不能再从里面「挑」一次——早先漏掉 timeout 的那版就是这么
+  // 把单引擎预算悄悄丢掉的（服务端于是按自己的默认值跑）。
+  const payload = {
+    query: request.params.get('q') ?? '',
+    engine: request.params.get('engine') ?? undefined,
+    maxResults: request.params.has('max') ? Number(request.params.get('max')) : undefined,
+    timeoutMs: Number(request.params.get('timeout') ?? link.SEARCH_TIMEOUT_MS),
+    deadlineMs: request.params.has('deadline') ? Number(request.params.get('deadline')) : undefined,
+  };
+
+  // adapter 三件事：探健康、发请求、拉起服务。取消的判定与顺序都由 serveLink
+  // 决定，这里不重复实现任何一条策略。
+  //
+  // 唤醒失败的原因只在这一轮里有意义，所以是局部变量：写成模块级会让并发
+  // 的两轮搜索互相覆盖。
+  let wakeFailure: string | undefined;
+  const transport = {
+    // 「现在有没有一个能应答的服务」= runtime 定位得到。
+    //
+    // 为什么不探 `/healthz`：定位链里的询址本身已经包含身份指纹校验（
+    // `locateServeRuntime` 会去问 `/identity`），再探一次 `/healthz` 等于
+    // 多一发请求、多一个必须与桩/真服务对齐的端点。而定位失败时确实不该
+    // 发业务请求——那正是「runtime.json 残留、端口被别的程序接手」的防护。
+    health: async (): Promise<boolean> => (await locateServeRuntime()) !== undefined,
+    // 业务请求：5xx 的正文要上抛，不能被吞成 undefined——宿主的错误信息
+    // 才说得出实际试过哪些引擎。这一步由 `tryServeEndpoint` 负责。
+    request: async (): Promise<unknown> =>
+      (await tryServeEndpoint(payload, request.params, signal)).text,
+    wake: async (): Promise<boolean> => {
+      const outcome = await startServe();
+      if (outcome.port !== undefined) return true;
+      // 没起来：把失败原因带上去，让上层能区分「构建缺失」（可行动的重装
+      // 指示）与「服务连不上」（去跑 doctor）。丢掉 reason 会把前者降级成后者。
+      wakeFailure = outcome.reason;
+      return false;
+    },
+  };
+
+  const result = await link.locateAndRequest(transport, payload, signal);
+  if (typeof result === 'string') return result;
+
+  // **构建缺失是可行动的，不能降级成一句「去跑 doctor」。**
+  // 从 GitHub 源码安装的插件没有 dist/，用户看到「服务连不上」会一头雾水；
+  // 「重装成包名」才是那条出路。这条 reason 由 startServe 在 spawn 之前给出。
+  if (wakeFailure !== undefined && wakeFailure.includes('build is missing')) {
+    throw new Error(wakeFailure);
+  }
+
+  throw new Error(
+    'searchfuse service is not reachable and could not be started. ' +
+      'Run `npx @wenaixi/searchfuse serve --ensure` in a terminal to see why, ' +
+      'then `npx @wenaixi/searchfuse doctor` to check the engine setup.',
+  );
+}
+
+/**
+ * 一次真正打到服务的搜索请求。成功带回正文；连不上或非业务响应回 undefined。
+ *
+ * 服务端 5xx 的正文里带着逐引擎的尝试轨迹（谁没登录、谁超时），原样抛出去，
+ * 宿主的错误信息才说得出实际试过什么。
+ */
+async function tryServeEndpoint(
+  payload: { query: string; engine?: string; maxResults?: number; timeoutMs: number; deadlineMs?: number },
+  params: URLSearchParams,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; text?: string }> {
+  const link = await serveLink();
+  const runtime = await locateServeRuntime();
+  if (runtime === undefined) return { ok: false };
+  // 查询串原样转发：调用方（provider 与 per-engine 工具）给的预算必须一路
+  // 带到服务端。少带一个 `timeout` 就等于让服务端按它自己的默认值跑。
+  const search = new URLSearchParams(params);
   // 一次聚合可能要几十秒，所以给足时间；但必须有上限，否则服务卡住时
   // 这次工具调用会永久挂起，只能靠宿主信号兜底。
-  const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
+  const timeout = AbortSignal.timeout(payload.timeoutMs);
   const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
   try {
-    const url = `http://127.0.0.1:${runtime.port}${request.endpoint}?${request.params.toString()}`;
+    const url = `http://127.0.0.1:${runtime.port}/v1/search?${search.toString()}`;
     const response = await fetch(url, {
       headers: { authorization: `Bearer ${runtime.token}`, accept: 'application/json' },
       signal: combined,
     });
     const body = await response.text();
-    if (response.ok) return body;
-    // 服务端 5xx 的正文里带着逐引擎的尝试轨迹（例如谁没登录、谁超时）。
-    // 把它原样抛出去，宿主的错误信息才说得出实际试过什么；若服务端回的是
-    // 空正文或非 JSON，就交给上层按「不可达」处理。
+    if (response.ok) return { ok: true, text: body };
     if (response.status >= 500 && body.trim() !== '') {
       throw new Error(describeServeFailure(response.status, body));
     }
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith(SERVE_FAILURE_PREFIX)) {
-      throw error;
-    }
-    // 取消不是故障。宿主的 exec.signal 被触发（用户中断这一轮）时，fetch
-    // 抛的是 AbortError；若和「连接被拒」一样吞成 undefined，上层会继续走
-    // wakeServe → 最终抛「service is not reachable」，把用户主动取消伪装成
-    // 基础设施问题。这里单独识别并原样上抛，让上层能区分两者。
-    if (isAbortLike(error, signal)) throw error;
+    // 服务端的业务错误要上抛。
+    if (error instanceof Error && error.message.startsWith(SERVE_FAILURE_PREFIX)) throw error;
+    // 取消不是故障：宿主的 exec.signal 被触发（用户中断这一轮）时，fetch 抛的
+    // 是 AbortError。若和「连接被拒」一样吞成 undefined，上层会继续走唤醒 → 最终
+    // 抛「service is not reachable」，把用户主动取消伪装成基础设施问题。
+    if (link.isAbortLike(error, signal) === true) throw error;
     // 连接被拒或超时：交给上层决定下一步。
   }
-  return undefined;
-}
-
-/**
- * 判断一个错误是否来自「调用方主动取消」，而不是连不上或内部超时。
- *
- * 注意 signal 与 timeout 被 AbortSignal.any 合并过，单看错误名分不开两者。
- * 所以先看宿主 signal 是否真被 abort：只有它 aborted 才算取消。
- * 没 abort 却拿到 TimeoutError，说明是插件自己的 SEARCH_TIMEOUT_MS 到点，
- * 那是真正的故障，必须继续走「不可达」路径，而不是伪装成用户取消。
- */
-function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted === true) return true
-  // 宿主没 abort 时，只有纯 AbortError 才算取消（例如 fetch 被上层直接中止）。
-  const name = (error as { name?: unknown } | null)?.name
-  return name === 'AbortError'
+  return { ok: false };
 }
 
 /** 一句前缀，用来把「服务端的业务错误」与「连不上」区分开。 */
@@ -961,89 +1057,6 @@ function describeServeFailure(status: number | string, body: string): string {
     // 不是 JSON：正文本身就是那句话。
   }
   return `${SERVE_FAILURE_PREFIX}${status} ${detail.slice(0, 600)}`;
-}
-
-/**
- * 唤醒服务：把它拉起来并确认 healthy。
- *
- * **绝不能等 `serve --ensure` 的退出码。** 那是 2026-11-25 现场验证过的
- * 事故根因：`serve --ensure` 在服务不在跑时会拉起服务并**常驻不退出**，
- * 而 `run()` 会一直等到超时；超时中断的只是这个等待，**子进程没被杀**，
- * 于是每失败一次就留下一个僵尸 node 进程。118 个僵尸、3719 MB 私有内存、
- * 118 个监听端口，就是这么一个个攒出来的。
- *
- * 唯一的实现是 `startServe()`：spawn 出 detached + unref 的常驻子进程
- * 就撒手，再用 `/healthz` 轮询到它就绪。这里只是给它一个不带 CLI 覆盖的
- * 入口，供搜索路径调用。
- *
- * 返回是否**这次真的把它拉起来了**（供上层的重试判断）。
- */
-async function wakeServe(signal?: AbortSignal): Promise<{ woke: boolean; reason?: string }> {
-  // **不能把 `cliPath()` 的结果传进去。** 它指向 `dist/kernel.js`（搜索内核，
-  // 只接受 `--query` / `--engine` 等），而 `serve --ensure` 是 `dist/main.js`
-  // 的子命令。
-  // 2026-11-25 实测：把 kernel.js 当 CLI 传过去，等于执行
-  // `node dist/kernel.js serve --ensure`，kernel 不认识 `serve`，报错退出，
-  // 第三级兜底从来没真正起过服务。`startServe` 的默认参数就是 main.js，
-  // 所以这里不传任何 CLI 覆盖。
-  if (signal?.aborted === true) return { woke: false };
-  try {
-    const outcome = await startServe();
-    if (outcome.port !== undefined) return { woke: true };
-    // 没起来：把失败原因带上去，让上层能区分「构建缺失」（可行动的重装指示）
-    // 与「服务连不上」（去跑 doctor）。丢掉 reason 会把前者降级成后者。
-    return { woke: false, reason: outcome.reason };
-  } catch (error) {
-    return { woke: false, reason: error instanceof Error ? error.message : String(error) };
-  }
-}
-
-/**
- * 取一次搜索结果。**两级**：HTTP -> 唤醒并重试。
- *
- * 没有第三级「搜完就 spawn 一个一次性 kernel」。那条路会绕过服务，
- * 也让三宿主本来共享的缓存与冷却状态失去意义；而且它是一个并行的
- * 第二实现——同一个查询在这里有两套代码路径，出问题时很难判断
- * 到底走的哪一套。服务起不来就如实报错，把故障暴露出来，而不是
- * 悄悄退化成另一种行为。
- *
- * 唤醒本身要起一个进程（`serve --ensure`），这是服务的入口，不是
- * 兜底的重复实现。
- */
-async function fetchOrSpawn(args: string[], signal?: AbortSignal): Promise<string> {
-  const first = await tryServe(args, signal);
-  if (first !== undefined) return first;
-
-  // 取消是用户意图，不是基础设施故障：直接让取消传播出去，不再尝试唤醒
-  // 服务、也不要抛出那句「not reachable」（那会把用户引向一次并无问题的排查）。
-  if (signal?.aborted === true) {
-    throw new Error('searchfuse search cancelled');
-  }
-
-  const woke = await wakeServe(signal);
-  // 取消复检必须在 if (woke.woke) 之外：唤醒期间用户取消、且 wakeServe 返回
-  // woke:false（服务起不来 / 提前早退）时，若复检被包在分支里就会被跳过，
-  // 最终落到下面那句「not reachable」——又把取消伪装成故障。
-  if ((signal as AbortSignal | undefined)?.aborted === true) {
-    throw new Error('searchfuse search cancelled');
-  }
-  if (woke.woke) {
-    const second = await tryServe(args, signal);
-    if (second !== undefined) return second;
-  }
-
-  // **构建缺失是可行动的，不能降级成一句「去跑 doctor」。**
-  // 从 GitHub 源码安装的插件没有 dist/，用户看到「服务连不上」会一头雾水；
-  // 「重装成包名」才是那条出路。这条 reason 由 startServe 在 spawn 之前给出。
-  if (woke.reason !== undefined && woke.reason.includes('build is missing')) {
-    throw new Error(woke.reason);
-  }
-
-  throw new Error(
-    'searchfuse service is not reachable and could not be started. ' +
-      'Run `npx @wenaixi/searchfuse serve --ensure` in a terminal to see why, ' +
-      'then `npx @wenaixi/searchfuse doctor` to check the engine setup.',
-  );
 }
 
 async function runCli(args: string[], signal?: AbortSignal): Promise<Bag> {

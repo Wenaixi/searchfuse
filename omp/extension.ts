@@ -18,6 +18,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 
 /** 渲染时替换成真实的绝对路径。 */
@@ -27,8 +28,47 @@ const KERNEL_PATH = '__SEARCHFUSE_KERNEL_PATH__';
 /** 唤醒服务允许的最长等待（它通常几百毫秒就起来）。 */
 const WAKE_TIMEOUT_MS = 15_000;
 
-/** 服务端点请求本身的超时上限，比唤醒宽松（它可能要真的跑一次搜索）。 */
-const SEARCH_TIMEOUT_MS = 240_000;
+/**
+ * 三宿主共用的「服务定位与唤醒」模块的形状。
+ *
+ * 本地声明而不是从 `src/` 导入：这份扩展会被渲染到 `~/.omp/agent/extensions/`
+ * 之后运行，与包的 `src/` 已无相对关系；而它要用的模块是构建产物
+ * `dist/serve-link.js`（与 kernel.js 同目录），没有 .d.ts。
+ *
+ * 只声明真正用到的成员。多写一个就等于替产物承诺了一件没验证过的事。
+ */
+interface ServeLinkModule {
+  SEARCH_TIMEOUT_MS: number;
+  isAbortLike(error: unknown, signal?: AbortSignal): boolean;
+  locateAndRequest(
+    transport: {
+      health(): Promise<boolean>;
+      request(payload: unknown, signal?: AbortSignal): Promise<unknown>;
+      wake(): Promise<boolean>;
+      runKernel?(payload: unknown, signal?: AbortSignal): Promise<unknown>;
+    },
+    payload: unknown,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
+}
+
+/**
+ * 按需加载共享模块，并缓存。
+ *
+ * **用 file:// URL 而不是裸绝对路径**：Node 的 `import()` 不接受
+ * `D:\x\serve-link.js` 这种写法（会当成说明符解析失败）。omp 跑在 Bun 上，
+ * 两种写法都能用，但统一成 URL 才两边都对。
+ */
+let serveLinkModule: Promise<ServeLinkModule> | undefined;
+
+function loadServeLink(): Promise<ServeLinkModule> {
+  if (serveLinkModule === undefined) {
+    // 与 kernel 同目录：服务入口和它都是 dist/ 的产物。
+    const path = KERNEL_PATH.replace(/kernel\.js$/, 'serve-link.js');
+    serveLinkModule = import(pathToFileURL(path).href) as Promise<ServeLinkModule>;
+  }
+  return serveLinkModule;
+}
 
 /**
  * 找一个真正的 Node 可执行文件来跑 kernel。
@@ -255,25 +295,27 @@ function toServeRequest(args: string[]): { endpoint: string; params: Record<stri
  * omp 侧有完整 Node，两条路都能走；服务在跑时省掉一次进程启动。
  */
 /**
- * 调一次服务；拿到文本就返回，否则 undefined。
+ * 一次真正打到服务的搜索请求。成功带回正文；连不上或非业务响应回 undefined。
  *
- * 错误响应也要读回来：`/v1/search` 与 `/v1/read-page` 在 400/500 时 body 是
- * `{error: "..."}`，里面写着真正的原因（`missing url`、引擎抛的错）。只看
- * `response.ok` 就丢掉它，上层只能编一句「所有引擎都没有返回结果」——而抓页
- * 请求里根本没有引擎在搜，那句文案本身就说错了地方。
+ * 错误响应也要读回来：`/v1/search` 在 400/500 时 body 是 `{error: "..."}`，
+ * 里面写着真正的原因。只看 `response.ok` 就丢掉它，上层只能编一句
+ * 「所有引擎都没有返回结果」。
  */
-async function tryServe(args: string[], signal: AbortSignal | undefined): Promise<string | undefined> {
+async function tryServeEndpoint(
+  payload: { query: string; engine?: string },
+  signal: AbortSignal | undefined,
+): Promise<string | undefined> {
   const runtime = await locateServeRuntime();
   if (runtime === undefined) return undefined;
-  const request = toServeRequest(args);
-  if (request === undefined) return undefined;
-  const search = new URLSearchParams(request.params);
+  const params = new URLSearchParams({ q: payload.query });
+  if (payload.engine !== undefined) params.set('engine', payload.engine);
+  const link = await loadServeLink();
   // 服务端跑一次聚合可能要几十秒，所以给足时间；但必须有一个上限，
   // 否则服务卡住时这次工具调用会永久挂起，连取消都只能靠宿主的信号。
-  const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
+  const timeout = AbortSignal.timeout(link.SEARCH_TIMEOUT_MS);
   const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
   try {
-    const response = await fetch(`http://127.0.0.1:${runtime.port}${request.endpoint}?${search.toString()}`, {
+    const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/search?${params.toString()}`, {
       headers: { authorization: `Bearer ${runtime.token}`, accept: 'application/json' },
       signal: combined,
     });
@@ -282,22 +324,11 @@ async function tryServe(args: string[], signal: AbortSignal | undefined): Promis
     if (response.ok || text.trim() !== '') return text;
   } catch (error) {
     // 取消不是故障：吞成 undefined 会让上层一路走到「搜索暂时不可用」，
-    // 把用户主动取消伪装成基础设施问题。与 dsh 侧的判据保持一致。
-    if (isAbortLike(error, signal)) throw error;
+    // 把用户主动取消伪装成基础设施问题。
+    if (link.isAbortLike(error, signal)) throw error;
     // 连接被拒：交给上层。
   }
   return undefined;
-}
-
-/**
- * 判断错误是否来自「调用方主动取消」。
- *
- * signal 与 timeout 经 AbortSignal.any 合并过，单看错误名分不开两者，
- * 所以先看宿主 signal 是否真被 abort：只有它 aborted 才算取消。
- */
-function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted === true) return true;
-  return ((error as { name?: unknown } | null)?.name ?? '') === 'AbortError';
 }
 
 /**
@@ -377,32 +408,40 @@ async function healthOnce(signal: AbortSignal | undefined): Promise<boolean> {
   }
 }
 
+
 /**
- * 取一次搜索结果。**两级**：HTTP -> 唤醒并重试。
+ * 取一次搜索结果：**共用的两级**——HTTP -> 唤醒并重试。
  *
- * 没有第三级「搜完就 spawn 一个一次性 kernel」：那条路绕过服务，
- * 让缓存与冷却状态失去意义，也等于给同一个查询维护第二套代码路径。
- * 服务起不来就返回 undefined，由上层给出可用性提示。
+ * 顺序、放弃时机与取消判定都在 `src/serveLink.ts` 那一份里，与 dsh、Claude
+ * 共用；这里只提供传输 adapter。没有第三级「搜完就 spawn 一个一次性 kernel」：
+ * 那条路绕过服务，让缓存与冷却状态失去意义，也等于给同一个查询维护第二套
+ * 代码路径。服务起不来就返回 undefined，由上层给出可用性提示。
  */
 async function fetchOrSpawn(args: string[], signal: AbortSignal | undefined): Promise<string | undefined> {
-  const first = await tryServe(args, signal);
-  if (first !== undefined) return first;
+  const link = await loadServeLink();
+  const request = toServeRequest(args);
+  if (request === undefined) return undefined;
+  const payload = {
+    query: request.params.q,
+    engine: request.params.engine,
+    timeoutMs: link.SEARCH_TIMEOUT_MS,
+  };
 
-  // 取消是用户意图，不是基础设施故障：直接让取消传播出去，不再尝试唤醒
-  // 服务、也不要把「暂时不可用」报给用户（那会引向一次并无问题的排查）。
-  if (signal?.aborted === true) throw new Error('searchfuse search cancelled');
-
-  if (await wakeServe(signal)) {
-    const second = await tryServe(args, signal);
-    if (second !== undefined) return second;
-  }
-
-  // 唤醒失败或唤醒后仍连不上时再复检一次：用户可能在等待期间取消。
-  if ((signal as AbortSignal | undefined)?.aborted === true) throw new Error('searchfuse search cancelled');
-
-  return undefined;
+  const result = await link.locateAndRequest(
+    {
+      // 定位得到即视为「服务在」：定位链本身已含身份指纹校验，再探一次
+      // /healthz 只是多发一发请求。定位失败不发业务请求，正是对
+      // 「runtime.json 残留、端口被别的程序接手」的防护。
+      health: async () => (await locateServeRuntime()) !== undefined,
+      request: async () => await tryServeEndpoint(payload, signal),
+      // 唤醒失败不抛错，让 serveLink 决定要不要重试：它只回 true/false。
+      wake: async () => await wakeServe(signal),
+    },
+    payload,
+    signal,
+  );
+  return typeof result === 'string' ? result : undefined;
 }
-
 /**
  * 把 kernel 的输出翻译成 omp 的工具结果。
  *
