@@ -1378,8 +1378,8 @@ async function engineSummary(
     engineOrder: Array.isArray(config.aggregate?.engineOrder)
       ? config.aggregate.engineOrder.filter((name: unknown) => typeof name === 'string')
       : [],
-    // 未写 mode 等于融合，与 src/config.ts 的 aggregateMode() 同一判据。
-    aggregateMode: config.aggregate?.mode === 'chain' ? 'chain' : 'rrf',
+    // 未写 mode 等于串行，与 src/config.ts 的 aggregateMode() 同一判据。
+    aggregateMode: config.aggregate?.mode === 'rrf' ? 'rrf' : 'chain',
     // 宿主接入状态：卡片要显示「omp / Claude Code 现在接上了没」，
     // 而这件事只能靠看文件回答，没有任何宿主提供查询接口。
     //
@@ -1452,7 +1452,7 @@ function applyCardSettings(patch: Bag): void {
       config.aggregate = Object.assign({}, config.aggregate, { engineOrder: order });
     }
   }
-  // 聚合与退避二选一。写 'chain' 或 'rrf' 都落成显式值；'rrf' 是默认，
+  // 聚合与退避二选一。写 'chain' 或 'rrf' 都落成显式值；'chain' 是默认，
   // 但删键与写键的读回结果相同，写显式值让文件自己说明当前行为。
   if (patch?.aggregateMode !== undefined) {
     const mode = patch.aggregateMode;

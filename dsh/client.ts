@@ -36,7 +36,7 @@ interface EngineSummary {
   readiness?: Bag;
   /** 文件里写下的引擎尝试顺序，只含用户亲手排过的名字。 */
   engineOrder?: string[];
-  /** 当前的聚合模式；未写等于 'rrf'。 */
+  /** 当前的聚合模式；未写等于 'chain'。 */
   aggregateMode?: string;
   [others: string]: any;
 }
@@ -534,7 +534,7 @@ hostWindow.__ModuleLoader__.load({
         toolName: current.toolName || '',
         exposeState: exposeState(summary, engine),
         engineOrder: carry && Array.isArray(carry.engineOrder) ? carry.engineOrder.slice() : order,
-        aggregateMode: carry ? carry.aggregateMode : (summary.aggregateMode || 'rrf'),
+        aggregateMode: carry ? carry.aggregateMode : (summary.aggregateMode || 'chain'),
         // 宿主开关：摘要里的生效值作初始，carry 时保留用户的改动。
         hostEnabled: carry
           ? carry.hostEnabled
@@ -717,7 +717,7 @@ hostWindow.__ModuleLoader__.load({
       if (orderChanged(summary, draft)) {
         return true;
       }
-      if ((draft.aggregateMode || 'rrf') !== (summary.aggregateMode || 'rrf')) {
+      if ((draft.aggregateMode || 'chain') !== (summary.aggregateMode || 'chain')) {
         return true;
       }
       // 宿主开关改变了也算一次改动。不判它，用户把 omp 关掉之后按钮仍然
@@ -875,7 +875,7 @@ hostWindow.__ModuleLoader__.load({
       if (orderChanged(summary, draft)) {
         payload.engineOrder = draft.engineOrder;
       }
-      if ((draft.aggregateMode || 'rrf') !== (summary.aggregateMode || 'rrf')) {
+      if ((draft.aggregateMode || 'chain') !== (summary.aggregateMode || 'chain')) {
         payload.aggregateMode = draft.aggregateMode;
       }
       // 宿主开关：只提交变过的那几个。与其余字段同一份契约——一次只改
@@ -2537,7 +2537,7 @@ hostWindow.__ModuleLoader__.load({
                     {
                       type: 'button',
                       key: mode,
-                      'aria-pressed': (draft.aggregateMode || 'rrf') === mode,
+                      'aria-pressed': (draft.aggregateMode || 'chain') === mode,
                       className: 'sf-mode-btn',
                       'data-mode': mode,
                       onClick: () => {
@@ -2552,7 +2552,7 @@ hostWindow.__ModuleLoader__.load({
               h(
                 'p',
                 { className: 'sf-section-hint' },
-                (draft.aggregateMode || 'rrf') === 'rrf' ? t.modeRrfHint : t.modeChainHint,
+                (draft.aggregateMode || 'chain') === 'rrf' ? t.modeRrfHint : t.modeChainHint,
               ),
               h('p', { className: 'sf-hint' }, t.orderHint),
             );

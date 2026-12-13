@@ -2,11 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { aggregateDeadlineMs, aggregateMode, exposeOf } from './config.ts';
 
 describe('aggregate mode resolution', () => {
-  it('fuses by default', () => {
-    // The upgrade's whole point: a config written before this setting existed
-    // behaves as a fused run, not as a chain.
-    expect(aggregateMode({})).toBe('rrf');
-    expect(aggregateMode({ aggregate: {} })).toBe('rrf');
+  it('未配置 aggregate.mode 时默认串行', () => {
+    // 旧配置（写于 mode 这个设置存在之前）走默认路径，默认就是串行。
+    expect(aggregateMode({})).toBe('chain');
+    expect(aggregateMode({ aggregate: {} })).toBe('chain');
+  });
+
+  it('显式 rrf 仍然生效', () => {
+    // 融合能力完整保留：只要用户亲手写了 rrf，就必须真的按融合跑。
+    expect(aggregateMode({ aggregate: { mode: 'rrf' } })).toBe('rrf');
   });
 
   it('honours an explicit chain request', () => {
@@ -14,9 +18,8 @@ describe('aggregate mode resolution', () => {
   });
 
   it('ignores an unrecognized mode rather than disabling everything', () => {
-    // A hand-edited typo must not silently turn fusion off; the safe reading
-    // of a value nobody understands is the default.
-    expect(aggregateMode({ aggregate: { mode: 'nonsense' as never } })).toBe('rrf');
+    // 手写错一个值不能静默变成另一种模式；看不懂的值的安全解读就是默认值。
+    expect(aggregateMode({ aggregate: { mode: 'nonsense' as never } })).toBe('chain');
   });
 
   it('defaults the budget to 8 seconds', () => {

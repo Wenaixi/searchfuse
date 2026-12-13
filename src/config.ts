@@ -26,7 +26,7 @@ export const CONFIGURED_ROLE: Role = 'search';
 export type AggregateMode = 'rrf' | 'chain';
 
 export interface AggregateConfig {
-  /** 'rrf' 并发融合，'chain' 一次试一个引擎。 */
+  /** 'rrf' 并发融合，'chain' 一次试一个引擎（默认）。 */
   mode?: AggregateMode;
   /**
    * 一次融合运行的墙钟预算，所有来源共享。过了这个点，还没回来的记为失败，
@@ -117,9 +117,9 @@ export interface ModsearchConfig {
   engine?: string;
   engines?: Record<string, EngineSettings>;
   /**
-   * 多个来源如何组合。`rrf`（默认值）并发运行符合条件的引擎，按倒数排名融合
-   * 它们的列表，于是多个独立引擎一致认可的结果会压过单个引擎自己的偏好。
-   * `chain` 保留原有行为：一次试一个引擎，在第一个给出答案的引擎处停下。
+   * 多个来源如何组合。`chain`（默认值）保留原有行为：一次试一个引擎，在第一个
+   * 给出答案的引擎处停下。`rrf` 并发运行符合条件的引擎，按倒数排名融合它们的
+   * 列表，于是多个独立引擎一致认可的结果会压过单个引擎自己的偏好。
    */
   aggregate?: AggregateConfig;
   /**
@@ -773,15 +773,15 @@ export function allowsPrivateNetwork(config: ModsearchConfig): boolean {
   return config.allowPrivateNetwork === true;
 }
 
-/** 默认融合；`chain` 恢复一次一个引擎的旧行为。 */
+/** 默认串行；`rrf` 需在配置里显式开启。 */
 export function aggregateMode(config: ModsearchConfig): AggregateMode {
-  // 大小写与空白都容忍：手写 `"Chain"` 静默退回融合，会让用户以为切换了
+  // 大小写与空白都容忍：手写 `"Chain"` 静默退回默认值，会让用户以为切换了
   // 模式而实际没有。
   const raw = config.aggregate?.mode;
   if (typeof raw !== 'string') {
-    return 'rrf';
+    return 'chain';
   }
-  return raw.trim().toLowerCase() === 'chain' ? 'chain' : 'rrf';
+  return raw.trim().toLowerCase() === 'rrf' ? 'rrf' : 'chain';
 }
 
 /**

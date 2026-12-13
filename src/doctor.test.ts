@@ -299,7 +299,7 @@ describe('doctor: aggregate and MCP sections', () => {
     // 用 keenable 断言「参与融合」这一档：它在空环境里无需密钥即可用，而且
     // 不在默认关闭名单里，且空环境里无需密钥即可用。
     expect(byEngine('keenable')).toBe('参与融合');
-    expect(report.aggregate.mode).toBe('rrf');
+    expect(report.aggregate.mode).toBe('chain');
     expect(formatDoctorReport(report)).toContain('Aggregate');
   });
 

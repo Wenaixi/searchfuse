@@ -42,9 +42,9 @@ function agyConfig(
   return {
     engine: 'antigravity-cli',
     // 用这个构造器的测试都在测链式回退的语义：attempts 的顺序、严格强制、
-    // 冷却、期限。融合是新的默认，不钉住的话同一份断言会在「引擎可用」的
-    // Linux 机器上跑到融合路径，然后因为措辞与 attempts 为空而失败——测的
-    // 却不是它想测的东西。extra 里显式给了 aggregate 就以 extra 为准。
+    // 冷却、期限。默认值已经是串行，但这里仍显式钉住，避免将来默认值再变时
+    // 同一份断言跑到另一种路径、因为措辞与 attempts 为空而失败——测的却不是
+    // 它想测的东西。extra 里显式给了 aggregate 就以 extra 为准。
     aggregate: { mode: 'chain' },
     ...extra,
     engines: { ...extra.engines, 'antigravity-cli': { bin } },
@@ -86,12 +86,9 @@ describe('zero-config machine', () => {
           env: BARE_ENV,
           timeoutMs: 5_000,
         }),
-        // The fused path reports a total failure in its own words and does
-        // not hand the run back to the chain, because the chain would query
-        // the same engines again for the same failure and spend the quota
-        // twice. Its message names each source and its reason, same as the
-        // chain's did.
-      ).rejects.toThrow(/Every engine failed or was skipped/);
+        // 未写 mode 时默认串行，所以这里走的是链式路径：它一次试一个引擎，
+        // 全部失败后抛出自己的措辞，并逐条列出每个引擎的失败原因。
+      ).rejects.toThrow(/Every engine for the web source failed/);
     } finally {
       vi.unstubAllGlobals();
     }
