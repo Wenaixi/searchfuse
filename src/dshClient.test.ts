@@ -423,7 +423,7 @@ describe('a save carries only what the save is about', () => {
         'anysearch',
         'youcom',
       ],
-      aggregateMode: 'rrf',
+      aggregateMode: 'chain',
       // 宿主开关的草稿初值：取自摘要里的生效值。测试摘要没有 hosts 段，
       // 所以是空对象。
       hostEnabled: {},
@@ -503,13 +503,13 @@ describe('a save carries only what the save is about', () => {
       const reordered = { ...draft, engineOrder: ['youcom', 'firecrawl', 'tavily'] };
       const switched = selectEngine(SUMMARY, reordered, 'exa');
       expect(switched.engineOrder).toEqual(['youcom', 'firecrawl', 'tavily']);
-      expect(switched.aggregateMode).toBe('rrf');
+      expect(switched.aggregateMode).toBe('chain');
     });
 
     it('carries the run mode across an engine switch too', () => {
       const { nextDraft, selectEngine } = card();
-      const draft = { ...nextDraft(SUMMARY, 'tavily'), aggregateMode: 'chain' };
-      expect(selectEngine(SUMMARY, draft, 'exa').aggregateMode).toBe('chain');
+      const draft = { ...nextDraft(SUMMARY, 'tavily'), aggregateMode: 'rrf' };
+      expect(selectEngine(SUMMARY, draft, 'exa').aggregateMode).toBe('rrf');
     });
   });
 
@@ -527,7 +527,7 @@ describe('a save carries only what the save is about', () => {
       const { nextDraft, savePayload } = card();
       const draft = nextDraft(SUMMARY, 'tavily');
       expect(savePayload(SUMMARY, draft).aggregateMode).toBeUndefined();
-      expect(savePayload(SUMMARY, { ...draft, aggregateMode: 'chain' }).aggregateMode).toBe('chain');
+      expect(savePayload(SUMMARY, { ...draft, aggregateMode: 'rrf' }).aggregateMode).toBe('rrf');
     });
 
     it('counts a moved card as dirty, so the save button lights up', () => {
@@ -540,7 +540,7 @@ describe('a save carries only what the save is about', () => {
 
     it('counts a switched run mode as dirty', () => {
       const { nextDraft, isDirty } = card();
-      expect(isDirty(SUMMARY, { ...nextDraft(SUMMARY, 'tavily'), aggregateMode: 'chain' })).toBe(true);
+      expect(isDirty(SUMMARY, { ...nextDraft(SUMMARY, 'tavily'), aggregateMode: 'rrf' })).toBe(true);
     });
   });
 
@@ -1619,7 +1619,7 @@ describe('服务状态的三态', () => {
     const summary = {
       engine: 'exa',
       engines: {},
-      aggregateMode: 'rrf',
+      aggregateMode: 'chain',
       serve: { running: true, port: 52868 },
     };
     const view = render(summary);
@@ -1629,7 +1629,7 @@ describe('服务状态的三态', () => {
   });
 
   it('服务不在时渲染拉起按钮', () => {
-    const summary = { engine: 'exa', engines: {}, aggregateMode: 'rrf', serve: { running: false } };
+    const summary = { engine: 'exa', engines: {}, aggregateMode: 'chain', serve: { running: false } };
     const view = render(summary);
     const text = textOf(view.nodes).replace(/\s+/g, ' ');
     expect(text).toContain('Not running');
