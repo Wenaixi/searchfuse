@@ -186,8 +186,8 @@ async function followAndRead(
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     // 重定向后的每一跳都要重新过完整判据：否则从公网跳到 localhost 或
     // 字面私网 IP 就能绕过入口处的检查。
-    current = assertFetchTarget(current.href, { requester: 'local', allowPrivateNetwork });
-    await assertLocalResolvedTarget(current, allowPrivateNetwork);
+    current = assertFetchTarget(current.href, { allowPrivateNetwork });
+    await assertLocalResolvedTarget(current, { allowPrivateNetwork });
     let response: Response;
     try {
       // redirect: 'manual' 是刻意的：跳转必须由我们自己判定同源，不能交给 fetch 自动跟。
@@ -241,10 +241,7 @@ async function fetchNativePage(
   const allowPrivateNetwork = options.allowPrivateNetwork === true;
 
   try {
-    const url = assertFetchTarget(input, {
-      requester: 'local',
-      allowPrivateNetwork,
-    });
+    const url = assertFetchTarget(input, { allowPrivateNetwork });
     return await followAndRead(url, signal, timeoutMs, allowPrivateNetwork, callerSignal);
   } catch (error) {
     if (error instanceof Error) {

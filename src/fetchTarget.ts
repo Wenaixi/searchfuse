@@ -1,11 +1,14 @@
 // 抓取目标的唯一判据模块：云端引擎（firecrawl、keenable）与本地引擎（native）
 // 共用同一份「这个目标能不能抓」的判断，避免两处平行实现再次漂移。
 //
-// 三条口径由 requesters 共用，唯一差异是「是否做 DNS 解析预检」：
+// 三条口径由云端与本地共用：
 // 1. 只接受 http/https，URL 不能内嵌凭据，长度不得超过 2048；
-// 2. 本机与云元数据类主机名始终拒绝——这类目标无论在哪个 requester 下都不该访问；
+// 2. 本机与云元数据类主机名始终拒绝；
 // 3. allowPrivateNetwork 关闭时拒绝私有/保留网段；字面地址直接判，
-//    requester 为 local 时再解析一次 DNS 并把每个解析结果都判一遍。
+//    本地引擎再用 assertLocalResolvedTarget 解析一次 DNS 并把每个结果都判一遍。
+//
+// 这里没有「requester」这类身份字段：调用哪个函数就已经表达了身份差异
+// （同步的 assertFetchTarget 只管 URL，异步的 assertLocalResolvedTarget 补 DNS）。
 //
 // 为什么云端也要拒凭据：把带凭据的 URL 交给第三方爬虫等于把密码送给它。
 //
@@ -15,14 +18,16 @@
 import * as dns from 'dns/promises';
 import { BlockList, isIP } from 'node:net';
 
-export type RequesterKind = 'cloud' | 'local';
-
 export interface TargetPolicy {
-  requester: RequesterKind;
   allowPrivateNetwork: boolean;
 }
 
-/** URL 长度上限，与宿主抓页契约一致。 */
+/**
+ * URL 长度上限，与宿主抓页契约一致。
+ *
+ * 这是有意的行为变更：旧的云端实现没有长度限制，统一到同一个上限后
+ * 云端与本地对超长 URL 的判定一致。超长 URL 一律拒绝，不做截断。
+ */
 const MAX_URL_LENGTH = 2048;
 
 /** 天生指向本机或云元数据的主机名，任何情况下都不该访问。 */
@@ -121,7 +126,7 @@ export function isPrivateHostname(hostname: string): boolean {
 /**
  * 校验并归一化一个抓取目标；不合法时抛出。
  *
- * 注意：这里只做 URL 层面的判定，不发 DNS 查询。本地 requester 的解析预检由
+ * 注意：这里只做 URL 层面的判定，不发 DNS 查询。本地引擎的解析预检由
  * `assertLocalResolvedTarget` 补上——同步函数做不到 DNS。
  */
 export function assertFetchTarget(input: string, policy: TargetPolicy): URL {
@@ -145,15 +150,17 @@ export function assertFetchTarget(input: string, policy: TargetPolicy): URL {
     throw new Error('不允许 URL 内嵌凭据（credentials）。');
   }
 
-  const hostname = parsed.hostname;
-  if (isBlockedHostname(stripIpv6Brackets(hostname).trim().toLowerCase())) {
-    throw new Error(`拒绝访问受限主机：${stripIpv6Brackets(hostname)}。`);
+  // 归一化后的主机名这里要用三次（受限主机名判定、错误消息、私有网段判定），
+  // 只算一次，免得三处各写一遍同样的表达式。
+  const normalizedHost = stripIpv6Brackets(parsed.hostname).trim().toLowerCase();
+  if (isBlockedHostname(normalizedHost)) {
+    throw new Error(`拒绝访问受限主机：${normalizedHost}。`);
   }
   if (policy.allowPrivateNetwork) {
     return parsed;
   }
-  if (isPrivateHostname(hostname)) {
-    throw blockedAddressError(stripIpv6Brackets(hostname));
+  if (isPrivateHostname(normalizedHost)) {
+    throw blockedAddressError(normalizedHost);
   }
   return parsed;
 }
@@ -171,11 +178,11 @@ export function isFetchTargetAllowed(input: string, policy: TargetPolicy): boole
 /**
  * 本地引擎的 DNS 解析预检：主机名先解析，再把每个解析结果都判一遍。
  *
- * 云端爬虫够不到内网，所以 cloud 不需要这一步；字面 IP 已由 assertFetchTarget 判过，
+ * 云端爬虫够不到内网，所以云端不需要这一步；字面 IP 已由 assertFetchTarget 判过，
  * 这里只处理主机名。解析失败不在这里拦：真正的取数错误由 fetch 报，消息更有用。
  */
-export async function assertLocalResolvedTarget(url: URL, allowPrivateNetwork: boolean): Promise<void> {
-  if (allowPrivateNetwork) return;
+export async function assertLocalResolvedTarget(url: URL, policy: TargetPolicy): Promise<void> {
+  if (policy.allowPrivateNetwork) return;
   const hostname = stripIpv6Brackets(url.hostname);
   if (isIP(hostname) > 0) return;
 

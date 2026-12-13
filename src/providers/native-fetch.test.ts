@@ -3,8 +3,14 @@
 // 打桩会把整层跳过，测出来的是假绿。桩服务一律绑 127.0.0.1，Windows 上也能跑。
 import type { AddressInfo } from 'node:net';
 import http from 'node:http';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nativeFetchProvider } from './native-fetch.ts';
+
+// DNS 打桩只服务于「主机名解析到私有地址」那一类用例：本机网段预检是唯一
+// 会在真实发请求之前看解析结果的地方，测试它必须能控制解析结果。
+// 其余用例都用字面 IP（预检遇到 IP 字面量直接返回），不受影响。
+const { lookupMock } = vi.hoisted(() => ({ lookupMock: vi.fn() }));
+vi.mock('dns/promises', () => ({ lookup: lookupMock }));
 
 /** 一个测试期内的桩服务，close 幂等。 */
 interface StubServer {
@@ -32,7 +38,14 @@ function startStub(handler: http.RequestListener): Promise<StubServer> {
   });
 }
 
+beforeEach(() => {
+  lookupMock.mockReset();
+  // 默认解析到公网地址：只有明确 opt-in 的用例才让解析结果落在私有段。
+  lookupMock.mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+});
+
 afterEach(async () => {
+  vi.unstubAllGlobals();
   while (openServers.length > 0) {
     await openServers.pop()!.close();
   }
@@ -177,6 +190,35 @@ describe('native 抓取的行为', () => {
     await expect(
       fetchPage('http://127.0.0.1:1/', { allowPrivateNetwork: false }),
     ).rejects.toThrow(/私有/);
+  });
+
+  it('重定向后的第二跳解析到私有地址时被拦，不发请求', async () => {
+    // 为什么不用真实桩服务器：同源重定向的目标主机名必须和入口一致，而入口
+    // 一旦是字面私网 IP，在 allowPrivateNetwork 关闭时第一跳就被拦了，测不到
+    // 「第二跳」这一步。所以这里用公网主机名做入口、用 DNS 桩让同源的第二跳
+    // 解析到私有地址——这正是同源限制下仍能证明「跳到私有会被拦」的构造。
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+      const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calls.push(href);
+      if (href.endsWith('/start')) {
+        return new Response(null, { status: 302, headers: { location: '/next' } });
+      }
+      return new Response('internal body', {
+        status: 200,
+        headers: { 'content-type': 'text/plain' },
+      });
+    });
+    // 首跳公网、第二跳私有。若删掉每跳的 DNS 预检，第二跳会拿到 200，
+    // 这条用例就会从「拒绝」变成「成功」，从而变红。
+    lookupMock.mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }]);
+    lookupMock.mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }]);
+
+    await expect(
+      fetchPage('http://example.com/start', { allowPrivateNetwork: false }),
+    ).rejects.toThrow(/私有/);
+    // 第二跳在发请求之前就被拦下，所以只发出过一次请求。
+    expect(calls).toHaveLength(1);
   });
 });
 

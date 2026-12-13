@@ -4,31 +4,31 @@ import { describe, expect, it } from 'vitest';
 import { assertFetchTarget, isPrivateHostname } from './fetchTarget.ts';
 
 describe('fetchTarget 判据', () => {
-  // 凭据拒绝：云端与本地都必须拒——这是当前 native 缺的一条
-  it('两种 requester 都拒绝 URL 内嵌凭据', () => {
-    for (const requester of ['cloud', 'local'] as const) {
-      expect(() =>
-        assertFetchTarget('https://u:p@example.com/', { requester, allowPrivateNetwork: false }),
-      ).toThrow(/credentials|凭据/i);
-    }
+  // 凭据拒绝：云端与本地都必须拒——这条原先是 native 缺的。
+  it('拒绝 URL 内嵌凭据', () => {
+    expect(() =>
+      assertFetchTarget('https://u:p@example.com/', { allowPrivateNetwork: false }),
+    ).toThrow(/credentials|凭据/i);
   });
 
-  // 网段表唯一：240.0.0.0/4 原本只在云端表里有
-  it('两份 requester 对 240/4 判定一致', () => {
+  // 240.0.0.0/4 原本只在云端表里有，合并后本地也必须认它。
+  it('240/4 保留段判为私有', () => {
     expect(isPrivateHostname('240.1.2.3')).toBe(true);
   });
 
-  // 协议白名单
+  // 协议白名单。这里刻意用 hostname 非空的非 http 协议：`file:///etc/passwd`
+  // 的 hostname 是空串，会被「受限主机名」那条先拦住，协议门即使删掉测试也
+  // 照样绿，属假绿。ftp 的 hostname 是 example.com，拒绝理由只可能来自协议。
   it('拒绝非 http/https', () => {
     expect(() =>
-      assertFetchTarget('file:///etc/passwd', { requester: 'local', allowPrivateNetwork: true }),
-    ).toThrow();
+      assertFetchTarget('ftp://example.com/', { allowPrivateNetwork: true }),
+    ).toThrow(/http|protocol|协议/i);
   });
 
   // allowPrivateNetwork 放行
   it('放行开关打开时私有地址不抛', () => {
     expect(() =>
-      assertFetchTarget('http://192.168.1.1/', { requester: 'local', allowPrivateNetwork: true }),
+      assertFetchTarget('http://192.168.1.1/', { allowPrivateNetwork: true }),
     ).not.toThrow();
   });
 
