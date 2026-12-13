@@ -22,6 +22,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **URL 长度上限统一为 2048（有意的行为变更）**：旧云端实现没有长度限制，
   现在与本地引擎统一。超长签名 URL 会在 firecrawl/keenable 上被拒，而不是被
   发到上游再失败。
+- **`allowPrivateNetwork` 恢复可设并回显**（用户可感知）：抓页能力恢复后它是
+  `TargetPolicy` 的唯一输入，但 `config set` 仍以「抓页已移除」为由拒绝设置、
+  设置视图也刻意不显示。现在可以设置（接受 `true`/`false`/`on`/`off`），
+  且在 `config show` 里显示 `on (file)` / `off (default)`。
+- **云端抓页门禁收成单次调用 `assertCloudTarget`**：此前 `normalizeFetchUrl`
+  会以 `allowPrivateNetwork: true` 调用并解析，把私有网段判定跳过去，靠调用方
+  记得再补 `assertCloudFetchTarget`——两步舞没有任何东西约束。现在一次调用同时
+  做协议、凭据、私有网段三判，不存在 fail-open 路径。
+- **唤醒轮询策略上收到 `serveLink` 的 `pollUntilHealthy`**：此前 dsh 与 omp
+  各写一份轮询（间隔 500ms、上限 20s/15s），而 dsh 那份拿不到 `signal`，
+  用户在唤醒过程中取消要等最多 20 秒才被发现。现在轮询在 module 内统一实现，
+  每次探测后复检 `signal.aborted`。claude 侧本来就把等待交给宿主的
+  `process.run({timeoutMs})`、返回后只探一次，这次按事实保留其形状。
+
+### Fixed
+
+- **`isPrivateAddress` 保持 fail-closed 语义**：认不出的输入一律视为不可信。
+  收编时若简单别名到 `isPrivateHostname`，方向会反转成放行（fail-open）。
+- **云端入口门禁自己查凭据**：`assertCloudFetchTarget` 现在不再依赖调用方
+  先走 `normalizeFetchUrl`，任何入口都拦得住 URL 内嵌凭据。
+
+### Removed
+
+- **`isFetchTargetAllowed` 与 `isLocalOrPrivateTarget`**：前者是当初为满足判定
+  接口而加的投机导出、全仓零消费者；后者在 `assertCloudTarget` 收成唯一入口后
+  失去全部调用点。二者都是纯委托，删除不影响任何行为。
+
+## [0.3.0] - 2026-12-13
+  已经漂移——最实质的一条是 **URL 内嵌凭据只有云端拒**，而本地引擎恰恰能真正连内网。
+  两张私有网段表本身在边界项上也有差异（云端表用整数区间、native 用前缀表，
+  `240.0.0.0/4` 只在云端表显式列出）。合并后取两表并集，凭据拒绝对云端与本地
+  **同时**生效。
+- **URL 长度上限统一为 2048（有意的行为变更）**：旧云端实现没有长度限制，
+  现在与本地引擎统一。超长签名 URL 会在 firecrawl/keenable 上被拒，而不是被
+  发到上游再失败。
 
 ### Fixed
 
