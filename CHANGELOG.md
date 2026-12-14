@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
 ### Changed
 
 - **抓取目标判据收成单一 module `src/fetchTarget.ts`**：此前云端与本地各写一份，
@@ -37,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `process.run({timeoutMs})`、返回后只探一次，这次按事实保留其形状。
 
 ### Fixed
+
+- **claude 沙箱里的计时器**：第二轮把唤醒轮询收进 `serveLink` 时直接写了
+  `setTimeout`。claude 的 mod 沙箱只注入显式声明的全局（那里连 `process`
+  都没有），于是 `claude plugin validate` 报 `serveLink.ts:163 TS2304:
+  Cannot find name 'setTimeout'`。当时侥幸没崩（claude 传 `deadlineMs: 0`，
+  走不到那个分支），但任何人改那个参数都会让整条钩子在运行期失败。改成从
+  `globalThis` 按名字取、取不到就立刻 resolve。
 
 - **`isPrivateAddress` 保持 fail-closed 语义**：认不出的输入一律视为不可信。
   收编时若简单别名到 `isPrivateHostname`，方向会反转成放行（fail-open）。
@@ -580,7 +589,8 @@ CLI 一并如此。
   `rootDir`（否则退出码 2、`dsh/index.js` 不生成，包装不上）；undici 8 对
   `http://` 目标改用标准代理转发而非 CONNECT 隧道，测试里的假代理两条路都要接。
 
-[Unreleased]: https://github.com/Wenaixi/searchfuse/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Wenaixi/searchfuse/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Wenaixi/searchfuse/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Wenaixi/searchfuse/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/Wenaixi/searchfuse/compare/v0.2.2...v0.2.3
 [0.1.2]: https://github.com/Wenaixi/searchfuse/releases/tag/v0.1.2
