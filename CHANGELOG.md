@@ -12,6 +12,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-15
+
+### Changed
+
+- **`engines.dsh` 统一改为 `>=0.3.0-0 <=0.3.99`**：弃 `<0.3.0` 支持，
+  下界带 `-0` 是因为字面 `>=0.3.0` 在宿主 `includePrerelease` 判定下会拒掉
+  `0.3.0-rc.2`（当前官方最新发布，2026-12-15 实测），`-0` 表示放行 0.3.0 整条
+  预发布线（alpha/rc/正式版）但仍拒绝一切 0.3.0 以下版本；上界 `<=0.3.99` 把
+  支持域收在 0.3 系列内。必过 `0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、
+  `0.3.0`、`0.3.99`；必拒 `0.2.3-alpha.4`、`0.2.2-rc.5`、`0.3.100`、`0.4.0`
+  （`src/dshPlugin.test.ts` 用与宿主同源的 semver 与宿主 `evaluatePluginCompatibility`
+  双判，可失败检验：把区间改回 `>=0.2.2-rc.1 <=0.3.0-rc.3` 时 `0.3.0` 放行与
+  `0.2.3-alpha.4` 拒绝两条断言同时变红）。官方基线真值（2026-12-15）：DSH
+  最新 `0.3.0-rc.2`，cordis `4.2.0` 正式版，schemastery `3.20.0` 正式版，
+  客户端 React `^19.3.1`，Node v26。
+
+### Removed（兼容残留清理）
+
+- 版本门禁测试不再断言已弃的旧区间写法（旧下界 `>=0.2.2-rc.1`、旧上界
+  `<=0.3.0-rc.3`、裸版本号单点），改为断言新区间并显式拦旧写法回归。
+  全仓其余字面量经逐个核对均为历史记录（CHANGELOG 历史段落、CLAUDE.md
+  验证记录、docs/superpowers 历史计划）或与 `<0.3.0` 无关的业务词
+  （`mcp-engine`/`router`/`redact` 中的 fallback 指引擎回退链，不是宿主
+  兼容分支），不盲删；`ctx.root`/`agents.register`/`rewind`/React 18/
+  裸 `JSX.Element`/`useRef` 无初值在本仓均无命中，无可删的兼容残留代码。
+
+### Note
+
+- 本仓无 `peerDependencies` 声明（`@deepseek-ai/dsh`/`dsh-*`/`cordis`/
+  `schemastery`/`react` 均无 peer），故无 peer 下限可抬；
+  `devDependencies` 只有 `@deepseek-ai/cordis ~4.2.0`，无 `@deepseek-ai/dsh-*`
+  家族声明，无 rc.1 残留可刷，devDeps 不动。
+
 ## [0.4.0] - 2026-12-14
 
 ### Changed

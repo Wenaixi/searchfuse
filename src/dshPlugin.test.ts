@@ -288,40 +288,38 @@ describe('dsh plugin bundle', () => {
     expect(patch).toContain("name: '@wenaixi/searchfuse'");
     expect(patch).toContain('searchProvider: modsearch');
 
-    // engines.dsh 的上界必须是精确的「最高只支持到 0.3.0-rc.3」，不能是放行
-    // 整条预发布线的宽松写法。曾经写过三种错法：`<=0.2.3-alpha.4`（正好等于
-    // 当时版本）在宿主发 alpha.5 时静默跳过插件；`<0.3.0-0` 在 semver 里把
-    // `0.3.0-alpha.1` 判成不兼容；裸 `0.3.0-rc.3` 只认那一个点，连 alpha.1 都
-    // 拒掉。而宽松的 `<0.3.0` 会连 rc.4 一起放行，等于对未来任何 rc 无限表态。
-    // `<=0.3.0-rc.3` 是闭区间：alpha 与 rc.1/rc.2/rc.3 放行、正式版起停住，实测如此。
+    // engines.dsh 统一为 `>=0.3.0-0 <=0.3.99`：下界带 `-0` 是因为在
+    // includePrerelease 判定下字面 `>=0.3.0` 会把 0.3.0-rc.2（当前官方最新发布）
+    // 判成不兼容（已实测），而 `-0` 表示放行 0.3.0 整条预发布线（alpha/rc/正式版）
+    // 但仍拒绝一切 0.3.0 以下版本；上界 `<=0.3.99` 把支持域收在 0.3 系列内，
+    // 0.3.100 与 0.4.0 一律拒绝。旧写法的教训：`<=0.2.3-alpha.4`（正好等于当时
+    // 版本）在宿主发 alpha.5 时静默跳过插件；`<0.3.0-0` 在 semver 里把
+    // `0.3.0-alpha.1` 判成不兼容；裸版本号只认那一个点。详见 CHANGELOG [0.4.1]。
     const range = (pkg as { engines?: { dsh?: string } }).engines?.dsh ?? '';
-    expect(range).toMatch(/^>=0\.2\.2-rc\.1\s+<=0\.3\.0-rc\.3$/);
-    // 三种回归写法都要拦住：等于当时版本的闭区间、预发布上界、以及没有任何
-    // 比较符的裸版本号（后者不是一个合法区间，只认那一个点）。
-    expect(range).not.toMatch(/<=?0\.2\.3-alpha/);
+    expect(range).toMatch(/^>=0\.3\.0-0\s+<=0\.3\.99$/);
+    // 旧写法回归都要拦住：旧下界、裸版本号单点、以及带旧下界的闭区间上界。
+    expect(range).not.toMatch(/0\.2\.2-rc/);
     expect(range).not.toMatch(/<0\.3\.0-0/);
-    expect(range).not.toMatch(/<0\.3\.0(?!-)/);
+    expect(range).not.toMatch(/<=0\.3\.0-rc/);
   });
 
-  it('accepts 0.3.0-rc.3 as the top supported version and rejects later versions', () => {
+  it('accepts the whole 0.3.0 line and rejects everything below 0.3.0 or above 0.3.99', () => {
     // 这条不是读字符串，而是拿真实 semver 判定（与宿主同源、带 includePrerelease）。
-    // 上界写回宽松的 `<0.3.0` 时，`0.3.0-rc.4` 那条断言会立即变红——这正是
-    // restore-old-behavior 检验要看到的那一幕。
+    // 把区间改回旧的 `>=0.2.2-rc.1 <=0.3.0-rc.3` 时，0.3.0/0.3.99 的放行断言
+    // 与 0.2.3-alpha.4 的拒绝断言都会变红——这正是 restore-old-behavior 检验
+    // （可失败检验）要看到的那一幕。
     const pkg = JSON.parse(
       fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8'),
     ) as { engines?: { dsh?: string } };
     const range = pkg.engines?.dsh ?? '';
-    // 正向：下限与 0.3.0 预发布线都放行，最高到 rc.3（当前最高已发布为 rc.2，rc.3 预埋放行）。
-    for (const version of ['0.2.2-rc.1', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3']) {
+    // 正向：0.3.0 整条预发布线与正式版都放行，最高到 0.3.99。
+    for (const version of ['0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0', '0.3.99']) {
       expect(satisfiesRange(version, range), `${range} 必须放行 ${version}`).toBe(true);
     }
-    // 反向：rc.3 之后的一切都必须停住。rc.4 是最关键的一条——宽松写法会
-    // 错误接受它，而那正是精确上界要消灭的沉默放行。
-    for (const version of ['0.3.0-rc.4', '0.3.0', '0.3.1-alpha.1', '0.4.0-alpha.1']) {
+    // 反向：0.3.0 以下的一切与 0.3.99 之上的一切都必须停住。
+    for (const version of ['0.2.3-alpha.4', '0.2.2-rc.5', '0.3.100', '0.4.0']) {
       expect(satisfiesRange(version, range), `${range} 必须拦住 ${version}`).toBe(false);
     }
-    // 下限仍然成立：0.2.2-rc.1 是本插件最早支持的版本，0.2.1 必须拦住。
-    expect(satisfiesRange('0.2.1', range), `${range} 必须拦住 0.2.1`).toBe(false);
   });
 
   it('agrees with the host compatibility gate when a dsh install is present', async () => {
@@ -336,17 +334,16 @@ describe('dsh plugin bundle', () => {
     ) as { name: string; version: string; engines?: Record<string, string> };
     const manifest = { name: pkg.name, version: pkg.version, engines: pkg.engines };
     const verdicts: Array<[string, boolean]> = [
-      ['0.2.2-rc.1', true],
-      ['0.2.3-alpha.4', true],
       ['0.3.0-alpha.1', true],
       ['0.3.0-alpha.2', true],
       ['0.3.0-rc.1', true],
       ['0.3.0-rc.2', true],
-      ['0.3.0-rc.3', true],
-      ['0.3.0-rc.4', false],
-      ['0.3.0', false],
-      ['0.3.1-alpha.1', false],
-      ['0.4.0-alpha.1', false],
+      ['0.3.0', true],
+      ['0.3.99', true],
+      ['0.2.3-alpha.4', false],
+      ['0.2.2-rc.5', false],
+      ['0.3.100', false],
+      ['0.4.0', false],
     ];
     for (const [version, accepted] of verdicts) {
       const issue = boot.evaluatePluginCompatibility(manifest, {}, version);
