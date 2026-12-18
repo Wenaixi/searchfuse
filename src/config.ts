@@ -139,6 +139,13 @@ export interface ModsearchConfig {
    */
   allowPrivateNetwork?: boolean;
   /**
+   * 抓页引擎的尝试顺序（软偏好）。不写则用 ROLE_PREFERENCE.fetch。
+   *
+   * 配置层没有为它建 schema，但它是合法的顶层键：写在这里，`config set`
+   * 的白名单重建才不会把它丢掉（见 config-schema.ts 的 KNOWN_TOP_LEVEL_KEYS）。
+   */
+  fetchEngines?: string[];
+  /**
    * 每个宿主是否接入。`false` 表示不接管该宿主（dsh 不注册 search provider、
    * Claude Code 的 hook 直接放行、omp 的配置被 hosts sync 改回公网）。
    * 缺省视为接入。
@@ -1026,7 +1033,10 @@ export function setConfigValue(
       if (parsed === undefined) {
         throw new Error(`Invalid ${field} value: ${value}. Use true or false.`);
       }
-      if (field === 'enabled' && parsed) {
+      // 默认启用的引擎：enabled=true 就是「回到默认」，删键更干净。
+      // 默认关闭的引擎（OFF_UNLESS_ENABLED）反过来：删键会让它重新落回关闭，
+      // 用户点名打开它的那条命令就成了空操作，所以必须把显式 true 写进文件。
+      if (field === 'enabled' && parsed && !Object.hasOwn(OFF_UNLESS_ENABLED, engineName)) {
         const settings = config.engines?.[engineName];
         if (settings) {
           delete settings.enabled;

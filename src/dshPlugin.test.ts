@@ -1687,6 +1687,16 @@ describe('dsh settings card route', () => {
     expect(stage.providers).toHaveLength(1);
   });
 
+  it('skips both providers but keeps the route and tools when hosts.dsh.enabled is false', async () => {
+    // 三宿主 spec §6.1：hosts.dsh.enabled=false 只关 provider，不早退整个 apply。
+    await withConfig({ hosts: { dsh: { enabled: false } } }, async (handler, _file, stage) => {
+      expect(handler).toBeDefined();
+      expect(stage.providers).toHaveLength(0);
+      expect(stage.fetchProviders).toHaveLength(0);
+      expect(stage.namespaces.some((row) => row.ns === 'modsearch')).toBe(true);
+    });
+  });
+
 
   it('registers neither the route nor the namespace when the card is switched off', async () => {
     await withConfig(

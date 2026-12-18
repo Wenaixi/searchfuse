@@ -30,6 +30,10 @@ export const KNOWN_TOP_LEVEL_KEYS = [
   // 三宿主改造新增的两段。加在这里，`config set` 才不会把它们丢掉。
   'hosts',
   'serve',
+  // 抓页链的引擎顺序。fetchChain 从配置里读它，但配置层没有它的 schema；
+  // 不登记在这里，loadConfigFile 的白名单重建会在 CLI/kernel 路径上把它丢掉，
+  // 只有 dsh 卡片那条原样读文件的路径还能看见它。
+  'fetchEngines',
 ] as const;
 
 export type KnownTopLevelKey = (typeof KNOWN_TOP_LEVEL_KEYS)[number];

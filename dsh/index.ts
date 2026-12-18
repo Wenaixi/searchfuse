@@ -294,12 +294,35 @@ function hostStatuses(config: Bag): Bag {
 }
 
 export function apply(ctx: any, config: Bag = {}): void {
-  if (config.searchProvider !== false) {
-    registerSearchProvider(ctx, config);
-  }
-  if (config.fetchProvider !== false) {
-    registerFetchProvider(ctx, config);
-  }
+  // `hosts.dsh.enabled` 住在共享配置文件里，与 apply 收到的宿主配置是两层
+  // （三宿主 spec §6.1）：关掉它只关 provider，不早退整个 apply，因为设置
+  // 路由与工具仍是 Web 用户要用的。配置变化后由下面的监视器重新评估。
+  const hostProvidersEnabled = (): boolean => {
+    try {
+      return readModsearchConfig().hosts?.dsh?.enabled !== false;
+    } catch {
+      // 读不到就当开启：装这个插件就是为了接管搜索，读配置失败不该整体失效。
+      return true;
+    }
+  };
+  const providerDisposers: Array<() => void> = [];
+  const syncHostProviders = (): void => {
+    if (hostProvidersEnabled()) {
+      if (providerDisposers.length > 0) return;
+      if (config.searchProvider !== false) {
+        const dispose = registerSearchProvider(ctx, config);
+        if (dispose) providerDisposers.push(dispose);
+      }
+      if (config.fetchProvider !== false) {
+        const dispose = registerFetchProvider(ctx, config);
+        if (dispose) providerDisposers.push(dispose);
+      }
+      return;
+    }
+    for (const dispose of providerDisposers.splice(0).reverse()) dispose();
+  };
+  syncHostProviders();
+  const managesProviders = config.searchProvider !== false || config.fetchProvider !== false;
   // 两条热重载入口。它们登记在下面唯一的那套监视器上：插件自己拥有
   // ~/.searchfuse/config.json，宿主的 profile 重载信号永远不会为它触发，所以
   // 只能自己定时看一看。
@@ -318,10 +341,12 @@ export function apply(ctx: any, config: Bag = {}): void {
   if (config.engineTools !== false) {
     reloaders.push(registerEngineTools(ctx));
   }
-  if (reloaders.length > 0) {
+  if (reloaders.length > 0 || managesProviders) {
     // 唯一的监视器。文件一改，两边都看一眼；各自的签名比对决定谁真的需要重建
-    // 自己的工具，所以改 `mcp` 不会惊动引擎工具，反之亦然。
+    // 自己的工具，所以改 `mcp` 不会惊动引擎工具，反之亦然。宿主开关没有签名，
+    // 每次变化都重新评估（开→注册，关→注销）。
     watchModsearchConfigFile(ctx, () => {
+      syncHostProviders();
       for (const reload of reloaders) {
         try {
           reload();
@@ -434,7 +459,7 @@ function providerBudgets(config: Bag): Bag {
   return { timeoutMs, deadlineMs };
 }
 
-function registerSearchProvider(ctx: any, config: Bag): void {
+function registerSearchProvider(ctx: any, config: Bag): (() => void) | undefined {
   // 必须用 ctx.get('web') 而不是 `ctx.web`：cordis 4.2 的 ctx 是 Proxy，
   // 读一个没写进 inject 的服务属性会直接抛 `cannot get property "web"
   // without inject`——连 `ctx.web?.` 一起抛，因为取值发生在问号之前。
@@ -457,7 +482,7 @@ function registerSearchProvider(ctx: any, config: Bag): void {
   // apply 会撞上同 id 已注册，`dsh-web` 直接抛 `a web provider with id
   // "modsearch" is already registered`。同一个文件里 registerConfigRoute
   // 就是用 ctx.effect 持有 disposer 的，这里照同一范式。
-  ctx.effect(() => web.registerSearchProvider({
+  return ctx.effect(() => web.registerSearchProvider({
     id: 'modsearch',
     available: () => true,
     async search(request: Bag, signal?: AbortSignal): Promise<Bag> {
@@ -501,7 +526,7 @@ function registerSearchProvider(ctx: any, config: Bag): void {
  * 加载失败只让抓页缺席（`available()` 恒为 false，宿主不会选中空壳），
  * 不连带影响搜索与工具。
  */
-function registerFetchProvider(ctx: any, config: Bag): void {
+function registerFetchProvider(ctx: any, config: Bag): (() => void) | undefined {
   const web = typeof ctx.get === 'function' ? ctx.get('web') : ctx.web;
   if (typeof web?.registerFetchProvider !== 'function') {
     console.error('[searchfuse] web seam has no registerFetchProvider; fetch provider skipped');
@@ -534,7 +559,7 @@ function registerFetchProvider(ctx: any, config: Bag): void {
     }
   };
   load();
-  ctx.effect(() => web.registerFetchProvider({
+  return ctx.effect(() => web.registerFetchProvider({
     id: 'searchfuse',
     title: 'searchfuse',
     description: {

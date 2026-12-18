@@ -421,6 +421,27 @@ describe('config file', () => {
     expect(() => setConfigValue('tavily.enabled', 'maybe', p)).toThrow('Use true or false');
   });
 
+  it('keeps an explicit enabled true for an engine that is off unless enabled', () => {
+    // antigravity-cli 默认关闭（OFF_UNLESS_ENABLED），README 教的开启命令是
+    // `searchfuse config set engines.antigravity-cli.enabled true`。若 true 走
+    // 「删键回到默认」，删完仍是关的，那条命令就成了空操作。
+    const p = tempConfigPath();
+    setConfigValue('engines.antigravity-cli.enabled', 'true', p);
+    const config = loadConfigFile(p);
+    expect(config.engines?.['antigravity-cli']?.enabled).toBe(true);
+    expect(engineSettings('antigravity-cli', config, {}).enabled).toBe(true);
+  });
+
+  it('keeps fetchEngines across load and config set', () => {
+    // fetchChain 读 config.fetchEngines，但配置层没有它的 schema；
+    // 白名单重建一旦漏搬它，CLI/kernel 路径永远看不到用户写的顺序。
+    const p = tempConfigPath();
+    fs.writeFileSync(p, JSON.stringify({ fetchEngines: ['native', 'exa'] }));
+    expect(loadConfigFile(p).fetchEngines).toEqual(['native', 'exa']);
+    setConfigValue('engine', 'tavily', p);
+    expect(loadConfigFile(p).fetchEngines).toEqual(['native', 'exa']);
+  });
+
   it('coerces hand-written keylessFetch strings before routing reads them', () => {
     const p = tempConfigPath();
     fs.writeFileSync(p, JSON.stringify({ engines: { firecrawl: { keylessFetch: 'false' } } }));
