@@ -78,7 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Runner 因 `dshPlugin.test.ts` 导入尚未生成的 `../dist/config-view.js` 报 TS2882，
   0.4.2 首次 release 工作流因此失败。现统一先 `pnpm build` 再 `pnpm typecheck`
   与测试，`scripts/release-workflow.test.mjs` 新增顺序回归断言，`CONTRIBUTING.md`
-  同步说明干净检出与发布门禁的构建前置。
+  同步说明干净检出与发布门禁的构建前置。`docClaims.test.ts` 不再在干净检出上硬读
+  被忽略的 `CLAUDE.md`（本地存在时才核对）；`dshClient.test.ts` 的 `settle()` 改为
+  让出一个宏任务，修复 Node 22 Runner 上 `ensureServe` 的 `Response.text()` 链还没
+  结算就断言、把点击时的 `idle` 误当成最终状态的问题。
 - **含凭据的 omp `mcp.json` 一律写成 0600**：`writeAtomic` 新增可选 mode 参数，
   `syncOmpMcp` 显式传 `0o600`，不再沿用磁盘上原有的（可能是 0644 的）权限。
 - **校验失败的错误消息不再回显凭据**：`explicitProxy` 的代理 URL、`config set`

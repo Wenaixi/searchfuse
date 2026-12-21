@@ -109,11 +109,15 @@ function evaluate(globals: {
   return loaded;
 }
 
-/** A drained microtask queue: the card's fetch chains are promise-only. */
+/**
+ * 让出一个宏任务，等卡片已排队的 fetch / readResponse 链全部结算。
+ *
+ * 只 await 固定次数的 Promise.resolve() 依赖内部微任务层数：ensureServe 的
+ * readResponse 会 await Response.text() 读取流，在 Node 22 的 CI Runner 上
+ * 比本机 Node 26 多跨几个微任务，断言会提前看到点击时设的 idle。
+ */
 async function settle(): Promise<void> {
-  for (let i = 0; i < 10; i++) {
-    await Promise.resolve();
-  }
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
 const SUMMARY = {

@@ -261,15 +261,19 @@ describe('对外文案与代码事实一致', () => {
   it('维护者文档与现码一致：检索/启动/tsconfig/卡片/配置键说明', () => {
     const dshFiles = fs.readdirSync(new URL('../dsh', import.meta.url));
     expect(dshFiles.filter((name) => name.endsWith('.json'))).toEqual(['search-schema.json']);
-    const claude = read('CLAUDE.md');
-    expect(claude).not.toContain('fetch-schema.json');
-    expect(claude).not.toContain('三个 tsconfig');
-    expect(claude).toContain('四份 tsconfig');
-    expect(claude).toContain('search-schema.json');
-    expect(claude).toContain('spawnHidden.js');
-    expect(claude).not.toContain('SearXNG 一张');
-    expect(claude).not.toContain('`readiness`、`searxng`');
-    expect(claude).toContain('每实例一张');
+    // CLAUDE.md 是 gitignore 的本地维护记忆，干净检出与 CI 上不存在；
+    // 只有维护者机器上存在时才核对它，不能把缺失当成文档漂移。
+    if (fs.existsSync(new URL('../CLAUDE.md', import.meta.url))) {
+      const claude = read('CLAUDE.md');
+      expect(claude).not.toContain('fetch-schema.json');
+      expect(claude).not.toContain('三个 tsconfig');
+      expect(claude).toContain('四份 tsconfig');
+      expect(claude).toContain('search-schema.json');
+      expect(claude).toContain('spawnHidden.js');
+      expect(claude).not.toContain('SearXNG 一张');
+      expect(claude).not.toContain('`readiness`、`searxng`');
+      expect(claude).toContain('每实例一张');
+    }
     const arch = read('docs/architecture.md');
     expect(arch).not.toMatch(/dsh 与 Claude Code 都 spawn/);
     expect(arch).toContain('serve --ensure');
