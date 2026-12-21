@@ -163,6 +163,22 @@ describe('local release script gates', () => {
     }
   });
 
+  it('builds generated dist/dsh artifacts before typecheck and tests in CI and release paths', () => {
+    for (const file of ['ci.yml', 'release.yml']) {
+      const lines = readFileSync(join(root, '.github', 'workflows', file), 'utf8').split(/\r?\n/);
+      const buildAt = lines.findIndex((line) => /^\s*- run: pnpm build\s*$/.test(line));
+      const typecheckAt = lines.findIndex((line) => /^\s*- run: pnpm typecheck\s*$/.test(line));
+      expect(buildAt, `${file} build step`).toBeGreaterThan(-1);
+      expect(typecheckAt, `${file} typecheck step`).toBeGreaterThan(-1);
+      expect(buildAt, `${file} must build before typecheck on a clean checkout`).toBeLessThan(typecheckAt);
+    }
+    const buildAt = script.indexOf("runLoud('pnpm', ['build'])");
+    const typecheckAt = script.indexOf("runLoud('pnpm', ['typecheck'])");
+    expect(buildAt, 'release.mjs build gate').toBeGreaterThan(-1);
+    expect(typecheckAt, 'release.mjs typecheck gate').toBeGreaterThan(-1);
+    expect(buildAt, 'release.mjs must build before typecheck').toBeLessThan(typecheckAt);
+  });
+
   it('serializes concurrent release runs', () => {
     // 最小 YAML 结构解析：顶层 `concurrency:` 块里必须同时有 group 与
     // cancel-in-progress: false。缺了它，tag push 和手动 dispatch 并发时

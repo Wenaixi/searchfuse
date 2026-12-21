@@ -28,12 +28,14 @@ pnpm badges:check # DSH badge matches engines.dsh; also runs the badge self-chec
 node scripts/check-build-stamp.mjs  # confirm artifacts correspond to current inputs
 ```
 
-Several suites read gitignored build artifacts (`dist/kernel.js`,
-`dsh/index.js`, `dsh/client.js`). `pnpm test` rebuilds before running so those
-suites never validate stale output. `pnpm test:unit` first verifies the build
-stamp: when any build input changed since the last `pnpm build`, it exits with
-an error instead of running the suites on stale output. After changing source,
-run `pnpm build` before `pnpm test:unit`.
+Several suites read or import gitignored build artifacts (`dist/config-view.js`,
+`dist/kernel.js`, `dsh/index.js`, `dsh/client.js`). On a clean checkout run
+`pnpm build` before `pnpm typecheck` and before `pnpm test:unit`; otherwise
+typecheck reports `TS2882` for the missing `dist` module and runtime suites see
+missing generated files. `pnpm test` rebuilds before running so those suites
+never validate stale output. `pnpm test:unit` first verifies the build stamp:
+when any build input changed since the last `pnpm build`, it exits with an
+error instead of running the suites on stale output.
 
 Requires Node 22.19+. CI runs the full gate on Linux (Node 22, 24, 26) and Windows (Node 22, 26). Platform-specific test suites are gated in code with `SPAWNS_FAKE_CLI` and `expectPosixMode`.
 
@@ -72,9 +74,8 @@ documentation before changing the client.
 
 ## Releases
 
-The release gates are the same locally and in CI: `pnpm typecheck`, `pnpm lint`,
-`pnpm badges:check`, `pnpm build`, and `pnpm test:unit` (or `pnpm test`, which
-builds first). `pnpm release <version|patch|minor|major>` requires a clean
+The release gates are the same locally and in CI: `pnpm build`, `pnpm typecheck`,
+`pnpm lint`, `pnpm badges:check`, and `pnpm test:unit` (or `pnpm test`). `pnpm release <version|patch|minor|major>` requires a clean
 `main` branch, an unused tag and a non-empty CHANGELOG section, runs those
 gates, bumps the version and stamped version strings, refreshes the build
 stamp, then commits, tags and pushes. It does not publish to npm.

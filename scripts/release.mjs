@@ -85,13 +85,15 @@ if (notes.length < 20) {
 }
 
 console.log(`Releasing ${pkg.name} ${pkg.version} -> ${next}\n`);
+// dist/ 与 dsh/*.js 是 gitignore 的构建产物，测试源码会导入 ../dist 的类型并
+// 直接读生成文件；干净检出上必须先 build，再跑 typecheck 与 test。
+runLoud('pnpm', ['build']);
 runLoud('pnpm', ['typecheck']);
 runLoud('pnpm', ['test']);
 // release.yml 是发布前真正执行的流水线，它还会跑 lint 与 badges:check。
 // 本地脚本少这两道闸门，漂移就只能在 tag 推上去之后才暴露。
 runLoud('pnpm', ['lint']);
 runLoud('pnpm', ['badges:check']);
-runLoud('pnpm', ['build']);
 
 // --- from here on it is real ---
 

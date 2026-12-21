@@ -60,16 +60,17 @@ jobs:
       # the registry PUT because the request carried no credential.
       - run: npm install -g npm@11
       - run: pnpm install --frozen-lockfile
+      # build 必须在 typecheck 与 test 之前：dist/ 与 dsh/*.js 都是 gitignore
+      # 的产物，dshPlugin.test.ts 导入 ../dist/config-view.js 的类型并直接读
+      # dsh/client.js，kernel.contract.test.ts 跑真实 dist/kernel.js 子进程。
+      # 干净检出上先 typecheck 会报 TS2882（Cannot find module '../dist/config-view.js'）。
+      - run: pnpm build
       - run: pnpm typecheck
       # lint 与徽章门禁原本只写在 ci.yml 里，而本 fork 的 push 不触发 ci.yml，
       # 它们自 2026-11-26 起就没在 CI 上跑过。release 是唯一真正执行的流水线，
       # 发布前把这两道门禁补上。
       - run: pnpm lint
       - run: pnpm badges:check
-      # build 必须在 test 之前，与 ci.yml 同一个理由：dist/ 与 dsh/*.js 都是
-      # gitignore 的产物，checkout 之后不存在，而 dshClient.test.ts 直接读
-      # dsh/client.js、kernel.contract.test.ts 跑真实 dist/kernel.js 子进程。
-      - run: pnpm build
       # 上面已显式 build；test 脚本自身会再构建一次，这里只跑单测。
       - run: pnpm test:unit
       # Idempotent: a manual publish (e.g. during a registry or Actions

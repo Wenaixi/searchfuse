@@ -73,6 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **干净检出上先构建再类型检查与测试**：`ci.yml`、`release.yml` 与
+  `scripts/release.mjs` 原先把 `pnpm typecheck` 排在 `pnpm build` 前，新检出的
+  Runner 因 `dshPlugin.test.ts` 导入尚未生成的 `../dist/config-view.js` 报 TS2882，
+  0.4.2 首次 release 工作流因此失败。现统一先 `pnpm build` 再 `pnpm typecheck`
+  与测试，`scripts/release-workflow.test.mjs` 新增顺序回归断言，`CONTRIBUTING.md`
+  同步说明干净检出与发布门禁的构建前置。
 - **含凭据的 omp `mcp.json` 一律写成 0600**：`writeAtomic` 新增可选 mode 参数，
   `syncOmpMcp` 显式传 `0o600`，不再沿用磁盘上原有的（可能是 0644 的）权限。
 - **校验失败的错误消息不再回显凭据**：`explicitProxy` 的代理 URL、`config set`

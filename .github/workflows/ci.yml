@@ -69,12 +69,12 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      # build 必须在 test 之前：dist/ 与 dsh/*.js 都是 gitignore 的构建产物，
-      # 而 kernel.contract.test.ts 跑的是真实的 dist/kernel.js 子进程，
-      # dshPlugin.test.ts 直接读 dsh/index.js 与 dsh/client.js。
-      # 顺序反过来的话 checkout 之后这些文件根本不存在，测试会报 ENOENT。
+      # build 必须在 typecheck 与 test 之前：dist/ 与 dsh/*.js 都是 gitignore
+      # 的构建产物，而 dshPlugin.test.ts 会导入 ../dist/config-view.js 的类型、
+      # 直接读 dsh/index.js 与 dsh/client.js，kernel.contract.test.ts 跑真实的
+      # dist/kernel.js 子进程。顺序反过来的话干净检出上会报 TS2882 或 ENOENT。
       - run: pnpm build
+      - run: pnpm typecheck
       # test 脚本自身是 build + vitest；上面已显式 build 过，这里只跑单测，
       # 每条矩阵腿少一次 vite + tsc。
       - run: pnpm test:unit
