@@ -152,6 +152,11 @@ const KILL_GRACE_MS = 30_000;
 // 不能把回退引擎本该拿到的时间也耗掉。
 const DEADLINE_KILL_GRACE_MS = 5_000;
 
+// 整次 deadline 用墙钟 Date.now() 计算，而引擎超时计时器走独立的单调计时器；
+// 计时器可能比墙钟跨过 deadline.at 早不到 1ms 触发。保留 10ms 启动余量，
+// 避免预算已经耗尽的下一引擎拿到 1ms 预算被重新启动（Linux CI 实测竞态）。
+const DEADLINE_START_SLOP_MS = 10;
+
 /**
  * 某个来源的引擎全都没能作答。它携带每个引擎的尝试记录，好让多来源运行时
  * 能把这些记录呈现在该来源的 `attempts` 里，而不是把它们丢给抛错。
@@ -869,7 +874,7 @@ function attemptBudget(
   // 取整毫秒：起始时钟可能带小数，而这个值会被交给
   // AbortSignal.timeout，它不接受小数延迟。
   const remaining = Math.floor(deadline.at - Date.now());
-  if (remaining <= 0) {
+  if (remaining <= DEADLINE_START_SLOP_MS) {
     return null;
   }
   return {

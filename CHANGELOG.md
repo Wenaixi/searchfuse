@@ -73,6 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **整次运行 deadline 耗尽后不再以 1ms 预算启动下一个引擎**：`withinTime` 的超时
+  计时器走独立单调时钟，可能比墙钟 `Date.now()` 跨过 `deadline.at` 早不到 1ms
+  触发；此时 `attemptBudget()` 的 `remaining` 仍可能为 1–2ms，Linux CI 上
+  `a whole-run deadline skips engines after it is used up` 因此偶发启动 firecrawl
+  并收到第二个请求。现预留 10ms 启动余量，预算不足即视为已用尽并让下一引擎跳过。
 - **干净检出上先构建再类型检查与测试**：`ci.yml`、`release.yml` 与
   `scripts/release.mjs` 原先把 `pnpm typecheck` 排在 `pnpm build` 前，新检出的
   Runner 因 `dshPlugin.test.ts` 导入尚未生成的 `../dist/config-view.js` 报 TS2882，
