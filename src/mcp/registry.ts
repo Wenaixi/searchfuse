@@ -14,6 +14,7 @@
 import type { McpServerConfig, McpToolSpec } from './protocol.ts';
 import { McpConnection as Connection, isServerNameValid, publicToolName } from './protocol.ts';
 import { formatErrorWithCause } from '../util/errorCause.ts';
+import { maskUrlCredentials, redactSecrets } from '../util/redact.ts';
 
 /**
  * DSH 工具运行时接受的输出形状。
@@ -175,7 +176,10 @@ export async function registerMcpServers(
           // 用带 cause 的格式化：裸 fetch 抛的是 "fetch failed"，真正的
           // 原因（ENOTFOUND / ECONNREFUSED / TLS）藏在 cause 里。只取 message
           // 会让「连不上」永远看不出是 DNS 还是代理还是证书。
-          error: formatErrorWithCause(error),
+          error: redactSecrets(
+            maskUrlCredentials(formatErrorWithCause(error)),
+            Object.values(server.headers ?? {}),
+          ),
         };
       }
     }),
@@ -189,7 +193,7 @@ export async function registerMcpServers(
     const server = options.servers[serverKey] as McpServerConfig;
     const report: McpServerReport = {
       serverKey,
-      url: server.url,
+      url: maskUrlCredentials(server.url),
       connected: false,
       tools: [],
     };
@@ -261,11 +265,27 @@ export async function registerMcpServers(
             // 信号往下传，而不是在这里只看一眼就算数：只看一眼只能拦住还没
             // 出发的调用，拦不住已经在飞的请求。传下去之后，用户点停止，
             // fetch 会自己中止，服务端那边也就不会继续算下去。
-            return toolConnection.callTool(
+            const result = await toolConnection.callTool(
               tool.name,
               (args ?? {}) as Record<string, unknown>,
               exec?.signal,
             );
+            // 不能透传 MCP 的原始 result：宿主会用 output.schema 校验成功值
+            // （MCP_OUTPUT_SCHEMA 只允许 { content }，且 additionalProperties
+            // 为 false），带 structuredContent / _meta 的结果会整体被判非法。
+            // isError 的结果按宿主契约转成失败，并把服务端给的文本带进消息，
+            // 与官方 mcp-client 的做法一致。
+            const record = (result ?? {}) as { content?: unknown; isError?: unknown };
+            if (record.isError === true) {
+              const text = extractText(record.content);
+              throw new Error(
+                redactSecrets(
+                  text || `MCP tool ${tool.name} failed`,
+                  Object.values(server.headers ?? {}),
+                ),
+              );
+            }
+            return { content: Array.isArray(record.content) ? record.content : [] };
           },
         });
         if (typeof registered === 'function') {
@@ -274,16 +294,25 @@ export async function registerMcpServers(
         report.tools.push(name);
       } catch (error) {
         // 保留 claimed 里的名字：同服务器内后续同名工具仍应被视为已占用。
-        report.error = `tool name "${name}" could not be registered: ${
-          error instanceof Error ? error.message : String(error)
-        }`;
+        report.error = `tool name "${name}" could not be registered: ${redactSecrets(
+          error instanceof Error ? error.message : String(error),
+          Object.values(server.headers ?? {}),
+        )}`;
       }
     }
     report.connected = true;
     // 连接会保持打开：刚注册的工具每次使用都会调用它，在这里拆除会话
     // 会让每次工具调用都付出一次重新握手的代价。生命周期由插件的 fiber
     // 负责——调用方的一个 `ctx.effect` 会在卸载时关闭它。
-    keepAlive.push(connection);
+    //
+    // 但一条工具都没注册的连接没有使用者（工具全被 allowTools 过滤、或全部
+    // 重名被跳过）：它只会占着 socket、内存与服务端会话，直到卸载或下次
+    // 配置变更。立即释放它。
+    if (report.tools.length > 0) {
+      keepAlive.push(connection);
+    } else {
+      await connection.close().catch(() => undefined);
+    }
     reports.push(report);
   }
 

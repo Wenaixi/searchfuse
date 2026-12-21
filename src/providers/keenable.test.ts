@@ -1,7 +1,17 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isApiKeyFailure } from '../util/apiKeys.ts';
 import { resolveEngine } from './index.ts';
 import { executeKeenableSearch } from './keenable.ts';
+
+// 域名预检要查 DNS：与 firecrawl.test.ts 同一桩法。默认解析到公网地址，
+// 只有显式声明的用例解析到私有段。
+const { lookupMock } = vi.hoisted(() => ({ lookupMock: vi.fn() }));
+vi.mock('dns/promises', () => ({ lookup: lookupMock }));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -53,7 +63,7 @@ describe('keenable provider', () => {
     expect(calls[0].url).toBe('https://api.keenable.ai/v1/search/public');
     expect(calls[0].init.method).toBe('POST');
     const headers = calls[0].init.headers as Record<string, string>;
-    expect(headers['x-keenable-title']).toBe('modsearch');
+    expect(headers['x-keenable-title']).toBe('searchfuse');
     expect(headers['x-api-key']).toBeUndefined();
     expect(JSON.parse(calls[0].init.body as string)).toEqual({
       query: 'node 24 lts',
@@ -170,6 +180,15 @@ describe('keenable provider', () => {
     expect(message).not.toContain('keen_two');
   });
 
+  it('redacts a key echoed by a 200 non-JSON body before throwing', async () => {
+    const key = 'abcd1234';
+    // V8 只引用正文前 10 个字符：密钥放在开头，旧实现才真的会泄出它。
+    mockFetchJson({}, { text: `${key}<html>x-api-key header</html>` });
+    const error = await search({ apiKey: key }).catch((caught: unknown) => caught);
+    expect((error as Error).message).toMatch(/not valid JSON/);
+    expect((error as Error).message).not.toContain(key);
+  });
+
   it('keeps a server error retryable rather than a key failure', async () => {
     mockFetchJson({}, { status: 500, text: '{"error":"Internal server error"}' });
     const error = await search({ apiKey: 'keen_ok' }).catch((caught: unknown) => caught);
@@ -206,7 +225,7 @@ describe('keenable 抓页', () => {
     expect(calls[0].url).toBe('https://api.keenable.ai/v1/fetch/public');
     expect(calls[0].init.method).toBe('POST');
     const headers = calls[0].init.headers as Record<string, string>;
-    expect(headers['x-keenable-title']).toBe('modsearch');
+    expect(headers['x-keenable-title']).toBe('searchfuse');
     expect(headers['x-api-key']).toBeUndefined();
     expect(JSON.parse(calls[0].init.body as string).urls).toEqual([page]);
   });
@@ -220,6 +239,16 @@ describe('keenable 抓页', () => {
     const headers = calls[0].init.headers as Record<string, string>;
     expect(headers['x-api-key']).toBe('keen_one');
     expect(headers['x-keenable-title']).toBeUndefined();
+  });
+
+  it('抓页的 200 非 JSON 正文也先脱敏再抛', async () => {
+    const key = 'wxyz9876';
+    mockFetchJson({}, { text: `${key}<html>x-api-key header</html>` });
+    const error = await engine
+      .fetch!(page, options({ settings: { apiKey: key } }))
+      .catch((caught: unknown) => caught);
+    expect((error as Error).message).toMatch(/not valid JSON/);
+    expect((error as Error).message).not.toContain(key);
   });
 
   it('200 时把 markdown 正文映射成 text 结果，保留最终 URL 与截断标记', async () => {
@@ -294,29 +323,69 @@ describe('keenable 抓页', () => {
     expect((error as Error).message).toMatch(/private|私有|reserved/i);
   });
 
-  it('放行后私有网段才真的发请求', async () => {
-    const calls = mockFetchJson(fetchBody({ url: page, content: 'sent', truncated: false }));
+  it('allowPrivateNetwork 打开也绝不放行：私有网段永不发给云端', async () => {
+    const calls = mockFetchJson(fetchBody({ url: page, content: 'never sent', truncated: false }));
 
-    await engine.fetch!('http://10.0.0.5/internal', options({ allowPrivateNetwork: true }));
+    const error = await engine
+      .fetch!('http://10.0.0.5/internal', options({ allowPrivateNetwork: true }))
+      .catch((caught: unknown) => caught);
 
-    expect(calls).toHaveLength(1);
+    // 这个开关只影响本地抓取器；内网地址发给云端只有泄露，没有收益。
+    expect(calls).toHaveLength(0);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/private|私有|reserved/i);
+  });
+
+  it('尾点元数据主机名不会发给云端', async () => {
+    const calls = mockFetchJson(fetchBody({ url: page, content: 'never sent', truncated: false }));
+
+    const error = await engine
+      .fetch!('http://metadata.google.internal./', options({ allowPrivateNetwork: true }))
+      .catch((caught: unknown) => caught);
+
+    expect(calls).toHaveLength(0);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/受限|元数据|metadata|私有|blocked|拒绝/i);
+  });
+
+  it('域名解析到私有段时不发请求：只在内网解析的主机名也不交给云端', async () => {
+    const calls = mockFetchJson(fetchBody({ url: page, content: 'never sent', truncated: false }));
+    lookupMock.mockResolvedValueOnce([{ address: '10.0.0.5', family: 4 }]);
+
+    const error = await engine
+      .fetch!('https://wiki.corp.example/article', options())
+      .catch((caught: unknown) => caught);
+
+    expect(calls).toHaveLength(0);
+    expect((error as Error).message).toMatch(/私有|private|reserved/i);
   });
 
   it('响应 options.signal 的取消', async () => {
     vi.stubGlobal(
       'fetch',
-      (_url: string, init: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
+      (_url: string, init: RequestInit) => {
+        // 真实 fetch 对已中止的信号立即拒绝；桩必须复现这一点：DNS 预检
+        // 在请求之前还有一次 await，abort 可能恰好落在那段里。
+        if (init.signal?.aborted) {
+          return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+        }
+        return new Promise<Response>((_resolve, reject) => {
           init.signal?.addEventListener('abort', () =>
             reject(new DOMException('The operation was aborted.', 'AbortError')),
           );
-        }),
+        });
+      },
     );
 
     const controller = new AbortController();
     const pending = engine.fetch!(page, options({ signal: controller.signal }));
     controller.abort();
 
-    await expect(pending).rejects.toThrow(/keenable timed out/);
+    const error = await pending.then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect((error as Error).message).toMatch(/keenable cancelled\./);
+    expect((error as Error).message).not.toMatch(/timed out/);
   });
 });

@@ -132,28 +132,79 @@ export function withTempHome(): { home: string; restore: () => void } {
 }
 
 /**
+ * Ports undici's fetch refuses to connect to, copied verbatim from
+ * node_modules/undici/lib/web/fetch/constants.js (undici 8.13.1, `badPorts`).
+ * The spec behind it: https://fetch.spec.whatwg.org/#block-bad-port
+ *
+ * It is a copy rather than an import on purpose: constants.js is an internal
+ * file with no export entry, so importing it would tie the test scaffolding to
+ * undici's private layout and break silently on upgrade. Keep it in sync by
+ * hand when bumping undici.
+ */
+export const UNDICI_BAD_PORTS: ReadonlySet<number> = new Set(
+  [
+    '1', '7', '9', '11', '13', '15', '17', '19', '20', '21', '22', '23', '25', '37', '42', '43', '53',
+    '69', '77', '79', '87', '95', '101', '102', '103', '104', '109', '110', '111', '113', '115',
+    '117', '119', '123', '135', '137', '139', '143', '161', '179', '389', '427', '465', '512', '513',
+    '514', '515', '526', '530', '531', '532', '540', '548', '554', '556', '563', '587', '601', '636',
+    '989', '990', '993', '995', '1719', '1720', '1723', '2049', '3659', '4045', '4190', '5060',
+    '5061', '6000', '6566', '6665', '6666', '6667', '6668', '6669', '6679', '6697', '10080',
+  ].map(Number),
+);
+
+/**
+ * Listen on 127.0.0.1 with an OS-assigned ephemeral port, retrying until the
+ * port is not one undici's fetch refuses.
+ *
+ * `listen(0)` picks from the OS ephemeral range. On Windows that range is
+ * 1024-59999 (netsh int ipv4 show dynamicport tcp), which intersects the
+ * undici list above (2049, 3659, 4045, 4190, 5060, 5061, 6000). A stub server
+ * landing on one of those makes every fetch against it fail with
+ * `fetch failed; cause: bad port` -- randomly, roughly once per tens of
+ * thousands of listeners, and with no hint that the port is the culprit.
+ * Closing and re-listening is cheap and makes the stub deterministic.
+ *
+ * Resolves with the bound port; rejects if listening itself fails.
+ */
+export function listenOnSafePort(server: http.Server): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: Error) => reject(error);
+    server.once('error', onError);
+    const attempt = (): void => {
+      server.listen(0, '127.0.0.1', () => {
+        const address = server.address();
+        const port = address && typeof address === 'object' ? address.port : 0;
+        if (UNDICI_BAD_PORTS.has(port)) {
+          // 关掉再重试：同一个 server 对象可以重新 listen，端口会重新分配。
+          server.close(() => attempt());
+          return;
+        }
+        server.off('error', onError);
+        resolve(port);
+      });
+    };
+    attempt();
+  });
+}
+
+/**
  * A throwaway HTTP server on loopback that serves one page, so a fetch test can
  * exercise the real local engine without going online. Bind is 127.0.0.1, so the
  * caller must allow the private network on the fetch (allowPrivateNetwork).
  */
-export function startLocalPage(
+export async function startLocalPage(
   html: string,
   contentType = 'text/html; charset=utf-8',
 ): Promise<{ url: string; close: () => Promise<void> }> {
-  return new Promise((resolve) => {
-    const server = http.createServer((_req, res) => {
-      res.writeHead(200, { 'content-type': contentType });
-      res.end(html);
-    });
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = address && typeof address === 'object' ? address.port : 0;
-      resolve({
-        url: `http://127.0.0.1:${port}/`,
-        close: () => new Promise<void>((done) => server.close(() => done())),
-      });
-    });
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': contentType });
+    res.end(html);
   });
+  const port = await listenOnSafePort(server);
+  return {
+    url: `http://127.0.0.1:${port}/`,
+    close: () => new Promise<void>((done) => server.close(() => done())),
+  };
 }
 
 /** A signed-in Grok Build: the binary on PATH plus its auth file under HOME. */

@@ -8,8 +8,8 @@
 // 三条宿主契约，逐条对应下面的实现：
 // 1. `available()` 只做本地检查，绝不发网络请求；
 // 2. 非 2xx 是结果不是错误（状态码本身就是被抓取资源的状态）；
-// 3. 真正失败（无法安全获取或表述）才抛错，且抛出的错误要能带 `code`，
-//    宿主会按 code 归类，而不是去解析 message。
+// 3. 真正失败才抛错；取消必须带 AbortError 名字（宿主只认这个），
+//    普通 Error 上挂的 code 宿主不会读取。
 //
 // 不 import `@deepseek-ai/dsh-web`：本仓的插件半边是手写 JavaScript、不依赖
 // 任何宿主包（见 dsh/index.ts 顶部的说明），类型在这里按结构复述，宿主升级
@@ -65,6 +65,20 @@ const FETCH_DEADLINE_MS = 25_000;
 const FETCH_ENGINE_TIMEOUT_MS = 20_000;
 
 /**
+ * 取消错误。
+ *
+ * 宿主的工具管线只在 `error === signal.reason` 或 `error.name === 'AbortError'`
+ * 时把异常识别为取消（`pipeline.ts` 的 `isUnclassifiedCancellation`），而
+ * `code` 只从 `HarnessError` 上读取。普通 Error 挂 `code` 既不会被归类，
+ * 取消还会被当成一次普通工具失败。
+ */
+function canceledError(): Error {
+  const error = new Error('抓取已取消。');
+  error.name = 'AbortError';
+  return error;
+}
+
+/**
  * 把抓页链包装成宿主可注册的 fetch provider。`id` 固定为 `searchfuse`，
  * 与 `cordis.patch.yml` 里 `fetchProvider` 指向的值是同一个字符串。
  *
@@ -90,7 +104,7 @@ export function toWebFetchProvider(
     async fetch(request, signal) {
       // 宿主放弃了就不要继续试引擎：链已经没意义了，继续只是白占预算。
       if (signal?.aborted) {
-        throw new Error('抓取已取消。');
+        throw canceledError();
       }
       let output: EngineFetchOutput;
       try {
@@ -118,16 +132,24 @@ export function toWebFetchProvider(
 }
 
 /**
- * 把链抛出的错误转成宿主契约里那种「带 code 的错误」。
+ * 把链抛出的错误转成宿主契约里那种错误。
  *
- * 不 import 宿主的 `WebError` 类：本插件零宿主依赖，且 `WebError` 只多了一个
- * `code` 字段。宿主判断失败类别靠 `code`（`WEB_PROVIDER_ERROR` 是它自己
- * provider 用的同一个值），所以这里复述那个字段就够了。同时保留 `cause`，
+ * 宿主不会读取普通 Error 上的 `code`：`pipeline.ts` 的 `errorInfo()` 只在
+ * `error instanceof HarnessError` 时取 `info.code`，取消也只认
+ * `error === signal.reason` 或 `error.name === 'AbortError'`。本插件零宿主
+ * 依赖，不去 import `HarnessError` / `WebError`，而是直接产成宿主认得的
+ * 形状：取消时把 name 标成 `AbortError`，其余失败保留 `WEB_PROVIDER_ERROR`
+ * 作为本地诊断字段（日志与测试可读，宿主不据此归类）。同时保留 `cause`，
  * 宿主与日志都能继续往下追。
  */
 function webProviderError(cause: unknown, signal?: AbortSignal): Error {
   const message = cause instanceof Error ? cause.message : String(cause);
   const error = new Error(message, { cause }) as Error & { code?: string };
-  error.code = signal?.aborted ? 'WEB_ABORTED' : 'WEB_PROVIDER_ERROR';
+  if (signal?.aborted) {
+    error.name = 'AbortError';
+    error.code = 'WEB_ABORTED';
+  } else {
+    error.code = 'WEB_PROVIDER_ERROR';
+  }
   return error;
 }

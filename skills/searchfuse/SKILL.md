@@ -1,7 +1,7 @@
 ---
 name: searchfuse
 description: "Plug-in web search for models without native web access. Use whenever the task needs current information, external facts, or source links, and the active model/harness has no native search tool. Runs the searchfuse CLI to return structured JSON evidence. Also use when the user asks how to install or configure searchfuse, or wants to switch engines or add a key."
-compatibility: Requires network access and one of node 22+/npx, bun/bunx, or a preinstalled searchfuse binary on PATH.
+compatibility: Requires network access and one of node 22.19+/npx, bun/bunx, or a preinstalled searchfuse binary on PATH.
 allowed-tools: Bash
 ---
 
@@ -39,11 +39,11 @@ Nothing else needs setting up first: searchfuse works with no config file. Web s
 
 ### If you cannot run the launcher script
 
-Some harnesses forbid running scripts. Reason through the same order by hand and run the first line that works (the pinned version is 0.4.1):
+Some harnesses forbid running scripts. Reason through the same order by hand and run the first line that works (the pinned version is 0.4.2):
 
-1. A `searchfuse` on `PATH` whose major version is 0 and is at least 0.4.1: `searchfuse <args>`.
-2. Otherwise, if `npx` exists: `npx --yes --package @wenaixi/searchfuse@0.4.1 searchfuse <args>`.
-3. Otherwise, if `bunx` exists: `bunx --bun @wenaixi/searchfuse@0.4.1 <args>`.
+1. A `searchfuse` on `PATH` whose major version is 0 and is at least 0.4.2: `searchfuse <args>`.
+2. Otherwise, if `npx` exists: `npx --yes --package @wenaixi/searchfuse@0.4.2 searchfuse <args>`.
+3. Otherwise, if `bunx` exists: `bunx --bun @wenaixi/searchfuse@0.4.2 <args>`.
 4. Otherwise none of these runtimes is here. Tell the user no JavaScript runtime was found and that installing Node 22.19+ (https://nodejs.org) or Bun (https://bun.sh) is the next step. Do not claim searchfuse itself failed.
 
 `references/runtime.md` documents the version pin, the compatibility rule, and the diagnostic fields.
@@ -66,11 +66,11 @@ One job, with its engines:
 
 | Role | Engines (best first) | Notes |
 | :-- | :-- | :-- |
-| search the web | `firecrawl`, `keenable`, `anysearch`, `youcom`, `searxng`, `antigravity-cli`, `tavily`, `exa` | Firecrawl works keyless with no signup (1,000 free credits/month), and so do Keenable (1,000 requests/hour, shared per IP), AnySearch (anonymous quota, rate-limited), and You.com (100 searches/day, shared per IP). SearXNG uses a bundled instance by default, no key needed. agy is free with a browser sign-in but off unless enabled. Tavily, Exa, and a free Firecrawl or Keenable key add personal quotas. |
+| search the web | `firecrawl`, `keenable`, `anysearch`, `youcom`, `antigravity-cli`, `tavily`, `exa` | Firecrawl works keyless with no signup (1,000 free credits/month), and so do Keenable (1,000 requests/hour, shared per IP), AnySearch (anonymous quota, rate-limited), and You.com (100 searches/day, shared per IP). agy is free with a browser sign-in but off unless enabled. Tavily, Exa, and a free Firecrawl or Keenable key add personal quotas. |
 
-searchfuse picks per role from what is installed and falls through on failure, so do not probe first: run the command and read `results[].engine` to see who answered. By default it runs in fusion mode: several engines answer at once and their ranked lists are merged, so `engine` is a comma-separated list and each item carries `foundIn`.
+searchfuse picks per role from what is installed and falls through on failure, so do not probe first: run the command and read `results[].engine` to see who answered. By default it runs one engine at a time (chain mode): `engine` is a single name and `attempts` records each try. With `aggregate.mode: rrf` in the config it runs in fusion mode instead: several engines answer at once and their ranked lists are merged, so `engine` is a comma-separated list and each item carries `foundIn`.
 
-- Quota cooldown failover is on by default. When an engine hits its quota, searchfuse moves it to the back of the chain until it recovers and fails over to a healthy engine, noting who is cooling and until when in `warnings`. A cooling engine is never dropped, only tried last, so it still answers when everything else fails. `searchfuse state clear` forgets the cooldowns, `searchfuse config set cooldown off` disables the behavior, and `searchfuse doctor` shows what is cooling.
+- Quota cooldown failover is on by default. In chain mode (the default) a cooling engine moves to the back of the chain until it recovers and searchfuse fails over to a healthy engine, noting who is cooling and until when in `warnings`; it is never dropped, only tried last, so it still answers when everything else fails. In fusion mode (`aggregate.mode: rrf`) a cooling engine is skipped for that run instead, and the reason is listed in `warnings` (it returns automatically once the quota recovers). `searchfuse state clear` forgets the cooldowns, `searchfuse config set cooldown off` disables the behavior, and `searchfuse doctor` shows what is cooling.
 - Setup and key questions: follow `references/configure.md` and run the commands for the user.
 
 ## Workflow
@@ -83,22 +83,47 @@ searchfuse picks per role from what is installed and falls through on failure, s
 
 ## Output Contract
 
+链式（默认形状，`attempts` 记录每次尝试）：
+
 ```json
 {
   "mode": "search",
   "query": "...",
-  "url": null,
   "results": [
     {
       "source": "web",
       "requestedSource": "web",
-      "engine": "firecrawl,keenable,anysearch,youcom,searxng",
+      "engine": "firecrawl",
       "status": "ok",
-      "summary": "Fused 12 result(s) from 5 engine(s) ... Read items for the sources.",
-      "items": [{ "title": "...", "url": "...", "snippet": "...", "source": "example.com", "foundIn": ["firecrawl", "keenable"] }],
-      "uncertainty": ["gaps, conflicts, staleness", "keenable: 处于冷却期，本次未参与"],
+      "summary": "12 result(s) from firecrawl. Read items for the sources.",
+      "items": [{ "title": "...", "url": "https://...", "snippet": "...", "source": "example.com" }],
+      "uncertainty": ["gaps, conflicts, staleness"],
       "warnings": ["how the answer was routed: fallbacks, degrades, config typos"],
-      "attempts": [],
+      "attempts": [{ "engine": "firecrawl", "ok": true, "durationSeconds": 2.1 }],
+      "durationSeconds": 5.5
+    }
+  ],
+  "meta": { "generatedAt": "...", "durationSeconds": 5.6 }
+}
+```
+
+融合形状（`aggregate.mode: rrf`；`attempts` 记录每个参与引擎实际发出的请求，条目带 `score` 与 `foundIn`，路由失败与冷却进 `warnings`）：
+
+```json
+{
+  "mode": "search",
+  "query": "...",
+  "results": [
+    {
+      "source": "web",
+      "requestedSource": "web",
+      "engine": "firecrawl,exa",
+      "status": "ok",
+      "summary": "Fused 12 result(s) from 2 engine(s) (firecrawl, exa) for \"...\". Read items for the sources; each item's foundIn names the engines that returned it.",
+      "items": [{ "title": "...", "url": "https://...", "snippet": "...", "source": "example.com", "score": 0.0328, "foundIn": ["firecrawl", "exa"] }],
+      "uncertainty": [],
+      "warnings": ["keenable: 处于冷却期，本次未参与（配额恢复后自动回归）"],
+      "attempts": [{ "engine": "firecrawl", "ok": true, "durationSeconds": 1.4, "credits": 2 }, { "engine": "exa", "ok": true, "durationSeconds": 2.1, "cost": 0.007 }],
       "durationSeconds": 5.5
     }
   ],
@@ -108,13 +133,13 @@ searchfuse picks per role from what is installed and falls through on failure, s
 
 `results` is always an array, even for a single source, so the shape never changes. `source` is the corpus the evidence actually came from, `requestedSource` is what was asked for, `engine` names who answered, and `status` is `ok`, `degraded`, or `unavailable`. Read `status` before trusting a source: `degraded` means some engines failed and the results come from the ones that answered — incomplete, not second-hand. `uncertainty` is the engine's doubt about the facts, `warnings` is routing and runtime notices (see step 4), and `attempts` records each engine tried and whether it worked.
 
-**Fusion is the default shape.** `engine` is a comma-separated list, `attempts` is always empty (failures and skips go into `uncertainty`, worded as "did not take part" rather than "failed"), and each item carries `foundIn` and a fusion `score`. Chain mode (`-e <engine>` or `aggregate.mode chain`) is the other shape: a single `engine` name, a populated `attempts`, no `foundIn`.
+**Chain is the default shape.** `engine` is a single name, `attempts` records each engine tried and whether it worked, and items carry no `foundIn`. Fusion mode (`aggregate.mode: rrf`) is the other shape: a comma-separated `engine` list of the engines that answered, `attempts` recording each request actually made (with duration, cost or credits, and the original key index for multi-key engines), and each item carrying `foundIn` and a fusion `score`. Routing failures, skips and cooldown notices go into `warnings` (worded as "did not take part" rather than "failed"); `uncertainty` stays reserved for doubts about the facts. `-e <engine>` pins one engine and also produces the chain shape.
 
 ## Failure Handling
 
 Every error this CLI prints names its cause, and most already name the fix, so read the message first. When setup is the suspect, run `searchfuse doctor` (spends no quota): it reports each engine's readiness per role and the config in effect, with a fix command for anything missing. `--json` gives a machine-readable report.
 
-- `Every engine for the web source failed`: read the attempt list. A bare install includes keyless Firecrawl, Keenable, AnySearch, You.com, and the bundled SearXNG, so this means runtime failures such as no network, timeout, or exhausted limits rather than missing setup.
+- `Every engine for the web source failed`: read the attempt list. A bare install includes keyless Firecrawl, Keenable, AnySearch, and You.com, so this means runtime failures such as no network, timeout, or exhausted limits rather than missing setup.
 - `Every engine for the <source> source failed`: each engine's failure is listed, and `attempts` in a returned entry carries the same per-engine errors. Act on the first fixable one.
 - Quota exhausted (agy weekly quota, or `exa`/`firecrawl`/`keenable` out of credits, or Keenable's hourly or You.com's daily keyless allowance used up): not fatal when another search engine is set up, since search falls through on its own and cooldown moves the spent engine to the back. Otherwise relay the reset time from the message.
 - Timeouts: retry once with `--timeout 300000`. If it still fails, report the exact error instead of answering from stale memory.

@@ -162,4 +162,27 @@ describe('同目录 = 同服务', () => {
     expect(second.port).not.toBe(first.port);
     expect(identity.ports).toContain(second.port);
   });
+
+  it('候选端口全部被占时，错误消息点名真实端口而不是 Port 0', async () => {
+    const temp = withTempHome();
+    restore = temp.restore;
+    const blocker = await startServe({ port: 0, token: 'a', idleExitSeconds: 0 });
+    openHandles.push(blocker);
+    // 只给一个已被占用的候选：portQueue 耗尽后的错误分支拿到的是它。
+    // options.port 是 0，旧实现于是把消息写成「Port 0 could not be bound」，
+    // 把用户引去查 netstat :0。
+    const error = await startServe({
+      port: 0,
+      token: 'b',
+      idleExitSeconds: 0,
+      candidatePorts: [blocker.port],
+    }).then(
+      () => undefined,
+      (reason: Error) => reason,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(error?.message).toContain(`Port ${blocker.port} could not be bound`);
+    expect(error?.message).toContain(`:${blocker.port}`);
+    expect(error?.message).not.toContain('Port 0');
+  });
 });

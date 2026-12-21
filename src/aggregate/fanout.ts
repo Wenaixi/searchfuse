@@ -1,4 +1,5 @@
 import type { EngineRequest, SearchEngine } from '../providers/index.ts';
+import { redactSecrets } from '../util/redact.ts';
 import type { RankedList } from './rrf.ts';
 
 /** 一个要运行的引擎，配置与纳入规则都已经解析好。 */
@@ -16,6 +17,19 @@ export interface FanoutOptions {
   skipped?: string[];
 }
 
+/** 每个引擎本次运行的结局：既给冷却层原始原因，也给结果组装层耗时、用量与安全文本。 */
+export interface FanoutOutcome {
+  engine: string;
+  ok: boolean;
+  reason?: unknown;
+  /** 失败或被截止时间/取消中止时的最终展示文本（已脱敏、不含引擎名前缀）。 */
+  error?: string;
+  /** 该引擎本次结算耗时（秒）；成功、失败与 stopped 都有值。 */
+  durationSeconds: number;
+  /** 成功时 EngineOutput.meta.usage 原样透传（exa 的美元、firecrawl 的额度等）。 */
+  usage?: unknown;
+}
+
 export interface FanoutResult<T> {
   outputs: RankedList<T>[];
   failures: string[];
@@ -30,7 +44,7 @@ export interface FanoutResult<T> {
    * 早先只有 `failures`，于是融合路径根本没机会记冷却：`state.json` 永远是
    * 空的，被额度耗尽的引擎每跑一次都被重新撞一遍。
    */
-  outcomes: Array<{ engine: string; ok: boolean; reason?: unknown }>;
+  outcomes: FanoutOutcome[];
 }
 
 /**
@@ -69,7 +83,11 @@ export async function fanout<T extends { url?: string; snippet?: string }>(
     throw new Error('No engine was available to run. Check engine availability and settings.');
   }
 
-  const deadline = AbortSignal.timeout(totalDeadlineMs);
+  // AbortSignal.timeout 只收 1..4294967295 的整数。配置层已经夹过一次，
+  // 但 fanout 是导出的公共函数，调用方仍可能给小数或超大值：在这里再兜一次，
+  // 免得 RangeError 被误读成引擎故障。
+  const boundedDeadlineMs = Math.min(Math.max(1, Math.floor(totalDeadlineMs)), 4_294_967_295);
+  const deadline = AbortSignal.timeout(boundedDeadlineMs);
   const linked =
     cancelSignal === undefined ? deadline : AbortSignal.any([cancelSignal, deadline]);
   // 归因只看这两份精确信息：预算先到是超时，外部先到是取消。
@@ -88,29 +106,42 @@ export async function fanout<T extends { url?: string; snippet?: string }>(
 
   const settled = await Promise.all(
     targets.map(async ({ engine, settings }, index) => {
+      const startedAt = Date.now();
       const execution = Promise.resolve(
-        engine.execute!({ ...request, settings, signal: linked } as EngineRequest),
+        // 每引擎的模型优先权：整轮显式指定的 model 最高，其次该引擎自己的
+        // settings.model，最后交给引擎的默认值。融合路径早先只传整轮 model，
+        // 配置里写的 per-engine model 在 rrf 模式下被静默丢掉。
+        engine.execute!({
+          ...request,
+          model: request.model ?? settings.model,
+          settings,
+          signal: linked,
+        } as EngineRequest),
       )
         .then((output) => ({ status: 'fulfilled' as const, output }))
         .catch((reason: unknown) => ({ status: 'rejected' as const, reason }));
       const outcome = await Promise.race([execution, raceStop]);
-      return { index, name: engine.name, outcome };
+      // 耗时必须在这里量。等 Promise.all 全部结算后再取 Date.now()，每个引擎
+      // 都被记成最慢那个（或截止时间）的耗时，attempts 与 SourceResult 的
+      // durationSeconds 于是集体失真。
+      const finishedAt = Date.now();
+      return { index, name: engine.name, outcome, startedAt, finishedAt };
     }),
   );
 
   const outputs: RankedList<T>[] = [];
   const failures: string[] = [];
-  const outcomes: Array<{ engine: string; ok: boolean; reason?: unknown }> = [];
-  for (const { name, outcome } of settled) {
+  const outcomes: FanoutOutcome[] = [];
+  for (const { name, outcome, startedAt, finishedAt } of settled) {
+    const durationSeconds = (finishedAt - startedAt) / 1000;
     if (outcome === 'stopped') {
-      failures.push(
-        cancelledByCaller()
-          ? `${name}: the run was cancelled before this source answered.`
-          : `${name}: timed out after ${totalDeadlineMs} ms.`,
-      );
+      const text = cancelledByCaller()
+        ? 'the run was cancelled before this source answered.'
+        : `timed out after ${boundedDeadlineMs} ms.`;
+      failures.push(`${name}: ${text}`);
       // 超时与取消都不是配额失败，带一个 undefined reason 让上层知道
       // 这个引擎「没答上」但「不该记冷却」。
-      outcomes.push({ engine: name, ok: false });
+      outcomes.push({ engine: name, ok: false, error: text, durationSeconds });
       continue;
     }
     if (outcome.status === 'fulfilled') {
@@ -119,13 +150,17 @@ export async function fanout<T extends { url?: string; snippet?: string }>(
         ? ((result as { items: T[] }).items)
         : [];
       outputs.push({ engine: name, items });
-      outcomes.push({ engine: name, ok: true });
+      const usage = (outcome.output as { meta?: { usage?: unknown } } | undefined)?.meta?.usage;
+      outcomes.push({ engine: name, ok: true, durationSeconds, ...(usage !== undefined ? { usage } : {}) });
       continue;
     }
     const reason = outcome.reason;
     const text = reason instanceof Error ? reason.message : String(reason);
-    failures.push(`${name}: ${text}`);
-    outcomes.push({ engine: name, ok: false, reason });
+    // 引擎自己已经脱敏过一轮，但这里不知道任何具体密钥；形状规则仍能
+    // 兜住回显出来的 Bearer/token 形态，避免凭据随 failures 进模型上下文。
+    const safeError = redactSecrets(text);
+    failures.push(`${name}: ${safeError}`);
+    outcomes.push({ engine: name, ok: false, reason, error: safeError, durationSeconds });
   }
 
   if (outputs.length === 0) {
@@ -141,4 +176,3 @@ export async function fanout<T extends { url?: string; snippet?: string }>(
 
   return { outputs, failures, skipped, outcomes };
 }
-

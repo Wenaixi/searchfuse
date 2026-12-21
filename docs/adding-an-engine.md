@@ -122,35 +122,46 @@ export const parallelProvider = createMcpEngine({
 
 - 引擎需要**专属字段**（如 baseURL 之外的签名参数）→ 改 `src/config.ts` 的
   `EngineSettings` 与 `src/providers/index.ts` 的读取
-- 引擎要出现在**设置卡片**里 → 改 `dsh/client.ts` 的 `CARD_ENGINES` 与 locale 文案
+- 引擎要出现在**设置卡片**里 → 同时改 `dsh/index.ts` 的 `CARD_ENGINES`、`dsh/client.ts` 的 `ENGINES` 与 locale 文案
 
 ---
 
 ## 五、抓页能力：让一个引擎也能读网页
 
-引擎能抓页时，加一个可选 `fetch` 实现与角色声明即可：
+`createHttpEngine(spec)` 只产出搜索能力：它返回的对象写死了 `roles: ['search']`
+（`src/providers/http-engine.ts`），而 `HttpEngineSpec` 目前没有 `fetch` 选项。
+所以抓页不能在 spec 里声明，要在它返回的 `SearchEngine` 上补齐：
 
 ```ts
+import { createHttpEngine, type HttpEngineSpec } from './http-engine.ts';
+import type { EngineFetchOutput, SearchEngine } from './index.ts';
+
 const spec: HttpEngineSpec = {
   // ...搜索部分同上
-  fetchRoles: ['fetch'],           // 让该引擎进 enginesForRole('fetch')
+};
+
+export const bochaProvider: SearchEngine = {
+  ...createHttpEngine(spec),
+  roles: ['search', 'fetch'],           // 让该引擎进 enginesForRole('fetch')
+  fetchRequirement: 'set a Bocha key',  // 抓页缺什么时给人看的一句话
+  fetch: async (url, options): Promise<EngineFetchOutput> => {
+    // 真实实现参照 src/providers/firecrawl.ts 的 firecrawlFetch：
+    // 先过 assertCloudTarget（私有网段不发给云端），再带着
+    // resolveExplicitProxy(options.settings.proxy) 与
+    // timeoutOrCancel(options.timeoutMs, options.signal) 发请求。
+    return { url, statusCode: 200, kind: 'html', content: '', truncated: false };
+  },
 };
 ```
 
-或手写（本地/子进程引擎）：
-
-```ts
-fetch: async (url, options) => ({
-  url, statusCode: 200, kind: 'html', content, truncated: false,
-})
-```
+纯本地或子进程引擎不需要 `createHttpEngine`，直接手写整个 `SearchEngine` 对象即可。
 
 三条不能违背的语义：
 
 1. **非 2xx 是结果不是错误**：`statusCode` 原样返回。宿主契约明文如此，
    当成错误抛出会让 `web_fetch` 的行为与宿主不一致。
-2. **私有网段不发给云端引擎**：`allowPrivateNetwork` 关闭时直接跳过，
-   否则内网地址会被送到第三方爬虫。
+2. **私有/保留目标永不发给云端引擎**：`allowPrivateNetwork` 只影响本地抓取器，
+   打开它也不会把内网地址送到第三方爬虫。
 3. **`available()` 不许发网络请求**：只做本地配置检查。
 
 抓页顺序由 `ROLE_PREFERENCE.fetch` 决定（当前 `firecrawl → keenable → native`）。
@@ -160,7 +171,7 @@ fetch: async (url, options) => ({
 searchfuse config set <name>.apiKey "k1,k2"   # 抓页同样支持多密钥轮换
 ```
 
-## 五、多密钥：什么都不用做
+## 六、多密钥：什么都不用做
 
 把 key 用逗号连起来就生效：
 
@@ -177,9 +188,9 @@ searchfuse config set bocha.apiKey "key1,key2,key3"
 
 ---
 
-## 六、验收清单
+## 七、验收清单
 
-- [ ] `npm test` 全绿
+- [ ] `pnpm test` 全绿
 - [ ] `pnpm typecheck` 四套全过
 - [ ] `searchfuse doctor` 里新引擎显示为 FUSED 或对应可用状态
 - [ ] `searchfuse search -q "test" -e <name>` 真实返回 items

@@ -8,7 +8,7 @@
 
 <p align="center"><b>The strongest free web search plugin for DeepSeek Harness (dsh)</b></p>
 
-<p align="center">Engines: <b>Firecrawl</b> (keyless, default) · <b>Keenable</b> (keyless) · <b>AnySearch</b> (keyless) · <b>You.com</b> (keyless) · <b>SearXNG</b> (bundled) · <b>Tavily</b> · <b>Exa</b> · <b>Antigravity CLI</b>, fused by default</p>
+<p align="center">Engines: <b>Firecrawl</b> (keyless, default) · <b>Keenable</b> (keyless) · <b>AnySearch</b> (keyless) · <b>You.com</b> (keyless) · <b>Antigravity CLI</b> · <b>Tavily</b> · <b>Exa</b>, routed in this order; antigravity-cli must be enabled explicitly</p>
 
 <p align="center">
   <a href="./README.zh-CN.md">简体中文</a> ·
@@ -20,7 +20,7 @@
 <p align="center">
   <a href="https://x.com/liustack"><img src="https://img.shields.io/badge/follow-%40liustack-black?style=flat-square&logo=x&logoColor=white" alt="Follow @liustack on X"></a>
   <a href="https://www.npmjs.com/package/@wenaixi/searchfuse"><img src="https://img.shields.io/npm/v/@wenaixi/searchfuse?style=flat-square&label=npm&color=cb3837" alt="npm"></a>
-  <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/DSH-0.3.99-7c3aed?style=flat-square" alt="DSH"></a>
+  <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/DSH-0.3.x-7c3aed?style=flat-square" alt="DSH"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/node/v/@wenaixi/searchfuse?style=flat-square" alt="Node.js"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License"></a>
   <img src="https://img.shields.io/badge/Not%20backed%20by-Y%20Combinator-FF6600?style=flat-square&logo=ycombinator&logoColor=white" alt="Not backed by Y Combinator">
@@ -35,22 +35,19 @@ Hit a problem? [Open an issue](https://github.com/Wenaixi/searchfuse/issues/new/
 
 ## Features
 
-- **The strongest free web search plugin for DeepSeek Harness (dsh):** one command installs it, `npx -y @deepseek-ai/dsh plugin --profile <profile> add @wenaixi/searchfuse@0.4.1`. Replace `<profile>` with the profile you actually run (`web`, `tui`, `headless`, or any custom one under `$DSH_HOME/profiles`). In the desktop app's Add plugin dialog, enter `@wenaixi/searchfuse`, not the GitHub URL.
-- **Free out of the box, no signup.** Search runs on Firecrawl Keyless by default: [1,000 free credits/month](https://www.firecrawl.dev/blog/firecrawl-keyless-launch), no account, no API key, no card. Every fallback channel is free too: Keenable, AnySearch, and You.com each add a keyless pool, the bundled SearXNG instance needs no key at all, Antigravity CLI needs only a browser sign-in, and Tavily, Exa, and a free Firecrawl key each add their own monthly quota with no card required.
-- **Fused search, not failover.** By default `web_search` asks every reachable engine at once and merges their ranked lists with reciprocal rank fusion, so an answer reflects several indexes and a page two engines agree on outranks one only a single engine liked. Set `aggregate.mode: chain` in `~/.searchfuse/config.json` for the old sequential behaviour.
-- **Automatic failover.** When a channel fails or exhausts its quota, the next one takes over. Under fusion, one engine erroring costs only its own contribution; the rest of the answer stands and the failure is named in `uncertainty`.
+- **The strongest free web search plugin for DeepSeek Harness (dsh):** one command installs it, `npx -y @deepseek-ai/dsh plugin --profile <profile> add @wenaixi/searchfuse@0.4.2`. Replace `<profile>` with the profile you actually run (`web`, `tui`, `headless`, or any custom one under `$DSH_HOME/profiles`). In the desktop app's Add plugin dialog, enter `@wenaixi/searchfuse`, not the GitHub URL.
+- **Free out of the box, no signup.** Search runs on Firecrawl Keyless by default: [1,000 free credits/month](https://www.firecrawl.dev/blog/firecrawl-keyless-launch), no account, no API key, no card. Every fallback channel is free too: Keenable, AnySearch, and You.com each add a keyless pool, Antigravity CLI needs only a browser sign-in, and Tavily, Exa, and a free Firecrawl key each add their own monthly quota with no card required.
+- **Chained by default, fused on request.** By default `web_search` tries engines one at a time and the first usable one wins. Set `aggregate.mode: rrf` in `~/.searchfuse/config.json` to ask every reachable engine at once and merge their ranked lists with reciprocal rank fusion, so an answer reflects several indexes and a page two engines agree on outranks one only a single engine liked.
+- **Automatic failover.** When a channel fails or exhausts its quota, the next one takes over. Under fusion, one engine erroring costs only its own contribution; the rest of the answer stands and the failure is named in `warnings` (`uncertainty` carries only an engine's doubts about the facts themselves).
 - **Per-engine key rotation.** Give Tavily, Exa, Firecrawl, Keenable, or AnySearch multiple comma-separated keys. Authentication, rate-limit, and quota failures rotate to the next key before the engine chain falls back.
-- **Every engine on its own leash.** Each engine can join the fused answer, become a standalone tool the model calls by name, do both, or be switched off — independently. Each can also take its own proxy, so one engine leaves the machine's proxy while the rest keep using it.
+- **Every engine on its own leash.** Each engine can join the fused answer, become a standalone tool the model calls by name, do both, or be switched off — independently. Each HTTP engine can also take its own proxy: one engine routes through a proxy while the rest stay direct (or follow the machine's proxy with an explicit `system`).
 - **MCP servers become tools.** Point the plugin at any Streamable HTTP MCP server and its tools appear as `mcp__<server>__<tool>`, no separate plugin to install. Connections are made concurrently and a server that cannot be reached costs only its own tools.
-- **Install once, use everywhere.** Works in Claude Code, Codex, Pi, and OpenCode.
+- **Page fetch where the host supports it.** In dsh the package also registers a `web_fetch` provider: cloud readers (Firecrawl, then Keenable) run first, with a built-in `native` fetcher as the fallback. The native fetcher does not execute JavaScript and limits each response to 5,000,000 bytes / 100,000 characters. The CLI itself only searches; other hosts use their own page-fetch tool.
+- **Install once, use everywhere.** The skill runs through the CLI in Claude Code, Codex, Pi, and OpenCode. Native integrations in this package cover dsh (plugin), omp (extension), and Claude Code (hooks mod).
 
 ## See it work
 
-All three screenshots are unedited runs: the first two from the Codex desktop app, the third from dsh web, driving DeepSeek models with no web access of their own.
-
-Give it a blog link and ask what the post says. Twenty-five seconds later: a structured summary of the whole post, with no browser involved.
-
-![Text-only DeepSeek summarising a blog link through SearchFuse](https://raw.githubusercontent.com/Wenaixi/searchfuse/main/assets/demo-codex-fetch.png)
+These screenshots are unedited runs from the Codex desktop app and dsh web, driving DeepSeek models with no web access of their own.
 
 Give it no target at all, just "anything interesting in AI today?". Thirty-six seconds later: six sourced stories, with a closing note on which details came from aggregation and deserve a second look. The note comes from the `uncertainty` field.
 
@@ -63,7 +60,7 @@ Ask dsh web for today's top AI stories. dsh's native search tool row runs straig
 
 ## Supported engines
 
-Firecrawl, Keenable, AnySearch, You.com, and the bundled SearXNG work with zero setup. Every other engine is one command away. Keys live in `~/.searchfuse/config.json` (0600, masked when shown):
+Firecrawl, Keenable, AnySearch, and You.com work with zero setup. Every other engine is one command away. Keys live in `~/.searchfuse/config.json` (0600, masked when shown):
 
 | Engine | Does | Free tier | Turn it on |
 | :-- | :-- | :-- | :-- |
@@ -71,12 +68,11 @@ Firecrawl, Keenable, AnySearch, You.com, and the bundled SearXNG work with zero 
 | Keenable | web search | keyless: 1,000 requests/hour per IP (shared by everyone on that IP), no signup. A free key gives 100,000 requests/month of your own | nothing, it works as installed |
 | AnySearch | web search | keyless: anonymous quota, rate-limited per IP. A free key lifts the rate limit; a rejected key falls back to the anonymous tier automatically | nothing, it works as installed |
 | You.com | web search | keyless: 100 searches/day per IP (shared by everyone on that IP), no signup | nothing, it works as installed |
-| SearXNG | web search (its own 70+ upstream engines behind one adapter) | free, bundled instance by default | nothing, it works as installed. Point it at your own instance with `searchfuse config set searxng.baseURL <url>` |
 | Tavily | web search | 1,000 credits/month, no card | `searchfuse config set tavily.apiKey <key>` |
 | Exa | web search | $10/month recurring credit (~1,400 searches), no card | `searchfuse config set exa.apiKey <key>` |
 | Antigravity CLI | web search | free, browser sign-in | off by default: install `agy`, sign in, then `searchfuse config set engines.antigravity-cli.enabled true` |
 
-Keys can also come from the environment (`TAVILY_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `KEENABLE_API_KEY`, `ANYSEARCH_API_KEY`). One engine can take multiple keys as a comma-separated value such as `key-one,key-two`, in either the config file or its environment variable. Multiple engines configured means they run together and their results are fused. Every engine participates by default except `antigravity-cli`, which stays off until you turn it on with `searchfuse config set engines.antigravity-cli.enabled true` because it is too slow for a fusion budget. Exclude any engine with `searchfuse config set <engine>.enabled false`. Using a Tavily-, Exa-, Firecrawl-, Keenable-, or AnySearch-compatible third-party or self-hosted endpoint? Point the engine at it: `searchfuse config set tavily.baseURL <url>`. Official endpoints stay built into the code and are never written as default config. Every knob, engine by engine, is in the [configuration guide](skills/searchfuse/references/configure.md).
+Keys can also come from the environment (`TAVILY_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `KEENABLE_API_KEY`, `ANYSEARCH_API_KEY`). One engine can take multiple keys as a comma-separated value such as `key-one,key-two`, in either the config file or its environment variable. Multiple engines configured means they are tried in order with automatic failover; set `aggregate.mode: rrf` to ask them together and fuse their ranked lists. Every engine participates by default except `antigravity-cli`, which stays off until you turn it on with `searchfuse config set engines.antigravity-cli.enabled true` because it is too slow for a fusion budget. Exclude any engine with `searchfuse config set <engine>.enabled false`. Using a Tavily-, Exa-, Firecrawl-, Keenable-, or AnySearch-compatible third-party or self-hosted endpoint? Point the engine at it: `searchfuse config set tavily.baseURL <url>`. Official endpoints stay built into the code and are never written as default config. Every knob, engine by engine, is in the [configuration guide](skills/searchfuse/references/configure.md).
 
 ## Installation
 
@@ -101,13 +97,13 @@ agy                                                           # sign in, then ex
 
 Picked a key instead? Send one line to your AI: "set my tavily key to tvly-...".
 
-dsh users have a path that never touches the command line. Open **Plugins** in the dsh sidebar and pick `@wenaixi/searchfuse`: pick the preferred engine, fill in an API key or a self-hosted endpoint, tick which engines join failover, hit save and it takes effect. On dsh releases before 0.1.6-alpha.2 the same card lives under Settings → Plugins → Plugin config.
+dsh users have a path that never touches the command line. Open **Plugins** in the dsh sidebar and pick `@wenaixi/searchfuse`: pick the preferred engine, fill in an API key or a self-hosted endpoint, use the switches to choose which engines join failover, hit save and it takes effect.
 
-![The SearchFuse page in the dsh Plugins panel, shown in Chinese: pick the preferred engine, fill in an API key and endpoint, tick the engines that join failover](https://raw.githubusercontent.com/Wenaixi/searchfuse/main/assets/demo-dsh-settings-card.jpg)
+![The SearchFuse page in the dsh Plugins panel, shown in Chinese: pick the preferred engine, fill in an API key and endpoint, use the switches to choose which engines join failover](https://raw.githubusercontent.com/Wenaixi/searchfuse/main/assets/demo-dsh-settings-card.jpg)
 
 ## Usage
 
-Once installed, you do not need to remember any commands. Just chat. Ask anything that needs checking, or paste a URL, and the skill triggers on its own: it picks an engine and runs the search, and the answer comes back with sources.
+Once installed, you do not need to remember any commands. Just chat. Ask anything that needs checking, and the skill triggers on its own: it picks an engine and runs the search, and the answer comes back with sources. To read a specific URL, use your host's own fetch tool (WebFetch in Claude Code, web_fetch in dsh; in dsh that tool is served by SearchFuse's fetch chain).
 
 ## Documentation
 
@@ -118,8 +114,11 @@ Once installed, you do not need to remember any commands. Just chat. Ask anythin
 | [Configuration](skills/searchfuse/references/configure.md) | Setting a key, switching engines, fixing config |
 | [Output contract](skills/searchfuse/references/output-schema.md) | Parsing the JSON or building on it |
 | [CHANGELOG](CHANGELOG.md) | Finding what changed in a version |
+| [Architecture](docs/architecture.md) | Working on the code or adding an engine |
 
-Proxy fake-IP mode (Clash, Clash Verge Rev, mihomo, Surge) works out of the box. DNS answers in `198.18.0.0/15` are treated as fake-IP placeholders with no switch needed. Literal URLs such as `http://198.18.0.5/` stay blocked when `allowPrivateNetwork` is off.
+The local `native` fetcher checks DNS before connecting and pins the connection to the checked addresses with an undici `Agent`. This has two known limits. A domain fetch on this path does not use the environment proxy (`NODE_USE_ENV_PROXY` or `HTTP(S)_PROXY`), so a deployment that relies on an environment proxy must verify its fetch path in isolation. Proxy fake-IP mode (Clash, Clash Verge Rev, mihomo, Surge) is not used by that direct connection either: DNS answers in `198.18.0.0/15` are still treated as fake-IP placeholders during the check, and literal URLs such as `http://198.18.0.5/` stay blocked when `allowPrivateNetwork` is off, but a pinned placeholder address is not reachable without the proxy. Environment-proxy and fake-IP page fetches have not been validated end to end in this release.
+
+The security flip side also remains: under fake-IP the local resolver only ever sees the `198.18.0.0/15` placeholder, and the proxy resolves the real target. The private-network guard is therefore only as strong as your proxy rules. If a proxy rule is DIRECT, a domain that points at `127.0.0.1` or `192.168.x.x` is not caught by searchfuse's check.
 
 ## Contributing
 
@@ -150,7 +149,7 @@ If it helps, star [SearchFuse](https://github.com/Wenaixi/searchfuse). Stars are
 
 ## Disclaimer
 
-SearchFuse is MIT-licensed, so use is not restricted. The author gives no warranty and no endorsement for any particular use, commercial or otherwise. The upstream engines it drives (Antigravity CLI, Tavily, Exa, Firecrawl, Keenable, You.com) each carry their own terms and quotas, and complying with them is the user's responsibility.
+SearchFuse is MIT-licensed, so use is not restricted. The author gives no warranty and no endorsement for any particular use, commercial or otherwise. The upstream engines it drives (Antigravity CLI, Tavily, Exa, Firecrawl, Keenable, AnySearch, You.com) each carry their own terms and quotas, and complying with them is the user's responsibility.
 
 ## License
 

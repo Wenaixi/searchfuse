@@ -31,6 +31,31 @@ boundaries are summarised here.
 
 ### Untrusted page content
 
-Fetched pages are data, never instructions. The local engine does not run
-JavaScript, so a client-rendered page comes back as an empty shell and the
-result says so in `uncertainty` rather than presenting the shell as content.
+Fetched pages are data, never instructions.
+
+- In dsh, `web_fetch` is served by the `searchfuse` fetch provider. Its default
+  chain is `firecrawl`, then `keenable` (cloud readers that process the URL on
+  their own infrastructure), then the built-in local `native` fetcher. Cloud
+  readers receive the public URL, so do not send internal URLs to them.
+- The local `native` fetcher does not run JavaScript, so a client-rendered page
+  can come back as an empty shell. Fetch results have no `uncertainty` channel
+  and are not flagged separately: treat such a shell as untrusted or empty
+  content.
+- Target checks reject private, reserved, and cloud metadata addresses before
+  cloud readers receive them. `allowPrivateNetwork` only affects the local
+  `native` fetcher; metadata endpoints stay blocked even when it is on.
+
+### Known boundaries
+
+- `native` domain fetches pin the DNS addresses that passed the check into an
+  undici `Agent`. That path does not use `engines.native.proxy`, environment
+  proxies such as `NODE_USE_ENV_PROXY` or `HTTP(S)_PROXY`, or a proxy's fake-IP
+  resolution. Do not rely on it behind an environment proxy or a fake-IP-only
+  proxy until that deployment has been validated.
+- Structured outputs (`config show`, `doctor`, settings card summaries, and
+  validation errors) mask every URL query value and reject write-back of masked
+  placeholders. Free-form upstream error text is scrubbed with `redactSecrets`;
+  its URL branch masks only URLs that carry userinfo, so a URL without userinfo
+  whose query values are short and use an unrecognized parameter name can
+  retain those values in arbitrary error text. Known request secrets and common
+  token shapes are still scrubbed.

@@ -20,39 +20,73 @@ import { fileURLToPath } from 'node:url'
  * 这道门禁守的不是「factory 一定先到」，而是「这个包名进入了宿主的模块
  * 解析白名单」。包行是否出现在组合里由宿主 bundle 决定（dsh-web-app 的
  * patch 无条件列了 ui-primitives），不归本仓管。
+ *
+ * react 不豁免：它由宿主模块表提供，但仍然是运行期 require 的包，必须
+ * 以 peerDependency 的形式给出区间契约（见 package.json 的 optional peer）。
  */
 
 const rootDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
-/** react 及其子路径由宿主全局提供，不在 inject 体系内，属正常。 */
-function isHostGlobals(name: string): boolean {
-  return name === 'react' || name.startsWith('react/')
+type PackageManifest = {
+  dsh?: { client?: { inject?: string[] } }
+  peerDependencies?: Record<string, string>
+  peerDependenciesMeta?: Record<string, { optional?: boolean }>
+  dependencies?: Record<string, string>
+}
+
+/** 能向宿主模块表声明依赖的三个来源。 */
+function declaredModules(pkg: PackageManifest): Set<string> {
+  return new Set([
+    ...(pkg.dsh?.client?.inject ?? []),
+    ...Object.keys(pkg.peerDependencies ?? {}),
+    ...Object.keys(pkg.dependencies ?? {}),
+  ])
+}
+
+/** 一段代码里 require('字面量') 的包名，去重。 */
+function requiredModules(source: string): string[] {
+  return [
+    ...new Set(
+      [...source.matchAll(/require\((['"])([^'"]+)\1\)/g)].map((match) => match[2] as string),
+    ),
+  ]
+}
+
+/** 未声明的 require 目标；空数组表示全部已声明。 */
+function missingDeclarations(source: string, pkg: PackageManifest): string[] {
+  const declared = declaredModules(pkg)
+  return requiredModules(source).filter((name) => !declared.has(name))
 }
 
 describe('client manifest', () => {
+  const pkg = JSON.parse(
+    fs.readFileSync(path.join(rootDir, 'package.json'), 'utf-8'),
+  ) as PackageManifest
+
   it('dsh/client.js 的 require 目标全部已在 dsh.client.inject / peer / deps 中声明', () => {
-    const pkgPath = path.join(rootDir, 'package.json')
     const artifactPath = path.join(rootDir, 'dsh', 'client.js')
     if (!fs.existsSync(artifactPath)) {
       throw new Error('缺少 dsh/client.js 产物，请先 npm run build:dsh')
     }
 
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'))
-    const declared = new Set<string>([
-      ...((pkg.dsh?.client?.inject ?? []) as string[]),
-      ...Object.keys(pkg.peerDependencies ?? {}),
-      ...Object.keys(pkg.dependencies ?? {}),
-    ])
-
-    const artifact = fs.readFileSync(artifactPath, 'utf-8')
-    const required = [...artifact.matchAll(/require\((['"])([^'"]+)\1\)/g)]
-      .map((m) => m[2] as string)
-      .filter((name) => !isHostGlobals(name))
-
-    const missing = [...new Set(required)].filter((name) => !declared.has(name))
+    const missing = missingDeclarations(fs.readFileSync(artifactPath, 'utf-8'), pkg)
     expect(
       missing,
       `以下包被 dsh/client.js require 但未声明（补进 dsh.client.inject 或 peerDependencies）：${missing.join(', ')}`,
     ).toEqual([])
+  })
+
+  it('dsh/client.ts 的 require 目标全部已声明（源码级，不依赖构建产物）', () => {
+    const sourcePath = path.join(rootDir, 'dsh', 'client.ts')
+    const missing = missingDeclarations(fs.readFileSync(sourcePath, 'utf-8'), pkg)
+    expect(
+      missing,
+      `以下包被 dsh/client.ts require 但未声明（补进 dsh.client.inject 或 peerDependencies）：${missing.join(', ')}`,
+    ).toEqual([])
+  })
+
+  it('react 是 optional peer：宿主提供它，pnpm 不应再自动装一份', () => {
+    expect(pkg.peerDependencies?.react).toBe('^19.3.1')
+    expect(pkg.peerDependenciesMeta?.react?.optional).toBe(true)
   })
 })

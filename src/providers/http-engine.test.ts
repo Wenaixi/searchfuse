@@ -26,6 +26,8 @@ function mockFetchJson(
       ok: init.ok ?? true,
       status: init.status ?? 200,
       statusText: 'OK',
+      // 真实 Response 一定有 headers；有上限的正文读取会先看 content-length。
+      headers: new Headers(),
       json: async () => body,
       text: async () => init.text ?? JSON.stringify(body),
     } as unknown as Response;
@@ -246,5 +248,25 @@ describe('createHttpEngine', () => {
     expect(error?.message).not.toContain(first);
     expect(error?.message).not.toContain(second);
     expect(error?.message).toContain('[redacted]');
+  });
+
+  it('redacts secrets echoed by a 200 response that is not JSON', async () => {
+    // Node 的 JSON.parse 错误会整段引用正文；上游在 200 里回显密钥片段时，
+    // 那份引用会一路进入 attempts、模型上下文和 500 响应。
+    const key = 'alpha-plain-secret';
+    mockFetchJson({}, { text: `upstream saw ${key} and returned garbage` });
+
+    let error: Error | undefined;
+    try {
+      await run(createHttpEngine(fakeSpec()), searchRequest({ apiKey: key }));
+    } catch (caught) {
+      error = caught as Error;
+    }
+
+    expect(error).toBeInstanceOf(Error);
+    // 断言我们自己的前缀，而不是 /not valid JSON/：Node 原生解析错误也含
+    // 那几个词，只匹配它的话，裸 JSON.parse 也能让这条绿着。
+    expect(error?.message).toMatch(/^The fake provider returned a response that is not valid JSON:/);
+    expect(error?.message).not.toContain(key);
   });
 });

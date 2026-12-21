@@ -2,7 +2,7 @@
 // the exact structure a real RunSearchResult produces. When the shape changes,
 // this fails until the doc is updated to match, so the reference cannot rot.
 import * as fs from 'fs';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runSearch } from './search.ts';
 import { cleanupTempDirs, fakeEngine, SPAWNS_FAKE_CLI } from './testing/helpers.ts';
 
@@ -24,15 +24,21 @@ function jsonBlocks(markdown: string): unknown[] {
   return blocks;
 }
 
-/** The full-envelope examples, keyed by mode. */
+/** The full-envelope examples, keyed by chain 或 fused（两者 mode 都是 search）。 */
 function envelopes(markdown: string): Record<string, unknown> {
-  const byMode: Record<string, unknown> = {};
+  const byKind: Record<string, unknown> = {};
   for (const block of jsonBlocks(markdown)) {
     if (block && typeof block === 'object' && 'mode' in block) {
-      byMode[(block as { mode: string }).mode] = block;
+      const first = (block as { results?: Array<{ items?: unknown[] }> }).results?.[0];
+      const isFused =
+        Array.isArray(first?.items) &&
+        first.items.some(
+          (item) => item !== null && typeof item === 'object' && 'foundIn' in item,
+        );
+      byKind[isFused ? 'fused' : 'chain'] = block;
     }
   }
-  return byMode;
+  return byKind;
 }
 
 /**
@@ -53,13 +59,16 @@ function shapeOf(value: unknown): unknown {
 }
 
 describe('output-schema reference stays in step with RunSearchResult', () => {
-  afterEach(() => cleanupTempDirs());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    cleanupTempDirs();
+  });
 
   const doc = envelopes(fs.readFileSync(DOC_URL, 'utf-8'));
   const BARE: NodeJS.ProcessEnv = { PATH: '/nonexistent' };
 
-  it('documents a search envelope', () => {
-    expect(Object.keys(doc).sort()).toEqual(['search']);
+  it('documents both chain and fused search envelopes', () => {
+    expect(Object.keys(doc).sort()).toEqual(['chain', 'fused']);
   });
 
   itSpawn('search envelope matches a real run', async () => {
@@ -78,10 +87,8 @@ describe('output-schema reference stays in step with RunSearchResult', () => {
     });
     const real = await runSearch({
       query: 'anything',
-      // 文档里的示例信封是链式的：它展示 attempts 里有一条记录、engine 是
-      // 单个引擎名。融合会把这两样都换成另一种形状（attempts 为空、engine
-      // 是逗号拼接的列表），所以这条测试必须钉住链式，否则它比对的是两种
-      // 不同形态，而报出来的差异看起来像文档腐化。
+      // 这条钉住链式示例：单个 engine、attempts 有一条记录、条目不带 foundIn。
+      // 融合示例由下面的跨平台用例与真实 rrf 运行单独比对。
       config: {
         engine: 'antigravity-cli',
         aggregate: { mode: 'chain' },
@@ -90,6 +97,45 @@ describe('output-schema reference stays in step with RunSearchResult', () => {
       env: BARE,
       timeoutMs: 20_000,
     });
-    expect(shapeOf(real)).toEqual(shapeOf(doc.search));
+    expect(shapeOf(real)).toEqual(shapeOf(doc.chain));
+  }, 30_000);
+
+  it('documents a fused search envelope that matches a real rrf run', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: unknown) => {
+        if (String(url).includes('firecrawl')) {
+          return new Response(JSON.stringify({ error: 'out of credits', reason: 'credits' }), {
+            status: 402,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            results: [{ title: 'A', url: 'https://a.example.com/p', highlights: ['h'] }],
+            costDollars: { total: 0.007 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }),
+    );
+    const real = await runSearch({
+      query: 'anything',
+      config: {
+        aggregate: { mode: 'rrf' },
+        engines: {
+          exa: { apiKey: 'exa-key' },
+          firecrawl: {},
+          keenable: { enabled: false },
+          anysearch: { enabled: false },
+          youcom: { enabled: false },
+          'antigravity-cli': { enabled: false },
+          tavily: { enabled: false },
+        },
+      },
+      env: BARE,
+      timeoutMs: 20_000,
+    });
+    expect(shapeOf(real)).toEqual(shapeOf(doc.fused));
   }, 30_000);
 });

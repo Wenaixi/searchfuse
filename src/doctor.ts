@@ -6,6 +6,7 @@ import * as fs from 'fs';
 import {
   aggregateDeadlineMs,
   aggregateMode,
+  allowsPrivateNetwork,
   chosenEngine,
   cooldownEnabled,
   currentConfigPath,
@@ -34,7 +35,7 @@ import {
 } from './providers/index.ts';
 import { commandOnPath } from './system.ts';
 import { splitApiKeys } from './util/apiKeys.ts';
-import { redactSecrets } from './util/redact.ts';
+import { maskUrlCredentials, redactSecrets } from './util/redact.ts';
 
 /** 这个构建承诺的 Node 版本下限。与 package.json 的 engines 字段保持一致。 */
 export const MIN_NODE = '22.19.0';
@@ -82,6 +83,18 @@ export interface DoctorReport {
     source: 'file' | 'default';
     /** 配置的名称不是已知引擎时设置。 */
     problem?: string;
+  };
+  /**
+   * 抓页时的私有网络策略。
+   *
+   * allowPrivateNetwork 决定本地抓取器能否连内网与保留网段，直接影响抓页
+   * 目标判定，而 doctor 是排查「这个配置到底被读到没有」的第一入口，所以
+   * 值和来源都要报出来。来源与 engineChoice 同一口径：文件写过就是 file，
+   * 否则是内置默认。
+   */
+  privateNetwork: {
+    allowed: boolean;
+    source: 'file' | 'default';
   };
   configFile: {
     path: string;
@@ -280,9 +293,8 @@ function diagnoseEngine(
       config.engines?.firecrawl?.apiKey,
     );
     const configuredEngine = chosenEngine(config);
-    // 只剩 search 角色：抓页移除后，`keylessFetch` 没有任何消费者，下面那段
-    // fetch 诊断分支也就不可达了（历史上它曾真的跑过）。删掉它，连同它推荐
-    // 的两个「修复命令」——那两条命令现在必报 `Unknown engine setting`。
+    // 这个分支给出 search 口径的 keySource 与可用性；fetch 角色走下面通用的
+    // 诊断分支，firecrawl 的 isAvailable 仍会消费 keylessFetch / key。
     if (role === 'search') {
       // `configuredEngine` 在这里没有用武之地了，但保留这次读取，
       // 因为它会在 config 类型错位时提前暴露问题。
@@ -460,6 +472,12 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
       source: configuredName ? 'file' : 'default',
       ...(engineProblem ? { problem: engineProblem } : {}),
     },
+    privateNetwork: {
+      allowed: allowsPrivateNetwork(config),
+      // 只认文件里真实写下的布尔值：迁移后的旧值也算 file，因为用户当年
+      // 确实在文件里表过态。
+      source: typeof config.allowPrivateNetwork === 'boolean' ? 'file' : 'default',
+    },
     configFile: {
       path: configPath,
       exists,
@@ -543,7 +561,9 @@ function diagnoseMcp(config: ModsearchConfig): DoctorReport['mcp'] {
     }
     const entry: DoctorReport['mcp']['servers'][number] = {
       key,
-      url: typeof raw.url === 'string' ? raw.url : null,
+      // 报告被设计成可安全粘进 issue：URL 里的 userinfo 一律掩掉，
+      // --json 与文本两种输出都从这一个字段取值。
+      url: typeof raw.url === 'string' ? maskUrlCredentials(raw.url) : null,
       enabled: raw.enabled !== false,
     };
     if (!isServerNameValid(key)) {
@@ -589,6 +609,12 @@ export function formatDoctorReport(report: DoctorReport): string {
       lines.push(`    ! ${file.note}`);
     }
   }
+  // 抓页目标判定的直接输入：开着它，本地抓取器才会连内网与保留网段。
+  lines.push(
+    `  private network: ${report.privateNetwork.allowed ? 'allowed' : 'blocked'} (${
+      report.privateNetwork.source === 'file' ? 'from config file' : 'default'
+    })`,
+  );
   lines.push(
   );
   lines.push('');

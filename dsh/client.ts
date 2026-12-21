@@ -60,7 +60,12 @@ interface CardDraft {
   toolName: string;
   mcpTarget: string;
   mcpUrl: string;
-  mcpProxy: string;
+  /**
+   * 三态哨兵：`undefined` 表示没动过（不提交），空串表示显式清除，
+   * 其它值是新的代理地址。空串与「没动过」必须分得开，否则用户永远
+   * 没有办法从卡片上删掉一条已存的代理。
+   */
+  mcpProxy?: string;
   mcpEnabled: boolean;
   /** 卡片上拖动与序号输入共同维护的那份顺序。 */
   engineOrder: string[];
@@ -69,6 +74,30 @@ interface CardDraft {
   /** 每个宿主接入开关的草稿值，按宿主名索引。 */
   hostEnabled: Bag;
   [others: string]: any;
+}
+
+/** 页脚状态：与本地化文案解耦，语言切换不改变语义。 */
+interface CardNote {
+  kind: 'idle' | 'saving' | 'saved' | 'load-error' | 'save-error' | 'serve-error';
+  detail?: string;
+}
+
+function noteText(note: CardNote, t: Bag): string {
+  switch (note.kind) {
+    case 'saving':
+      return t.saving;
+    case 'saved':
+      return t.saved;
+    case 'load-error':
+      return note.detail || t.loadFailed;
+    case 'save-error':
+      return note.detail || t.saveFailed;
+    case 'serve-error':
+      // 函数替换：reason 来自服务端错误或路径，含 $&、$'、$$ 时不能展开成捕获组。
+      return String(t.serveStartFailed).replace('{reason}', () => note.detail || t.saveFailed);
+    default:
+      return '';
+  }
 }
 
 /**
@@ -104,16 +133,19 @@ hostWindow.__ModuleLoader__.load({
     var module: { exports: Bag } = { exports: {} };
     var exports: Bag = module.exports;
 
-    // 卡片提供的引擎，按文档介绍它们的顺序排列。宿主半边带着同一份列表；
-    // 两边各自写明自己要展示的东西。
+    // 卡片提供的引擎，逐项与 src/providers/index.ts 的 ROLE_PREFERENCE.search
+    // 一致。这是**路由基准顺序，不是文档展示顺序**：文件里没点名的引擎按它
+    // 补在后面（effectiveOrder），用户在卡片上拖动一次，这组相对顺序就会被
+    // 写进 engineOrder，成为真实的链式尝试顺序。改这里必须同步
+    // ROLE_PREFERENCE，src/dshClient.test.ts 有一条逐项比对守着两边相等。
     var ENGINES = [
-      'antigravity-cli',
-      'tavily',
-      'exa',
       'firecrawl',
       'keenable',
       'anysearch',
       'youcom',
+      'antigravity-cli',
+      'tavily',
+      'exa',
     ];
 
     // 既不需要密钥、也不需要注册就能搜索的引擎。
@@ -128,14 +160,13 @@ hostWindow.__ModuleLoader__.load({
     // 为它配一个包，机械开销比被标注的东西本身还大。
     var TEXT = {
       en: {
-        title: 'Search engine (ModSearch)',
+        title: 'Search engine (SearchFuse)',
         subtitle: 'Search engine provider configuration.',
         // 插件页上的小标题，那里已经写着插件名。
         section: 'Engine settings',
         automatic: 'Automatic (chain order decides)',
         // 免密钥这个默认说法放在列表里，也就是用户选引擎的地方。
         keylessSuffix: ' (keyless free tier)',
-        pickToConfigure: 'Pick an engine above to configure its key and endpoint.',
         mcpSection: 'MCP servers',
         mcpHint:
           'Context7 and grep are registered by default. Set a proxy per server if one needs to reach the network differently from the rest.',
@@ -144,12 +175,8 @@ hostWindow.__ModuleLoader__.load({
         mcpProxy: 'Proxy',
         mcpProxyHint:
           'Empty keeps the machine proxy. "direct" or "none" bypasses it for this server alone.',
-        mcpPickToConfigure: 'Pick an MCP server above to edit its URL or proxy.',
         mcpEnabled: 'Enabled',
         mcpDisabled: 'disabled',
-        expandHint: 'click to edit',
-        collapseHint: 'editing',
-        readyLabel: 'ready',
         notReadyLabel: 'not ready',
         keySetLabel: 'key set',
         envBadge: 'env',
@@ -160,12 +187,14 @@ hostWindow.__ModuleLoader__.load({
         badgeDirect: 'direct',
         badgeLoggedIn: 'signed in',
         badgeLoggedOut: 'not signed in',
-        badgeLoaded: 'loaded',
-        badgeNotLoaded: 'not loaded',
         badgeOff: 'off',
         // 顺序与聚合模式。
         orderHint: 'Drag the card, or type a number, to change the try order.',
         rankLabel: 'Try order',
+        // 列表内与成对信息之间的分隔符跟着界面语言走：英文用半角，
+        // 中文用全角。写死任何一个都会让另一种语言读起来别扭。
+        listSeparator: ', ',
+        pairSeparator: '; ',
         rankInvalid: 'Enter a position between 1 and {n}.',
         modeLabel: 'Run mode',
         modeRrf: 'Fuse in parallel',
@@ -197,29 +226,21 @@ hostWindow.__ModuleLoader__.load({
         strategyTitle: 'Search strategy',
         strategyHint:
           'The preferred engine answers first; the rest of the chain is the fallback order.',
-        groupKeyed: 'Needs an API key',
-        groupKeyedHint: 'Paste a key once and it works everywhere.',
-        groupKeyless: 'Works out of the box',
-        groupKeylessHint: 'No key needed. A key only raises the quota.',
-        groupCli: 'Needs a local CLI',
-        groupCliHint: 'Install the command-line tool on this machine, then sign in.',
         advancedTitle: 'Advanced (endpoint / model / proxy / exposure)',
         advancedCustomized: '{n} customized',
         keyPlaceholderEnv: 'Using the environment variable (type to override)',
         keyPlaceholderSet: 'Key saved (leave blank to keep)',
-        clearKey: 'Clear key',
-        advancedSection: 'Advanced settings',
-        advancedHint: 'Endpoint, model, exposure form, and tool name. Most setups leave these alone.',
-        proxyDisclosureHint: 'Empty follows the machine proxy. "direct" or "none" bypasses it for this engine alone.',
         engine: 'Preferred engine',
+        enginesTitle: 'Engines',
         apiKey: 'API key',
         apiKeyHint:
-          'Separate multiple keys with commas. ModSearch rotates to the next key after authentication, rate-limit, or quota failures.',
+          'Separate multiple keys with commas. SearchFuse rotates to the next key after authentication, rate-limit, or quota failures.',
         baseUrl: 'Base URL',
         model: 'Model',
-        stored: 'stored, leave empty to keep it',
         unset: 'not set',
         endpointFallback: 'Built-in official endpoint, leave blank to use it',
+        maskedEndpoint:
+          'This URL shows its credentials masked (***). Saving it as-is would write *** into the config: re-enter the full URL with the real credentials first.',
         modelFallback: 'engine default',
         save: 'Save',
         saving: 'saving...',
@@ -231,8 +252,6 @@ hostWindow.__ModuleLoader__.load({
           "Runs on You.com's keyless free tier (100 searches a day per IP): no key, no endpoint.",
         envNote:
           'This key comes from an environment variable, which overrides the config file. Clear the variable to let a saved key take effect.',
-        autoTitle: 'Automatic engine chain',
-        autoHint: 'Checked engines may join failover. Only engines ready here are listed.',
         autoUnknown: 'Engine status is unavailable right now, so every engine is listed.',
         autoEmpty: 'No engine is ready on this machine yet.',
         // 两条针对具体引擎的附注，各自由独立分支渲染，删掉任何一条都不必
@@ -262,12 +281,11 @@ hostWindow.__ModuleLoader__.load({
         // 不叫「网页搜索」：dsh 自带一张「网页搜索（DeepSeek 搜索提供方）」卡片，
         // 同一份列表里两个开头一样的名字谁也认不出来。这个名字与同门插件的
         // 「视觉引擎（ModLens）」成对。
-        title: '搜索引擎（ModSearch）',
+        title: '搜索引擎（SearchFuse）',
         subtitle: '搜索引擎提供商配置。',
         section: '引擎设置',
         automatic: '自动（按故障转移顺序）',
         keylessSuffix: '（免注册免费）',
-        pickToConfigure: '在上面选一个引擎，才能配置它的密钥和地址。',
         mcpSection: 'MCP 服务',
         mcpHint:
           'context7 与 grep 默认注册。某个服务需要走不同的网络路径时，可以单独给它配代理。',
@@ -275,12 +293,8 @@ hostWindow.__ModuleLoader__.load({
         mcpUrl: '服务地址',
         mcpProxy: '代理',
         mcpProxyHint: '留空跟随系统代理；填 "direct" 或 "none" 表示这个服务单独直连。',
-        mcpPickToConfigure: '在上面选一个 MCP 服务，才能编辑它的地址或代理。',
         mcpEnabled: '启用',
         mcpDisabled: '已禁用',
-        expandHint: '点击编辑',
-        collapseHint: '编辑中',
-        readyLabel: '就绪',
         notReadyLabel: '未就绪',
         keySetLabel: '已存密钥',
         envBadge: '环境变量',
@@ -291,12 +305,12 @@ hostWindow.__ModuleLoader__.load({
         badgeDirect: '直连',
         badgeLoggedIn: '已登录',
         badgeLoggedOut: '未登录',
-        badgeLoaded: '已加载',
-        badgeNotLoaded: '未加载',
         badgeOff: '已关闭',
         // 顺序与聚合模式。
         orderHint: '拖动卡片，或直接输入序号，调整尝试顺序。',
         rankLabel: '尝试顺序',
+        listSeparator: '，',
+        pairSeparator: '；',
         rankInvalid: '请输入 1 到 {n} 之间的名次。',
         modeLabel: '运行方式',
         modeRrf: '并发融合',
@@ -327,28 +341,20 @@ hostWindow.__ModuleLoader__.load({
         overviewMcp: '{n} 个 MCP 已启用',
         strategyTitle: '搜索策略',
         strategyHint: '首选引擎先答，其余按故障转移顺序接手。',
-        groupKeyed: '需要 API 密钥',
-        groupKeyedHint: '填一次密钥即可用。',
-        groupKeyless: '开箱可用',
-        groupKeylessHint: '不需要密钥；填密钥只是提高额度。',
-        groupCli: '需安装本地 CLI',
-        groupCliHint: '先在本机装好命令行工具并登录。',
         advancedTitle: '高级选项（端点 / 模型 / 代理 / 露出形态）',
         advancedCustomized: '已自定义 {n} 项',
         keyPlaceholderEnv: '正在使用环境变量（输入以覆盖）',
         keyPlaceholderSet: '已保存密钥（留空保持不变）',
-        clearKey: '清除密钥',
-        advancedSection: '高级设置',
-        advancedHint: '接口地址、模型、露出形态与工具名。多数情况下不需要改动。',
-        proxyDisclosureHint: '留空跟随系统代理；"direct" 或 "none" 表示只有这个引擎直连。',
         engine: '首选引擎',
+        enginesTitle: '引擎',
         apiKey: 'API 密钥',
         apiKeyHint: '多个密钥用英文逗号分隔。鉴权、限流或配额失败时会自动轮换到下一个密钥。',
         baseUrl: '接口地址',
         model: '模型',
-        stored: '已保存，留空即不改动',
         unset: '未设置',
         endpointFallback: '内置官方地址，留空即可使用',
+        maskedEndpoint:
+          '这个地址的凭据已被脱敏显示（***）。直接保存会把 *** 写回配置：请先重填含真实凭据的完整地址。',
         modelFallback: '使用该引擎默认值',
         save: '保存',
         saving: '保存中…',
@@ -358,8 +364,6 @@ hostWindow.__ModuleLoader__.load({
         cliNote: '该引擎走本机命令行工具，无需密钥和接口地址。',
         youcomNote: '走 You.com 免注册免费额度（每个 IP 每天 100 次），无需密钥和接口地址。',
         envNote: '该密钥来自环境变量，环境变量优先于配置文件。清掉变量后保存的密钥才会生效。',
-        autoTitle: '自动引擎链',
-        autoHint: '勾选后可参与故障转移。这里只列出本机已就绪的引擎。',
         autoUnknown: '暂时读不到引擎状态，所以列出全部引擎。',
         autoEmpty: '本机暂无就绪的引擎。',
         keylessTier: '默认使用免注册的免费额度，填入密钥可提高配额。',
@@ -411,6 +415,52 @@ hostWindow.__ModuleLoader__.load({
       return detail || fallback;
     }
 
+    /**
+     * 读取一次配置请求的响应：先读文本再决定怎么解析，不把 JSON 解析异常当诊断。
+     * 非 2xx 优先用 JSON 对象的 error/message，再退回纯文本（截断 200 字符），
+     * 统一带 HTTP 状态码；2xx 但非 JSON 给出可读的 non-JSON 提示。
+     */
+    async function readResponse(r: any): Promise<Bag> {
+      var text = '';
+      var status: any = 'error';
+      var fromJson = '';
+      var detail = '';
+      try {
+        if (r && typeof r.text === 'function') {
+          text = await r.text();
+        } else if (r && typeof r.json === 'function') {
+          // 兼容只实现 json() 的旧测试桩；真实 Response 总有 text()。
+          text = JSON.stringify(await r.json());
+        }
+      } catch {
+        status = r && r.status !== undefined ? r.status : 'error';
+        throw new Error('HTTP ' + status + ' (failed to read response body)');
+      }
+      var body: any;
+      try {
+        body = text ? JSON.parse(text) : undefined;
+      } catch {
+        body = undefined;
+      }
+      if (!r || !r.ok) {
+        status = r && r.status !== undefined ? r.status : 'error';
+        fromJson =
+          body && typeof body === 'object'
+            ? typeof body.error === 'string'
+              ? body.error
+              : typeof body.message === 'string'
+                ? body.message
+                : ''
+            : '';
+        detail = fromJson || (typeof text === 'string' ? text.trim().slice(0, 200) : '');
+        throw new Error('HTTP ' + status + (detail ? ' ' + detail : ''));
+      }
+      if (body === undefined || body === null || typeof body !== 'object') {
+        throw new Error('HTTP ' + r.status + ' returned a non-JSON response');
+      }
+      return body as Bag;
+    }
+
     /** 这个引擎是否根本就有密钥和接口地址可配。 */
     function keyed(summary: Bag, engine: string): boolean {
       return engine !== '' && (summary.keyed || []).indexOf(engine) >= 0;
@@ -437,11 +487,51 @@ hostWindow.__ModuleLoader__.load({
      */
     var EXPOSE_STATES = ['both', 'aggregate', 'tool', 'off'];
 
+    /**
+     * 与 src/config.ts 的 coerceBoolean 同语义：真布尔，或 'true'/'false'
+     * 字符串（大小写、首尾空白任意），其余一律 undefined。
+     *
+     * 客户端不能 import src/（tsconfig.dsh.json 只管两个入口），所以这里
+     * 自带一份小的。必须与后端同一判据：后端已经认字符串，卡片若只认严格
+     * 布尔，手写 "aggregate": "false" 会被显示成 aggregate 而实际行为是 off。
+     */
+    function coerceBoolean(value: unknown): boolean | undefined {
+      if (typeof value === 'boolean') {
+        return value;
+      }
+      if (typeof value === 'string') {
+        const normalized = value.trim().toLowerCase();
+        if (normalized === 'true') {
+          return true;
+        }
+        if (normalized === 'false') {
+          return false;
+        }
+      }
+      return undefined;
+    }
+
+    /**
+     * 拖动事件是否来自卡片里的交互控件。
+     *
+     * 整张引擎卡片是可拖的，但输入框里选中一段文本再拖，人不想要的是
+     * 文本，不是整张卡片换位。事件从这些控件冒泡到卡片的拖动处理器时，
+     * 一律按「不是卡片拖动」处理。判据放在一处，两个处理器读同一份。
+     */
+    function fromInteractiveControl(event: Bag): boolean {
+      const source = event && event.target;
+      return !!(
+        source &&
+        typeof source.closest === 'function' &&
+        source.closest('input, textarea, select, button, [contenteditable="true"]')
+      );
+    }
+
     function exposeState(summary: Bag, engine: string): string {
       var settings = (summary.engines && summary.engines[engine]) || {};
       var expose = settings.expose || {};
-      var aggregate = expose.aggregate !== false;
-      var tool = expose.tool === true;
+      var aggregate = coerceBoolean(expose.aggregate) !== false;
+      var tool = coerceBoolean(expose.tool) === true;
       if (settings.enabled === false) {
         return 'off';
       }
@@ -556,11 +646,16 @@ hostWindow.__ModuleLoader__.load({
         // 就是 editTarget。savePayload 也只按 editTarget 提交字段。
         editTarget: engine,
         // MCP 的编辑区：`mcpTarget` 是当前展开的 server，其余是该 server
-        // 的待提交值。空字段表示「不改动文件」，与代理字段的契约一致。
-        mcpTarget: '',
-        mcpUrl: '',
-        mcpProxy: '',
-        mcpEnabled: true,
+        // 的待提交值。`mcpProxy` 是 undefined 而不是空串：空串现在表示
+        // 「显式清除已存的代理」，没动过必须是另一个值。
+        //
+        // 有 carry 时（切换编辑目标）这些字段也要带过来：它们与具体引擎
+        // 无关，丢掉等于把用户在 MCP 区打到一半的输入静默抹掉。三态代理
+        // 原样搬运，undefined 仍然是「没动过」。
+        mcpTarget: carry && typeof carry.mcpTarget === 'string' ? carry.mcpTarget : '',
+        mcpUrl: carry && typeof carry.mcpUrl === 'string' ? carry.mcpUrl : '',
+        mcpProxy: carry ? carry.mcpProxy : undefined,
+        mcpEnabled: carry ? carry.mcpEnabled !== false : true,
       };
     }
 
@@ -617,23 +712,6 @@ hostWindow.__ModuleLoader__.load({
     }
 
     /**
-     * 交换两个位置 —— 拖动实现用的版本。
-     *
-     * 与 moveToRank 分开是因为它们的语义真的不同：把第一项拖到第三项的位置，
-     * 「交换」让原第三项来到第一，「后移并让位」让原第二项来到第一。桌面端
-     * 拖放的手感是后者，所以拖动最终也调用 moveToRank；这个函数留给将来可能
-     * 出现的「两两调换」按钮。
-     */
-    function swapRank(order: string[], a: number, b: number): string[] {
-      if (a < 0 || b < 0 || a >= order.length || b >= order.length || a === b) return order;
-      var next = order.slice();
-      var held = next[a];
-      next[a] = next[b];
-      next[b] = held;
-      return next;
-    }
-
-    /**
      * 这份草稿是否与摘要一致到「没有东西可保存」。
      *
      * 顺序按**生效后的完整顺序**比，不是按文件里那份短名单：用户把 A 拖到
@@ -645,7 +723,7 @@ hostWindow.__ModuleLoader__.load({
       var original = effectiveOrder(summary);
       var current = draft.engineOrder;
       if (!Array.isArray(current) || current.length !== original.length) return true;
-      for (var index = 0; index < original.length; index += 1) {
+      for (let index = 0; index < original.length; index += 1) {
         if (current[index] !== original[index]) return true;
       }
       return false;
@@ -656,15 +734,15 @@ hostWindow.__ModuleLoader__.load({
       var next = Object.assign({}, draft, { mcpTarget: name });
       if (name === '') {
         next.mcpUrl = '';
-        next.mcpProxy = '';
+        next.mcpProxy = undefined;
         next.mcpEnabled = true;
         return next;
       }
       var server = (summary.mcp || {})[name] || {};
       next.mcpUrl = server.url || '';
-      // 与引擎字段同一份契约：空表示「不改动文件」，否则预填值会让每一次
-      // 保存都重写一遍文件。所以这里也留空，让用户只在真的要改时填写。
-      next.mcpProxy = '';
+      // 代理的三态起点是「没动过」：预填会让每一次保存都重写文件，而空串
+      // 现在另有「清除」的含义。
+      next.mcpProxy = undefined;
       next.mcpEnabled = server.enabled !== false;
       return next;
     }
@@ -686,10 +764,26 @@ hostWindow.__ModuleLoader__.load({
       return next;
     }
 
-    /** 更改自动参与状态，同时清掉一个不可能成立的偏好。 */
-    function toggleEngine(draft: CardDraft, engine: string, enabled: boolean): CardDraft {
+    /**
+     * 更改自动参与状态，同时清掉一个不可能成立的偏好。
+     *
+     * 重新打开一个引擎时，曝光形态要跟着回来：exposeState 的第一条判据是
+     * 「引擎被关掉就是 off」，所以关掉开关后下拉仍停在 off。若用户先选 off
+     * 再关、再开开关，保存时 off 与文件里的形态不同，savePayload 会把引擎
+     * 再关一次——用户最后一步「打开」被静默撤销。这里把形态恢复成摘要里
+     * 已配置的那一个，只有摘要本身就是 off 时才保持 off。
+     */
+    function toggleEngine(
+      summary: EngineSummary,
+      draft: CardDraft,
+      engine: string,
+      enabled: boolean,
+    ): CardDraft {
       var next = Object.assign({}, draft, { enabled: Object.assign({}, draft.enabled) });
       next.enabled[engine] = enabled;
+      if (enabled && stateIsOff(next.exposeState) && !stateIsOff(exposeState(summary, engine))) {
+        next.exposeState = exposeState(summary, engine);
+      }
       if (!enabled && next.engine === engine) {
         next.engine = '';
       }
@@ -740,24 +834,26 @@ hostWindow.__ModuleLoader__.load({
       }
       // MCP 编辑区。
       if (draft.mcpTarget !== '') {
-        var mcpServer = (summary.mcp || {})[draft.mcpTarget] || {};
-        if (draft.mcpProxy !== '') return true;
+        const mcpServer = (summary.mcp || {})[draft.mcpTarget] || {};
+        // 三态：undefined 是「没动过」，空串是「显式清除」，两者都算改动
+        // 的只有后者。
+        if (draft.mcpProxy !== undefined) return true;
         if (draft.mcpUrl !== (mcpServer.url || '')) return true;
         if (draft.mcpEnabled !== (mcpServer.enabled !== false)) return true;
       }
       // 被编辑的那个引擎自己的字段。
       var editName = draft.editTarget || '';
       if (editName !== '') {
-        var pristine = nextDraft(summary, editName);
-        var canKey = keyed(summary, editName);
-        var canModel = modelled(summary, editName);
-        var canEndpoint = endpointable(summary, editName);
+        const pristine = nextDraft(summary, editName);
+        const canKey = keyed(summary, editName);
+        const canModel = modelled(summary, editName);
+        const canEndpoint = endpointable(summary, editName);
         if (draft.exposeState !== pristine.exposeState) return true;
         if (canKey && draft.apiKey !== '') return true;
         if (canEndpoint && draft.baseURL !== pristine.baseURL) return true;
         if (canModel && draft.model !== pristine.model) return true;
         if (draft.proxy !== '') return true;
-        var exposesTool = draft.exposeState === 'tool' || draft.exposeState === 'both';
+        const exposesTool = draft.exposeState === 'tool' || draft.exposeState === 'both';
         if (exposesTool && draft.toolName !== '' && draft.toolName !== pristine.toolName) {
           return true;
         }
@@ -772,9 +868,12 @@ hostWindow.__ModuleLoader__.load({
     function savePayload(summary: EngineSummary, draft: CardDraft): Bag {
       var payload: Bag = {};
       var enabled: Bag = {};
-      // 只处理链上真正渲染出勾选框的引擎。没有勾选框的引擎本就没有改动的
+      // 只处理卡片真的渲染出勾选框的引擎。没有勾选框的引擎本就没有改动的
       // 途径，把它写在这里，只可能携带一次卡片对自己做的编辑。
-      chainEngines(summary).forEach((name) => {
+      //
+      // 集合必须与 statusRows 同源（listedEnginesOf）：未就绪引擎同样有一行
+      // 开关，它的切换若不进 payload，就是「按钮亮了、保存却什么都没写」。
+      listedEnginesOf(summary, draft).forEach((name) => {
         var before = summary.engines?.[name]?.enabled !== false;
         var after = draft.enabled?.[name] !== false;
         if (after !== before) {
@@ -811,13 +910,23 @@ hostWindow.__ModuleLoader__.load({
         if (stateIsOff(draft.exposeState) && !stateIsOff(pristine.exposeState)) {
           enabled[editName] = false;
         }
+        // 被关闭的引擎，exposeState 永远显示 off（它第一条判据就是
+        // enabled === false）。用户改选 aggregate/tool/both 是在说「我要它
+        // 参与」，只写 expose 而不打开它，重载后界面又显示 off，那次选择
+        // 被静默还原。
+        if (!stateIsOff(draft.exposeState) && summary.engines?.[editName]?.enabled === false) {
+          enabled[editName] = true;
+        }
       }
       if (editName !== '' && edited) {
         payload.target = editName;
         if (canKey) {
           payload.apiKey = draft.apiKey;
         }
-        if (canEndpoint || canKey) {
+        // 端点只在真的改了时才发：只填密钥的保存不该把摘要里的端点
+        // （可能来自环境变量）固化进配置文件，更不该因为它不是合法
+        // URL 而让整次保存被拒、密钥也存不进去。
+        if ((canEndpoint || canKey) && draft.baseURL !== pristine.baseURL) {
           payload.baseURL = draft.baseURL;
         }
         if (canModel) {
@@ -835,24 +944,25 @@ hostWindow.__ModuleLoader__.load({
       }
 
       // MCP：一次只提交一个 server。代理字段用三态字符串：
-      //   ''       → 不发（不改动）
-      //   'direct' → 发 direct（后端存 null）
-      //   URL      → 发该 URL
+      //   undefined → 不发（不改动）
+      //   ''        → 发空串（后端删掉 proxy 键）
+      //   'direct'  → 发 direct（后端存 null）
+      //   URL       → 发该 URL
       // URL 也只在「与现有值不同」时才发，理由同代理字段：预填值不该
       // 让一次无关的保存重写文件。
       if (draft.mcpTarget !== '') {
-        var mcpServer = (summary.mcp || {})[draft.mcpTarget] || {};
-        var mcpEdited = false;
-        if (draft.mcpProxy !== '') {
+        const mcpServer = (summary.mcp || {})[draft.mcpTarget] || {};
+        let mcpEdited = false;
+        if (draft.mcpProxy !== undefined) {
           payload.mcpProxy = draft.mcpProxy;
           mcpEdited = true;
         }
-        var mcpUrlChanged = draft.mcpUrl !== (mcpServer.url || '');
+        const mcpUrlChanged = draft.mcpUrl !== (mcpServer.url || '');
         if (mcpUrlChanged) {
           payload.mcpUrl = draft.mcpUrl;
           mcpEdited = true;
         }
-        var mcpEnabledChanged = draft.mcpEnabled !== (mcpServer.enabled !== false);
+        const mcpEnabledChanged = draft.mcpEnabled !== (mcpServer.enabled !== false);
         if (mcpEnabledChanged) {
           payload.mcpEnabled = draft.mcpEnabled;
           mcpEdited = true;
@@ -935,6 +1045,19 @@ hostWindow.__ModuleLoader__.load({
       return CHAIN_ENGINES.filter((name) =>
         ready.some((entry: Bag) => entry.engine === name && entry.ready === true),
       );
+    }
+
+    /**
+     * 卡片这次实际列出、因而允许切换的引擎集合。
+     *
+     * statusRows 渲染的是完整顺序里的每一个引擎（草稿还没带顺序时退回
+     * 生效顺序），保存必须用同一份集合。两处各写一套判据时会出现：
+     * 未就绪引擎的开关可点、可点亮、isDirty 也为真，但 savePayload 只遍历
+     * 就绪引擎，于是永远提交不出去，保存按钮亮着却什么也没写。
+     */
+    function listedEnginesOf(summary: EngineSummary, draft: CardDraft): string[] {
+      var order = draft && Array.isArray(draft.engineOrder) ? draft.engineOrder : [];
+      return order.length > 0 ? order : effectiveOrder(summary);
     }
 
     /**
@@ -1110,19 +1233,19 @@ hostWindow.__ModuleLoader__.load({
 }
 .sf-section:last-child { border-bottom: 0; padding-bottom: 0; }
 
-.sf-title {
+.sf-section-title {
   font-size: 13px;
   font-weight: 600;
   line-height: 1.5;
   margin: 0;
   color: var(--dsw-alias-label-primary);
 }
-.sf-group-title {
+.sf-section-hint {
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 400;
   line-height: 1.5;
-  margin: 4px 0 0;
-  color: var(--dsw-alias-label-secondary);
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
 }
 .sf-hint {
   font-size: 12px;
@@ -1147,16 +1270,6 @@ hostWindow.__ModuleLoader__.load({
   border: 0.5px solid var(--dsw-alias-border-l4);
   box-sizing: border-box;
 }
-.sf-row-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-card-fill);
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  box-sizing: border-box;
-}
 
 /* 行内左侧文字：名称 + 一行说明，超长省略。 */
 .sf-row-text {
@@ -1174,19 +1287,22 @@ hostWindow.__ModuleLoader__.load({
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sf-row-desc {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-tertiary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 行内次级分隔：只用 0.5px 顶边线，不引入第二层底色。 */
-.sf-divider {
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
-  margin: 2px 0;
+/* MCP 卡片头的展开按钮：整行都可以点，所以要把按钮的默认外观全退掉，
+   只留下「一行文字 + 箭头」的样子。 */
+.sf-row-title {
+  appearance: none;
+  font: inherit;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 /* 一张引擎卡片。
@@ -1245,6 +1361,13 @@ hostWindow.__ModuleLoader__.load({
   user-select: none;
 }
 
+.sf-chevron {
+  flex: none;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-tertiary);
+}
+
 /* 状态徽章行：把「有没有 key、有没有代理、登录了没、加载成没成」
    压成一行小标签，不占卡片正文的位置。 */
 .sf-badges {
@@ -1254,12 +1377,14 @@ hostWindow.__ModuleLoader__.load({
   align-items: center;
 }
 .sf-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
   font-size: 11px;
   line-height: 1.5;
-  padding: 1px 6px;
-  border-radius: 4px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
   color: var(--dsw-alias-label-secondary);
+  border: 0.5px solid var(--dsw-alias-border-l4);
   white-space: nowrap;
 }
 /* 未配置的状态用更淡的色，避免一片「未配置」抢走注意力。 */
@@ -1274,12 +1399,6 @@ hostWindow.__ModuleLoader__.load({
   display: flex;
   align-items: center;
   gap: 10px;
-}
-.sf-mode-label {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-secondary);
-  flex: none;
 }
 .sf-mode-btn {
   appearance: none;
@@ -1322,13 +1441,6 @@ hostWindow.__ModuleLoader__.load({
   color: var(--dsw-alias-label-primary);
 }
 
-/* 字段错误态：由字段自身渲染，不放页脚。 */
-.sf-field-error {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--dsw-alias-state-error-primary);
-}
-
 .sf-footer {
   position: sticky;
   bottom: 0;
@@ -1352,64 +1464,6 @@ hostWindow.__ModuleLoader__.load({
 }
 .sf-status-error { color: var(--dsw-alias-state-error-primary); }
 
-.sf-state-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 20px;
-}
-.sf-state-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-secondary);
-}
-
-/* 上游引擎清单：定高内部滚动，锁死页面总高。 */
-.sf-upstream {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.sf-upstream-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.sf-upstream-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 360px;
-  overflow-y: auto;
-  padding-right: 4px;
-}
-.sf-upstream-row {
-  display: grid;
-  grid-template-columns: 140px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 10px;
-  min-height: 40px;
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-card-fill);
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  box-sizing: border-box;
-}
-.sf-upstream-more {
-  align-self: center;
-}
-
-.sf-empty {
-  font-size: 12px;
-  line-height: 1.5;
-  padding: 4px 0;
-  color: var(--dsw-alias-label-tertiary);
-}
-
 /* 状态总览：三枚状态点挤在一行小卡里。壁纸背景下小字裸露会糊，
    所以给它自己的一层底色与细描边。 */
 .sf-overview {
@@ -1426,42 +1480,13 @@ hostWindow.__ModuleLoader__.load({
   line-height: 1.5;
   color: var(--dsw-alias-label-secondary);
 }
+.sf-overview-text {
+  line-height: 1.5;
+}
 
-/* 一个引擎一块：整块持 card-fill 实底，内部不再各自上底色，
-   否则半透明层叠加会发灰绿，且文字对比度反复变化。 */
-.sf-engine-block {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  margin-bottom: 6px;
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-card-fill);
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  box-sizing: border-box;
-}
-/* 块标题行在父容器里已经有一层底了，所以它自己透明、无描边。 */
-.sf-engine-head {
-  gap: 12px;
-  padding: 0;
-  background: none;
-  border: 0;
-}
 .sf-key-field {
   padding: 6px 0 0;
   border-top: 0.5px solid var(--dsw-alias-border-l2);
-}
-/* 引擎组：组标题与组说明之后直接接引擎块，组内不留额外空白。 */
-.sf-engine-group {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-}
-.sf-engine-group .sf-group-title {
-  margin: 8px 0 0;
-}
-.sf-engine-group .sf-group-hint {
-  margin: 2px 0 6px;
 }
 .sf-tag-inline {
   margin-left: 6px;
@@ -1477,9 +1502,8 @@ hostWindow.__ModuleLoader__.load({
   color: var(--dsw-alias-label-tertiary);
 }
 
-/* 窄容器（老宿主的侧栏槽）：横向栅格退化为纵向堆叠，避免横向滚动条。 */
+/* 窄容器（老宿主的侧栏槽）：页脚换行，避免横向滚动条。 */
 @media (max-width: 520px) {
-  .sf-upstream-row { grid-template-columns: 1fr; gap: 6px; }
   .sf-footer { flex-wrap: wrap; }
 }
 
@@ -1502,8 +1526,13 @@ hostWindow.__ModuleLoader__.load({
   border-radius: var(--dsw-radius-md);
   outline: none;
 }
-.sf-control::placeholder { color: var(--dsw-alias-label-tertiary); }
-.sf-textarea { min-height: 64px; resize: vertical; }
+/* 官方 Input 把 className 拼在包裹 span 上，真正的 input 只拿它自己的
+   css.input。所以 placeholder 与焦点态必须写成后代选择器，否则这两条
+   规则对那个框永远不生效。原生 <input>/<select> 自身就带 .sf-control
+   的情形（MCP 的两个文本框、曝光形态的 select）由前半条继续覆盖。 */
+.sf-control::placeholder,
+.sf-control input::placeholder { color: var(--dsw-alias-label-tertiary); }
+
 
 /* 就地编辑面板：整块实底，内部字段靠间距分隔，不再叠第二层底色。 */
 .sf-panel {
@@ -1516,15 +1545,14 @@ hostWindow.__ModuleLoader__.load({
   border: 0.5px solid var(--dsw-alias-border-l4);
   box-sizing: border-box;
 }
-.sf-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  line-height: 1.6;
-  color: var(--dsw-alias-label-secondary);
-  border: 0.5px solid var(--dsw-alias-border-l4);
+
+/* 原生勾选框：用主题色，不让浏览器默认蓝跳出来。 */
+.sf-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--dsw-alias-state-business-primary);
 }
 
 /* 按钮：主操作是唯一实心，其余是描边幽灵。 */
@@ -1555,23 +1583,31 @@ hostWindow.__ModuleLoader__.load({
    自己的焦点态，这里补的是自绘控件与按钮。 */
 :where(
   .sf-control,
+  .sf-control input,
   .sf-btn,
-  .sf-row button,
-  .sf-fold,
-  .sf-upstream-row input,
-  .sf-adder input,
-  .sf-adder button
+  .sf-focusable,
+  .sf-row-title,
+  .sf-check,
+  .sf-rank-input,
+  .sf-mode-btn
 ):focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-alias-state-business-primary);
   outline-offset: 2px;
 }
 
 /* 尊重系统的「减少动态效果」设置。本卡片自己只有三处过渡：引擎行的
-   背景、折叠箭头、页脚。全部降级为瞬时，不让动画成为前庭不适的来源。 */
+   背景、折叠箭头、页脚。全部降级为瞬时，不让动画成为前庭不适的来源。
+   两个根元素自身也要列进来：折叠卡片的背景过渡写在自己的内联样式上，
+   只写后代选择器（*）匹配不到根。 */
 @media (prefers-reduced-motion: reduce) {
+  .sf-root,
   .sf-root *,
   .sf-root::before,
-  .sf-root::after {
+  .sf-root::after,
+  .sf-card,
+  .sf-card *,
+  .sf-card::before,
+  .sf-card::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
@@ -1582,32 +1618,23 @@ hostWindow.__ModuleLoader__.load({
 `;
 
     /**
-     * 注入样式表。存在则更新 textContent，不存在才新建。
-     *
-     * 为什么不是「不存在才插入」：开发期 HMR 会重新执行工厂代码，此时
-     * head 里已有标签，`!document.querySelector(...)` 判定为假，于是新
-     * CSS 永远不会生效，必须手动刷新整页。这里改成更新优先的幂等写法，
-     * 标签数量恒为 1，卸载时宿主能用属性选择器 100% 回收。
+     * 为当前插件实例创建自己的样式标签并返回；卸载时由 ctx.effect 登记的
+     * disposer 移除这个节点。不再查询/复用全局单例：旧实例的 disposer 只
+     * 持有自己的 tag，不会误删新实例的样式，也不依赖宿主按属性回收。
      */
-    function injectCardCss() {
+    function injectCardCss(): HTMLStyleElement | null {
       // 逐项探测而不是只判 `typeof document`：测试与部分宿主沙箱里
-      // document 存在但没有 querySelector/createElement，直接用会抛。
-      if (
-        typeof document === 'undefined' ||
-        typeof document.querySelector !== 'function' ||
-        typeof document.createElement !== 'function'
-      ) {
-        return;
+      // document 存在但没有 createElement，直接用会抛。
+      if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+        return null;
       }
-      var tag = document.querySelector('style[data-plugin-css=' + JSON.stringify(CARD_CSS_ID) + ']') as HTMLStyleElement | null;
-      if (!tag) {
-        tag = document.createElement('style');
-        tag.dataset.pluginCss = CARD_CSS_ID;
-        if (document.head && typeof document.head.appendChild === 'function') {
-          document.head.appendChild(tag);
-        }
-      }
+      var tag = document.createElement('style') as HTMLStyleElement;
+      tag.dataset.pluginCss = CARD_CSS_ID;
       tag.textContent = CARD_CSS;
+      if (document.head && typeof document.head.appendChild === 'function') {
+        document.head.appendChild(tag);
+      }
+      return tag;
     }
 
     // `localeRef` 是指向 dsh locale 服务的 { current } 句柄，而不是服务
@@ -1621,11 +1648,8 @@ hostWindow.__ModuleLoader__.load({
       // 不手写开关/标签：手写等于自造第二份实现，必然与宿主观感漂移。
       var Switch = ui.Switch;
       var Tag = ui.Tag;
-      var Button = ui.Button;
-      var SegmentedControl = ui.SegmentedControl;
       var StateDot = ui.StateDot;
       var DisclosureRow = ui.DisclosureRow;
-      var PrInput = ui.Input;
 
       // 每张卡片只构建一次，免得 useSyncExternalStore 每次渲染都拿到新的
       // 订阅函数，从而每次都重新订阅。
@@ -1668,6 +1692,7 @@ hostWindow.__ModuleLoader__.load({
       // `view` 是插件页提出的问题（dsh 0.1.6-alpha.2 起）：'page' 表示
       // bundle 页面上的表单，'summary' 表示一句话摘要。更老的宿主不传，
       // 得到的是可折叠卡片。
+      // biome-ignore lint/correctness/noComponentHookFactories: 组件工厂把闭包里的 react/ui/locale 交给返回的组件，移到模块级就得搬走整套闭包状态。
       return function ModsearchCard(props: Bag) {
         var view = props ? props.view : undefined;
         // 订阅而不是采样：语言是活设置，一张开着的卡片必须跟着切换。
@@ -1678,13 +1703,14 @@ hostWindow.__ModuleLoader__.load({
         // 在同一张卡片内永远不变。
         var t = labels(
           typeof react.useSyncExternalStore === 'function'
+            // biome-ignore lint/correctness/useHookAtTopLevel: 分支依据闭包常量（测试桩可能只提供部分 hook），同一张卡片内 hook 顺序恒定。
             ? react.useSyncExternalStore(subscribeLocale, readLocale)
             : readLocale(),
         );
         var openState = react.useState(false);
         var summaryState = react.useState(null);
         var draftState = react.useState(null);
-        var noteState = react.useState('');
+        var noteState = react.useState({ kind: 'idle' } as CardNote);
         // 拖动状态：从哪张卡片开始拖、当前悬停在哪张卡片上。
         //
         // 放进 React state 而不是模块变量，是因为卡片会被卸载重建，一个活在
@@ -1696,32 +1722,33 @@ hostWindow.__ModuleLoader__.load({
         var dragOver = dragOverState[0];
         var setDragFrom = dragFromState[1];
         var setDragOver = dragOverState[1];
+        // 就绪刷新的代次。每次保存后的探测自增一次，只有最新一代的结果
+        // 允许写回摘要：较早保存发出的慢探测若晚到，会把新结果覆盖成旧值，
+        // 屏幕上的 enabled、端点、宿主开关整体回退，isDirty 又变真。
+        //
+        // useRef 缺席时（测试里的轻量 React 桩）退化成普通对象：同一渲染
+        // 里的多次保存仍共享它，跨渲染则不需要，因为每次渲染都会重新绑定。
+        // biome-ignore lint/correctness/useHookAtTopLevel: useRef 缺席时（测试桩）退化为普通对象，分支依据闭包常量。
+        var readinessGen = typeof react.useRef === 'function' ? react.useRef(0) : { current: 0 };
         // 页面上已经有插件标题做表单的标题，所以那里的表单一开始就是展开
         // 的：标题底下一个折叠块，等于让人把同一次点击做两遍。
         var open = view === 'page' || openState[0];
         var summary = summaryState[0];
         var draft = draftState[0];
-        var note = noteState[0];
+        var note = noteState[0] as CardNote;
 
         var load = react.useCallback(() => {
           // doctor：离线自检，说明本机哪些引擎已经配置好。每次展开付一次
           // 代价，宿端缓存结果。
           fetch('/searchfuse/config?doctor=1')
-            .then((r) =>
-              r.json().then((body) => {
-                if (!r.ok) {
-                  throw new Error(body.error || '');
-                }
-                return body;
-              }),
-            )
+            .then(readResponse)
             .then((next) => {
               summaryState[1](next);
               draftState[1](nextDraft(next, next.engine));
-              noteState[1]('');
+              noteState[1]({ kind: 'idle' });
             })
             .catch((error) => {
-              noteState[1](noteFrom(error, t.loadFailed));
+              noteState[1]({ kind: 'load-error', detail: noteFrom(error, '') });
             });
         }, []);
 
@@ -1736,12 +1763,21 @@ hostWindow.__ModuleLoader__.load({
         // 就绪列表，所以字段保留已保存的值，屏幕上也没有任何东西闪回
         // 加载状态。探测失败时保留上一个答案与已保存的提示不动：保存
         // 已经落地，后续失败不是它的消息。
-        var refreshReadiness = react.useCallback((saved: Bag) => {
+        var refreshReadiness = react.useCallback(() => {
+          // 记下这一代；GET 返回时若已有更新的一代，这个结果就过期了，直接丢弃。
+          var generation = ++readinessGen.current;
           fetch('/searchfuse/config?doctor=1')
-            .then((r) => (r.ok ? r.json() : null))
+            .then((r) => (r.ok ? readResponse(r) : null))
             .then((fresh) => {
+              if (generation !== readinessGen.current) {
+                return;
+              }
               if (fresh && Array.isArray(fresh.readiness)) {
-                summaryState[1](Object.assign({}, saved, { readiness: fresh.readiness }));
+                // 函数式只合并 readiness：不拿请求发出时的旧快照覆盖并发写入的
+                // serve 状态与保存字段。
+                summaryState[1]((current: Bag | null) =>
+                  current ? Object.assign({}, current, { readiness: fresh.readiness }) : current,
+                );
               }
             })
             .catch(() => {});
@@ -1760,19 +1796,23 @@ hostWindow.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ action: 'ensureServe' }),
           })
-            .then((r) =>
-              r.json().then((body) => {
-                if (!r.ok || !body.ok) {
-                  throw new Error(body.message || body.error || '');
-                }
-                return body;
-              }),
-            )
+            .then(readResponse)
             .then((body) => {
-              summaryState[1](Object.assign({}, summary || {}, { serve: { running: true, port: body.port } }));
+              if (!body.ok) {
+                throw new Error(body.message || body.error || '');
+              }
+              return body;
+            })
+            .then((body) => {
+              // 函数式更新：这次应答可能晚于一次 refreshReadiness，闭包里的
+              // summary 是点击那一刻的旧快照，整体覆盖会把期间写入的新就绪
+              // 状态与保存提示丢回去。只合并 serve 这一段。
+              summaryState[1]((current: Bag | null) =>
+                Object.assign({}, current || {}, { serve: { running: true, port: body.port } }),
+              );
             })
             .catch((error) => {
-              noteState[1](String(t.serveStartFailed).replace('{reason}', noteFrom(error, t.saveFailed)));
+              noteState[1]({ kind: 'serve-error', detail: noteFrom(error, '') });
             });
         }, [summary]);
 
@@ -1783,54 +1823,6 @@ hostWindow.__ModuleLoader__.load({
         // 包住单个控件的一行就是一个 label，由它给那个控件命名。包住一组
         // 控件的一行则不能这么做：label 会变成第一个控件的无障碍名称，
         // 并把整段的说明吞掉。那几行改用具名分组。
-        /**
-         * 渐进披露：把「不常改」的字段收进一个可展开的次级区域。
-         *
-         * 为什么不是一屏铺开：改动前打开卡片立刻看到 8 个以上字段，其中
-         * 大半（模型、露出形态、工具名、代理）在多数使用中根本不用碰。
-         * 把默认值藏起来不是隐藏信息，而是让第一次打开的人先看清主线：
-         * 选引擎、填密钥、看哪些引擎可用。
-         */
-        var disclosure = (key: string, label: any, openFlag: any, children: any, note: any) => {
-          var toggle = h(
-            'button',
-            {
-              type: 'button',
-              key: 'toggle-' + key,
-              'aria-expanded': openFlag,
-              // 让测试与宿主都能把这个折叠与卡片本身的折叠区分开。
-              'data-disclosure': key,
-              onClick: () => {
-                var next = Object.assign({}, draft);
-                next[key] = !openFlag;
-                draftState[1](next);
-                noteState[1]('');
-              },
-              className: 'sf-fold',
-            },
-            h('span', null, label),
-            // 箭头方向就是答案：朝下意味着「还能展开」，朝上意味着
-            // 「可以收起来」。前缀的 +/− 与箭头重复，去掉一个。
-            h(
-              'span',
-              { 'aria-hidden': 'true', className: 'sf-chevron' },
-              openFlag ? '\u2191' : '\u2193',
-            ),
-          );
-          return h(
-            'div',
-            { key: 'disclosure-' + key },
-            toggle,
-            openFlag
-              ? h(
-                  'div',
-                  { className: 'sf-fold-body' },
-                  note === undefined ? null : h('p', { className: 'sf-hint' }, note),
-                  children,
-                )
-              : null,
-          );
-        };
 
         // 一行字段。类名与结构照抄官方 settings-web-search 的 CSS module：
         // `.field`（纵向、gap 6、上下留白）里放 `.configLabel` 与控件。
@@ -1866,11 +1858,11 @@ hostWindow.__ModuleLoader__.load({
         var hostBlock = null;
         var hostsInfo = (summary && summary.hosts) || null;
         if (hostsInfo !== null) {
-          var hostDefs = [
+          const hostDefs = [
             { key: 'claudeCode', label: 'Claude Code', status: hostsInfo.claudeCode },
             { key: 'omp', label: 'omp', status: hostsInfo.omp },
           ];
-          var hostCards = hostDefs.map((def) => {
+          const hostCards = hostDefs.map((def) => {
             var status = def.status || {};
             var on =
               typeof draft.hostEnabled?.[def.key] === 'boolean'
@@ -1918,7 +1910,7 @@ hostWindow.__ModuleLoader__.load({
                         hostEnabled: Object.assign({}, draft.hostEnabled, { [def.key]: next }),
                       }),
                     );
-                    noteState[1]('');
+                  noteState[1]({ kind: 'idle' });
                   },
                 }),
               ),
@@ -1955,14 +1947,17 @@ hostWindow.__ModuleLoader__.load({
                   fontSize: '13px',
                 },
               },
-              h('span', { role: 'status', style: { marginRight: 'auto' } }, note || t.loading),
-              note
+              h('span', { role: 'status', style: { marginRight: 'auto' } }, noteText(note, t) || t.loading),
+              note.kind === 'load-error'
                 ? h(
                     'button',
                     {
                       type: 'button',
+                      // 自绘按钮没有 .sf-btn 的其它样式，只借用焦点环：
+                      // 焦点环选择器按类名枚举，没名字的按钮永远不在里面。
+                      className: 'sf-focusable',
                       onClick: () => {
-                        noteState[1]('');
+                        noteState[1]({ kind: 'idle' });
                         load();
                       },
                       style: {
@@ -1987,13 +1982,6 @@ hostWindow.__ModuleLoader__.load({
             // 是自动路由是否可以使用它。未启用的引擎保留它的行：取消启用
             // 不该成为撤走开关的理由，而 dsh 的 Web 用户没有终端把它撤销
             // 回去。
-            const set = (key: string, value: any) => {
-              var next = Object.assign({}, draft);
-              next[key] = value;
-              draftState[1](next);
-              noteState[1]('');
-            };
-
             // 焦点态挂在输入框上：打字时看不见光标的那个框在哪，是这类
             // 面板最常见的可访问性缺口。
             // 控件样式全部来自 `.sf-control`（官方 `.selector` 的几何与
@@ -2005,14 +1993,21 @@ hostWindow.__ModuleLoader__.load({
             const textInput = (value: any, placeholder: any, onEdit?: any, extra?: any) =>
               h(
                 Input,
-                Object.assign({}, extra, {
-                  type: 'text',
-                  value: value,
-                  placeholder: placeholder,
-                  onChange: (event: Bag) => onEdit(event.target.value),
-                  className: 'sf-control',
-                  'aria-label': extra && extra['aria-label'] ? extra['aria-label'] : placeholder,
-                }),
+                Object.assign(
+                  {},
+                  extra,
+                  {
+                    type: 'text',
+                    value: value,
+                    placeholder: placeholder,
+                    onChange: (event: Bag) => onEdit(event.target.value),
+                    className: 'sf-control',
+                  },
+                  // aria-label 只在调用方显式给出时才传。回退到 placeholder
+                  // 会让它顶掉外层 <label> 的可见字段名：按 accname 规则
+                  // aria-label 优先，读屏听到的就是占位提示而不是「接口地址」。
+                  extra && extra['aria-label'] ? { 'aria-label': extra['aria-label'] } : {},
+                ),
               );
             const textField = (label: string, value: string, placeholder: string, onEdit?: any, fieldId?: string) =>
               fieldRow(label, textInput(value, placeholder, onEdit), fieldId);
@@ -2054,17 +2049,29 @@ hostWindow.__ModuleLoader__.load({
             // 加的，任何仍持有旧版草稿的宿主（以及测试里的裸对象）都可能给
             // 出 undefined，而一个字段的缺席不该让整张卡片渲染不出来。
             const orderList = Array.isArray(draft.engineOrder) ? draft.engineOrder : [];
-            const listedEngines: string[] = orderList.length > 0 ? orderList : CHAIN_ENGINES;
+            // 与 savePayload 共用同一个集合判据：列出来的才可切换，可切换的
+            // 就必须能提交。
+            const listedEngines: string[] = listedEnginesOf(summary, draft);
 
             // 改某个引擎的某个字段：若它还不是编辑目标，先把它的真值灌进
             // draft，再落这次改动。这样九个引擎共用一个 draft 也不会串。
             const editField = (name: string, key: string, value: any) => {
+              // 切换编辑目标时必须与 pick() 同口径：把整份 draft 作为 carry
+              // 交给 nextDraft。不带 carry 时，nextDraft 会用摘要重建草稿，
+              // 用户刚改的排序、聚合模式、各引擎开关全被还原。
               var base =
-                draft.editTarget === name ? Object.assign({}, draft) : nextDraft(summary, name);
+                draft.editTarget === name
+                  ? Object.assign({}, draft)
+                  : nextDraft(summary, name, draft);
+              // 编辑目标是「在看哪个引擎」，首选引擎是「用哪个引擎」。
+              // nextDraft 的入参是编辑目标，但它同时会把 engine 设成它；
+              // 这里把首选引擎还原回用户原来的选择，否则点一下别的引擎
+              // 的输入框就等于悄悄改了首选。
+              base.engine = draft.engine;
               base.editTarget = name;
               base[key] = value;
               draftState[1](base);
-              noteState[1]('');
+              noteState[1]({ kind: 'idle' });
             };
 
             const statusRows = listedEngines.map((name: string) => {
@@ -2078,20 +2085,13 @@ hostWindow.__ModuleLoader__.load({
               // 就绪状态只用三种词，不把 doctor 的整句原因抄进来 ——
               // 那是英文诊断文本，混进中文界面会被读成乱码。未就绪时
               // 单独一行给出 doctor 现成的原因与修法。
-              const readinessLabel =
-                isReady === undefined
-                  ? ''
-                  : isReady
-                    ? t.readyLabel
-                    : t.notReadyLabel;
               const readinessEntry = Array.isArray(summary.readiness)
                 ? summary.readiness.filter((entry: Bag) => entry.engine === name)[0]
                 : null;
               const fixText =
                 readinessEntry && readinessEntry.ready === false
-                  ? [readinessEntry.reason, readinessEntry.fix].filter(Boolean).join('；')
+                  ? [readinessEntry.reason, readinessEntry.fix].filter(Boolean).join(t.pairSeparator)
                   : '';
-              const keyStatus = settings.hasKey === true;
               // 卡片只有一个 draft。这里刻意让每个引擎的字段都直接绑
               // draft（而不是「编辑中才绑」）—— 因为「全部展开」意味着
               // 每一行都是可编辑的，同一时刻只有一个引擎在被打字，
@@ -2105,9 +2105,12 @@ hostWindow.__ModuleLoader__.load({
                 // 全部带过来 —— 早先这里是逐字段手工搬运，加一个字段就得
                 // 改两处，漏一个就出现「换个引擎看看，顺序被还原了」。
                 var next = nextDraft(summary, name, draft);
+                // 只是「看一眼」这个引擎，不改首选。nextDraft 把 engine
+                // 设成了入参，这里还原；editTarget 才是本次切换的落点。
+                next.engine = draft.engine;
                 next.editTarget = name;
                 draftState[1](next);
-                noteState[1]('');
+                noteState[1]({ kind: 'idle' });
               };
               // 高级项里「有几项被改过」，让人不必展开也知道覆盖存在。
               const customized = [
@@ -2126,12 +2129,15 @@ hostWindow.__ModuleLoader__.load({
               const setRank = (raw: string) => {
                 const parsed = Number.parseInt(String(raw || ''), 10);
                 if (!Number.isFinite(parsed)) {
-                  noteState[1](t.rankInvalid.replace('{n}', String(orderList.length)));
+                  noteState[1]({
+                    kind: 'save-error',
+                    detail: t.rankInvalid.replace('{n}', String(orderList.length)),
+                  });
                   return;
                 }
                 const next = moveToRank(orderList, name, parsed);
                 draftState[1](Object.assign({}, draft, { engineOrder: next }));
-                noteState[1]('');
+                noteState[1]({ kind: 'idle' });
               };
 
               // 徽章：只报状态，不解释原因。解释在展开后的编辑区里。
@@ -2178,11 +2184,10 @@ hostWindow.__ModuleLoader__.load({
                 { key: 'row-' + name, className: 'sf-card-head', 'data-engine-row': name },
                 h(
                   'span',
-                  // 用 aria-label 而不是 title：拖动把手的说明属于无障碍
-                  // 名称，而不是悬停浮层。卡片上不出现任何 tooltip 是一条
-                  // 既有约束 —— 它挡的是把 doctor 的英文诊断原文糊到界面上，
-                  // 而悬停浮层正是那类文本最爱漏出来的地方。
-                  { className: 'sf-drag-handle', 'aria-hidden': 'true', 'aria-label': t.orderHint },
+                  // 纯装饰：aria-hidden 会把整个子树从无障碍树移除，
+                  // 给它 aria-label 是自相矛盾的（名字永远到不了辅助技术）。
+                  // 拖动提示并入下面序号输入框的名称。
+                  { className: 'sf-drag-handle', 'aria-hidden': 'true' },
                   '≡',
                 ),
                 h('input', {
@@ -2192,7 +2197,7 @@ hostWindow.__ModuleLoader__.load({
                   value: String(rank),
                   className: 'sf-rank-input',
                   'data-rank-input': name,
-                  'aria-label': t.rankLabel + ' ' + name,
+                  'aria-label': t.rankLabel + ' ' + name + t.listSeparator + t.orderHint,
                   onChange: (event: Bag) => setRank(event.target.value),
                   onClick: (event: Bag) => event.stopPropagation(),
                 }),
@@ -2208,8 +2213,8 @@ hostWindow.__ModuleLoader__.load({
                   checked,
                   label: t.autoToggleHint + ' ' + name,
                   onChange: (next: any) => {
-                    draftState[1](toggleEngine(draft, name, next));
-                    noteState[1]('');
+                    draftState[1](toggleEngine(summary, draft, name, next));
+                    noteState[1]({ kind: 'idle' });
                   },
                 }),
               );
@@ -2294,6 +2299,17 @@ hostWindow.__ModuleLoader__.load({
                           'endpoint-' + name,
                         )
                       : null,
+                    // 摘要里的端点是脱敏值（`***@host`）。它是输入框的初值，
+                    // 用户在上面改动后保存会把字面 *** 写回配置、盖掉真实
+                    // 凭据。后端也会拒绝，这行提示让用户提前知道为什么。
+                    canKey &&
+                    String((isEditing ? draft.baseURL : settings.baseURL) || '').indexOf('***@') >= 0
+                      ? h(
+                          'p',
+                          { className: 'sf-hint', key: 'masked-endpoint-' + name },
+                          t.maskedEndpoint,
+                        )
+                      : null,
                     canModel
                       ? textField(
                           t.model,
@@ -2367,7 +2383,7 @@ hostWindow.__ModuleLoader__.load({
                   if (!isEditing) pick();
                   else {
                     draftState[1](Object.assign({}, draft, { editTarget: '' }));
-                    noteState[1]('');
+                    noteState[1]({ kind: 'idle' });
                   }
                 },
                 children: editorRow,
@@ -2391,6 +2407,12 @@ hostWindow.__ModuleLoader__.load({
                   'data-engine-card': name,
                   draggable: true,
                   onDragStart: (event: Bag) => {
+                    // 输入框里拖选文本不是卡片重排：不进入拖动状态，
+                    // 也不写 dataTransfer（写了会让整卡跟着动）。
+                    if (fromInteractiveControl(event)) {
+                      if (event.preventDefault) event.preventDefault();
+                      return;
+                    }
                     setDragFrom(name);
                     // 必须写一点数据，否则 Firefox 不会开始拖动。
                     if (event.dataTransfer) {
@@ -2399,6 +2421,9 @@ hostWindow.__ModuleLoader__.load({
                     }
                   },
                   onDragOver: (event: Bag) => {
+                    // 来自交互控件的事件连「这里可以放下」都不该宣告，
+                    // 否则输入框上方会亮起一条假的落点高亮。
+                    if (fromInteractiveControl(event)) return;
                     // preventDefault 是「这里可以放下」的唯一信号。
                     if (event.preventDefault) event.preventDefault();
                     if (dragFrom !== name) setDragOver(name);
@@ -2421,7 +2446,7 @@ hostWindow.__ModuleLoader__.load({
                         engineOrder: moveToRank(orderList, from, target),
                       }),
                     );
-                    noteState[1]('');
+                    noteState[1]({ kind: 'idle' });
                   },
                   onDragEnd: () => {
                     setDragFrom('');
@@ -2437,7 +2462,9 @@ hostWindow.__ModuleLoader__.load({
             // 保存失败是一句需要被打断的报错，成功只是确认。两者的
             // aria-live 强度不同，所以先算出来给页脚用。
             const noteIsError =
-              note !== '' && note !== t.saving && note !== t.saved;
+              note.kind === 'load-error' ||
+              note.kind === 'save-error' ||
+              note.kind === 'serve-error';
             // 与 savePayload 走同一份判据，所以「保存」只会在真的会写出
             // 东西时亮起，也不会在会写出东西时保持灰着。
             const dirty = isDirty(summary, draft);
@@ -2500,7 +2527,7 @@ hostWindow.__ModuleLoader__.load({
                     value: draft.engine,
                     onChange: (event: Bag) => {
                       draftState[1](selectEngine(summary, draft, event.target.value));
-                      noteState[1]('');
+                      noteState[1]({ kind: 'idle' });
                     },
                     className: 'sf-control',
                     style: { appearance: 'none', colorScheme: darkCard ? 'dark' : 'light' },
@@ -2542,7 +2569,7 @@ hostWindow.__ModuleLoader__.load({
                       'data-mode': mode,
                       onClick: () => {
                         draftState[1](Object.assign({}, draft, { aggregateMode: mode }));
-                        noteState[1]('');
+                        noteState[1]({ kind: 'idle' });
                       },
                     },
                     mode === 'rrf' ? t.modeRrf : t.modeChain,
@@ -2588,7 +2615,7 @@ hostWindow.__ModuleLoader__.load({
                         className: 'sf-mode-btn',
                         'data-action': 'ensure-serve',
                         onClick: () => {
-                          noteState[1]('');
+                          noteState[1]({ kind: 'idle' });
                           ensureServe();
                         },
                       },
@@ -2608,7 +2635,7 @@ hostWindow.__ModuleLoader__.load({
               h(
                 'div',
                 { key: 'engine-section', className: 'sf-section' },
-                h('h4', { className: 'sf-section-title' }, t.engine),
+                h('h4', { className: 'sf-section-title' }, t.enginesTitle),
                 // 就绪状态是一句提示，不是筛选：引擎卡片照常全列，这行只
                 // 说明「现在没有一个能直接搜」。
                 readyEngines === 0
@@ -2640,16 +2667,16 @@ hostWindow.__ModuleLoader__.load({
                     'aria-live': noteIsError ? 'assertive' : 'polite',
                     className: noteIsError ? 'sf-status sf-status-error' : 'sf-status',
                   },
-                  note,
+                  noteText(note, t),
                 ),
                 h(
                   'button',
                   {
                     type: 'button',
-                    disabled: !dirty || note === t.saving,
+                    disabled: !dirty || note.kind === 'saving',
                     onClick: () => {
                       draftState[1](nextDraft(summary, summary.engine));
-                      noteState[1]('');
+                      noteState[1]({ kind: 'idle' });
                     },
                     // 次要动作：官方 `.ghost` 形态，描边 + 透明底。
                     className: 'sf-btn',
@@ -2660,33 +2687,48 @@ hostWindow.__ModuleLoader__.load({
                   'button',
                   {
                     type: 'button',
-                    disabled: !dirty || note === t.saving,
+                    disabled: !dirty || note.kind === 'saving',
                     onClick: () => {
-                      noteState[1](t.saving);
+                      // 状态已结构化：语言切换不会把保存中误判成可重入。
+                      if (note.kind === 'saving') return;
+                      noteState[1]({ kind: 'saving' });
                       fetch('/searchfuse/config', {
                         method: 'POST',
                         headers: { 'content-type': 'application/json' },
                         body: JSON.stringify(savePayload(summary, draft)),
                       })
-                        .then((r) =>
-                          r.json().then((payload) => {
-                            if (!r.ok) {
-                              throw new Error(payload.error || '');
-                            }
-                            return payload;
-                          }),
-                        )
+                        .then(readResponse)
                         .then((next) => {
-                          // 保存的响应里没有 doctor 的这次运行，所以屏幕上
-                          // 已有的状态保持不变，直到下面那次新探测作答。
-                          next.readiness = summary.readiness;
-                          summaryState[1](next);
-                          draftState[1](nextDraft(next, next.engine));
-                          noteState[1](t.saved);
-                          refreshReadiness(next);
+                          // 函数式按字段合并：保存响应只覆盖普通配置字段，不能
+                          // 用发请求时的旧快照把期间更新的 readiness 或已拉起的
+                          // serve 状态打回去。
+                          summaryState[1]((current: Bag | null) => {
+                            if (!current) return next;
+                            const merged: Bag = Object.assign({}, current, next);
+                            if (Object.hasOwn(current, 'readiness')) {
+                              merged.readiness = current.readiness;
+                            }
+                            if (current.serve && current.serve.running === true) {
+                              merged.serve = current.serve;
+                            }
+                            return merged;
+                          });
+                          // 保存期间用户可能仍在输入（POST 在宿端还要等一次
+                          // 健康探测，窗口可达数秒），而表单并没有被禁用。
+                          // 只有草稿仍是发起请求那一份时才整体重置；否则保留
+                          // 用户的新输入与新的编辑目标。
+                          //
+                          // 必须用函数式更新读当前值：这个闭包里的 draftState
+                          // 是点击保存那次渲染的数组，它的 [0] 永远等于 draft，
+                          // 直接比较守不住任何东西。
+                          draftState[1]((current: CardDraft | null) =>
+                            current === draft ? nextDraft(next, next.engine) : current,
+                          );
+                          noteState[1]({ kind: 'saved' });
+                          refreshReadiness();
                         })
                         .catch((error) => {
-                          noteState[1](noteFrom(error, t.saveFailed));
+                          noteState[1]({ kind: 'save-error', detail: noteFrom(error, '') });
                         });
                     },
                     // 主动作：官方 `.primary` 形态，实心反相。
@@ -2704,7 +2746,7 @@ hostWindow.__ModuleLoader__.load({
         var mcpServers = (summary && summary.mcp) || {};
         var mcpNames = Object.keys(mcpServers);
         if (mcpNames.length > 0) {
-          var mcpRows = mcpNames.map((name) => {
+          const mcpRows = mcpNames.map((name) => {
             var server = mcpServers[name];
             var isOpen = draft.mcpTarget === name;
             var editor = isOpen
@@ -2724,6 +2766,10 @@ hostWindow.__ModuleLoader__.load({
                       onChange: (event: Bag) =>
                         draftState[1](Object.assign({}, draft, { mcpUrl: event.target.value })),
                     }),
+                    // 同引擎端点：脱敏初值被编辑后保存，会把 *** 写回配置。
+                    draft.mcpUrl.indexOf('***@') >= 0
+                      ? h('p', { className: 'sf-hint' }, t.maskedEndpoint)
+                      : null,
                   ),
                   h(
                     'div',
@@ -2731,8 +2777,10 @@ hostWindow.__ModuleLoader__.load({
                     h('div', { className: 'sf-label' }, t.mcpProxy),
                     h('input', {
                       type: 'text',
-                      value: draft.mcpProxy,
-                      placeholder: t.mcpProxyHint,
+                      // 三态哨兵：undefined 显示为空，但 placeholder 报出
+                      // 摘要里当前生效的代理，用户才知道现在是什么值。
+                      value: draft.mcpProxy ?? '',
+                      placeholder: server.proxy || t.mcpProxyHint,
                       className: 'sf-control',
                       'aria-label': t.mcpProxy,
                       onChange: (event: Bag) =>
@@ -2841,6 +2889,7 @@ hostWindow.__ModuleLoader__.load({
         return h(
           'div',
           {
+            className: 'sf-card',
             style: {
               border: '1px solid ' + 'var(--dsw-alias-border-l2)',
               // 折叠卡片同用卡片的填充 token；收起时退回 layer-3，
@@ -2857,6 +2906,8 @@ hostWindow.__ModuleLoader__.load({
             {
               type: 'button',
               'aria-expanded': open,
+              // 与重试按钮同理：自绘按钮只借焦点环这一个类。
+              className: 'sf-focusable',
               onClick: () => {
                 openState[1](!open);
               },
@@ -2957,8 +3008,8 @@ hostWindow.__ModuleLoader__.load({
       // 宿主模块表里没有它时抛的是「missed the module table」，那一次抛出
       // 越过了这里，被 registerCard 的 fetch 回调吞成一行日志，整张卡片
       // 静默消失。放在同一个 try 里，缺哪个都走同一条点名说出来的路径。
-      var react;
-      var ui;
+      let react!: Bag;
+      let ui!: Bag;
       try {
         react = require('react');
         ui = require('@deepseek-ai/dsh-client-ui-primitives');
@@ -2972,27 +3023,24 @@ hostWindow.__ModuleLoader__.load({
         return;
       }
       var Card = ConfigCard(react, ui, localeRef);
-      // slots.inject 会等待 slot 被声明，所以每个宿主只填它自己有的那个，
-      // 另一个的等待永不触发：dsh 0.1.6-alpha.2 起的宿主只声明插件页那个，
-      // 更老的只声明设置页那个。
+      // slots.inject 会等待 slot 被声明；0.3 线宿主只声明插件页那个，
+      // 设置页的 settings.plugin.item 已不存在。
       ctx.slots.inject('plugins.bundle.config', function* () {
         yield ctx.slots.register({ name: 'plugins.bundle.config', key: PACKAGE_NAME }, Card);
-      });
-      ctx.slots.inject('settings.plugin.item', function* () {
-        // rc.6 的列表 slot 用 id，rc.7 的键控 slot 用 key：一个客户端同时
-        // 服务两者，而 key 必须与宿主半边注册的设置命名空间一致，否则卡片
-        // 会静默地永不渲染。
-        yield ctx.slots.register(
-          { name: 'settings.plugin.item', id: 'modsearch', key: 'modsearch', order: 31 },
-          Card,
-        );
       });
     }
 
     function apply(ctx: any): void {
-      // 样式先注入：卡片渲染前必须已经存在，否则第一帧会闪一下无样式
-      // 的裸布局。
-      injectCardCss();
+      // 样式先注入并由本实例的 fiber 持有：卡片渲染前已经存在，卸载时移除。
+      ctx.effect(() => {
+        const tag = injectCardCss();
+        return () => {
+          const parent = tag && tag.parentNode;
+          if (parent && typeof parent.removeChild === 'function') {
+            parent.removeChild(tag);
+          }
+        };
+      }, 'searchfuse: card css');
       registerCard(ctx);
     }
 
@@ -3013,6 +3061,8 @@ hostWindow.__ModuleLoader__.load({
       orderChanged: orderChanged,
       serveLabel: serveLabel,
       rankOf: rankOf,
+      // MCP 编辑区的展开：三态代理的起点靠它建立，所以测试要能直接调。
+      selectMcp: selectMcp,
     };
     // `slots` 与 `locale` 都是可选的，所以这里不要求任何一个：registerCard
     // 各自用一次自范围的 inject 取用。

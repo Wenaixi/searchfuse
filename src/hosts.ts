@@ -22,12 +22,26 @@ import * as path from 'node:path';
  * 备份仍在写之前由 decideWrite 完成：这个帮手只负责「要么全写进去，
  * 要么一个字节都不改」，不改变备份的时机。
  */
-function writeAtomic(file: string, text: string): void {
+function writeAtomic(file: string, text: string, mode?: number): void {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
   const unique = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
   const tmp = path.join(dir, `.${path.basename(file)}.${unique}.tmp`);
-  fs.writeFileSync(tmp, text, 'utf-8');
+  // 临时文件默认是 0644，改名之后它就成了目标的新权限：目标原本若是 0600
+  // （settings.json，或带 MCP 凭据头的 mcp.json），同步一次就把它放宽了。
+  // 没传 mode 时沿用目标已有的模式；目标还不存在时用 0600，因为这些文件里
+  // 可能有密钥。显式传了 mode 就以它为准（例如 mcp.json 一律 0600，
+  // 不管磁盘上那份原来是 0644 还是别的）。
+  let resolvedMode = 0o600;
+  try {
+    resolvedMode = fs.statSync(file).mode & 0o777;
+  } catch {
+    // 目标不存在：用私有的默认值。
+  }
+  if (mode !== undefined) {
+    resolvedMode = mode;
+  }
+  fs.writeFileSync(tmp, text, { encoding: 'utf-8', mode: resolvedMode });
   try {
     fs.renameSync(tmp, file);
   } catch (error) {
@@ -37,6 +51,21 @@ function writeAtomic(file: string, text: string): void {
       // 改名失败才是值得报告的那个错误
     }
     throw error;
+  }
+  // writeFileSync 的 mode 会被 umask 削，改名后显式再设一次。Windows 上
+  // chmod 只映射只读位，失败属预期，不阻塞这次写入。
+  try {
+    fs.chmodSync(file, resolvedMode);
+  } catch {
+    // 尽力而为
+  }
+  // 改名成功不等于内容真的落到了目标上：配额、只读切换、过滤驱动都可能在
+  // rename 返回后让目标仍是旧内容。回读核对，不一致就明确报错，不假装成功。
+  const written = fs.readFileSync(file, 'utf-8');
+  if (written !== text) {
+    throw new Error(
+      `Write verification failed for ${file}: read-back content does not match what was written.`,
+    );
   }
 }
 
@@ -48,6 +77,16 @@ export function ompConfigPath(): string {
 /** omp 的扩展目录。它从此处自动发现 `.ts` / `.js`。 */
 export function ompExtensionsDir(): string {
   return path.join(os.homedir(), '.omp', 'agent', 'extensions');
+}
+
+/**
+ * 把一段字面文本变成可以安全放进 RegExp 的模式。
+ *
+ * 段名来自代码里的常量，但把它直接拼进正则仍是坏习惯：一个带 `.` 或 `[`
+ * 的段名会让匹配漂移到别的行上。
+ */
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -68,8 +107,24 @@ export function setYamlScalar(text: string, section: string, key: string, value:
   const trailingEmpty = lines.length > 0 && lines[lines.length - 1] === '';
   if (trailingEmpty) lines.pop();
 
-  const sectionStart = lines.findIndex((line) => new RegExp(`^${section}:\\s*$`).test(line));
+  // 段行允许行尾注释（`modelRoles: # routing`）：那仍是块状写法，
+  // 子键就在它下面。只认 `section:` 精确一行时，带注释的段会被当成
+  // 不存在，随后在文件末尾追加同名段，产生重复的顶层键。
+  const sectionLinePattern = new RegExp(`^${escapeRegExp(section)}:(.*)$`);
+  const sectionStart = lines.findIndex((line) => sectionLinePattern.test(line));
   const childPattern = /^\s{2}[^\s#][^:]*:/;
+
+  if (sectionStart !== -1) {
+    // 行尾有内联值（`searxng: {}`、`modelRoles: web/foo`）时不能按行编辑：
+    // 往文件末尾追加同名段会造出重复顶层键，严格 YAML 解析器直接报错。
+    // 改写内联映射又超出「只动需要动的那几行」的范围，所以明确拒绝。
+    const inline = (sectionLinePattern.exec(lines[sectionStart]!)?.[1] ?? '').trim();
+    if (inline !== '' && !inline.startsWith('#')) {
+      throw new Error(
+        `The "${section}" section is written inline ("${lines[sectionStart]!.trim()}"). Rewrite it in block style ("${section}:" followed by indented keys) and retry.`,
+      );
+    }
+  }
 
   if (sectionStart === -1) {
     // 段不存在：整段追加。disable 时无事可做。
@@ -143,6 +198,13 @@ function decideWrite(file: string, next: string): WriteDecision {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const backup = `${file}.bak-${stamp}`;
     fs.copyFileSync(file, backup);
+    // copyFileSync 继承源文件的权限：POSIX 上 0644 的凭据文件会留下同权限
+    // 的备份。收紧到 0600；Windows 上 chmod 无效，尽力而为。
+    try {
+      fs.chmodSync(backup, 0o600);
+    } catch {
+      // 忽略：POSIX 之外的平台不表达 rwx。
+    }
     return { changed: true, backup };
   }
   return { changed: true };
@@ -155,6 +217,40 @@ function readOmpConfig(file = ompConfigPath()): string {
   } catch {
     return '';
   }
+}
+
+/**
+ * 清掉接入时写过的 searxng HTTP 键（Basic 凭据也在内：它优先于 Bearer，
+ * 留着会让 token 被忽略）。
+ */
+function clearOmpHttpWiring(text: string): string {
+  let next = setYamlScalar(text, 'searxng', 'endpoint', undefined);
+  next = setYamlScalar(next, 'searxng', 'token', undefined);
+  next = setYamlScalar(next, 'searxng', 'basicUsername', undefined);
+  next = setYamlScalar(next, 'searxng', 'basicPassword', undefined);
+  return next;
+}
+
+/**
+ * 只清掉旧 HTTP 接线（endpoint/token/basicUsername/basicPassword），
+ * 不碰 modelRoles.web。hosts sync 启用 omp 时用它：omp 扩展已接管搜索，
+ * 清理旧接线不该改写用户自己配置的 web 角色；没有旧接线时零写入。
+ */
+export function clearOmpLegacyWiring(file = ompConfigPath()): {
+  changed: boolean;
+  backup?: string;
+} {
+  const text = clearOmpHttpWiring(readOmpConfig(file));
+  // 文件缺失或本来就为空：没有旧接线可清，不创建空文件也不写盘。
+  if (text === '') {
+    return { changed: false };
+  }
+  const decision = decideWrite(file, text);
+  if (!decision.changed) {
+    return { changed: false };
+  }
+  writeAtomic(file, text);
+  return decision.backup === undefined ? { changed: true } : { changed: true, backup: decision.backup };
 }
 
 /** omp 接入时需要写的三个键，以及值与它们的来源。 */
@@ -183,17 +279,12 @@ export function syncOmp(wiring: OmpWiring | undefined, file = ompConfigPath()): 
 
   if (wiring === undefined) {
     // 断开：清掉接入时写的全部键。
-    text = setYamlScalar(text, 'searxng', 'endpoint', undefined);
-    text = setYamlScalar(text, 'searxng', 'token', undefined);
-    text = setYamlScalar(text, 'searxng', 'basicUsername', undefined);
-    text = setYamlScalar(text, 'searxng', 'basicPassword', undefined);
+    text = clearOmpHttpWiring(text);
     text = setYamlScalar(text, 'modelRoles', 'web', 'web/public');
   } else {
+    text = clearOmpHttpWiring(text);
     text = setYamlScalar(text, 'searxng', 'endpoint', wiring.endpoint);
     text = setYamlScalar(text, 'searxng', 'token', wiring.token);
-    // Basic 优先于 Bearer，不清掉它 token 就被忽略，服务端回 401。
-    text = setYamlScalar(text, 'searxng', 'basicUsername', undefined);
-    text = setYamlScalar(text, 'searxng', 'basicPassword', undefined);
     text = setYamlScalar(text, 'modelRoles', 'web', wiring.webRole ?? 'web/searxng');
   }
 
@@ -237,9 +328,13 @@ export function removeOmpExtension(): boolean {
   try {
     fs.unlinkSync(target);
     return true;
-  } catch {
-    // 文件本来就不在：没有东西可删，对调用方是「已关闭」的结果。
-    return false;
+  } catch (error) {
+    // 只有「本来就不在」才是没有东西可删；权限不足、路径是目录等失败必须
+    // 上抛，否则宿主关闭被报成成功、扩展仍在继续接管搜索。
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
   }
 }
 
@@ -284,16 +379,27 @@ export function syncClaudeSettings(
   let original = '';
   try {
     original = fs.readFileSync(file, 'utf-8');
-    const parsed: unknown = JSON.parse(original);
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      raw = parsed as Record<string, unknown>;
-    }
   } catch {
-    // 文件不存在或不是合法 JSON：从空对象开始，但**不覆盖**坏文件之外的东西。
-    if (original !== '') {
-      // 原文件存在却解析不了：这是用户的配置，不能当作空的重写。
+    // 文件不存在：从空对象开始，这正是首次写入的正常起点。
+    original = '';
+  }
+  if (original !== '') {
+    // 文件存在：解析失败、或顶层不是普通对象，都拒绝覆盖。
+    //
+    // 顶层是数组/字符串/数字/null 时，旧实现把 raw 落回 {} 然后整份重写，
+    // 而对解析失败的非空文件却会拒绝——两处判据自相矛盾，同一份用户配置
+    // 的两种坏法得到相反的处置。它们都是「我们读不懂这份文件」，都不该被
+    // 当成空文件重写。
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(original);
+    } catch {
       throw new Error(`Cannot parse ${file}; refusing to overwrite it. Fix or delete the file first.`);
     }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new Error(`Cannot parse ${file}; refusing to overwrite it. Fix or delete the file first.`);
+    }
+    raw = parsed as Record<string, unknown>;
   }
 
   const hosts = raw.searchfuseHosts;
@@ -462,7 +568,7 @@ function toOmpServer(config: Record<string, unknown>): McpServerEntry | undefine
   return undefined;
 }
 
-/** 读一个 JSON 文件；不存在或解析失败都返回 undefined（不当作空覆盖）。 */
+/** 读一个 JSON 文件；不存在或解析失败都返回 undefined（只读调用方用）。 */
 function readJsonFile(file: string): Record<string, unknown> | undefined {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf-8'));
@@ -473,6 +579,46 @@ function readJsonFile(file: string): Record<string, unknown> | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 读一个即将被**写回**的 JSON 配置文件。
+ *
+ * 与 `readJsonFile` 的区别只在「读不懂」这一种情况：
+ * - 文件不存在（ENOENT）：返回空对象，这正是首次写入的正常起点；
+ * - 文件存在但解析失败、或顶层不是对象：**抛错拒绝覆盖**。
+ *
+ * 为什么不能像只读路径那样返回 undefined：写回方通常写
+ * `read() ?? {}`，一个尾逗号就会让整份用户配置被当成空文件重写——
+ * 用户的 MCP server 全部消失，而且没有任何错误提示。同仓
+ * `syncClaudeSettings` 对不可解析的 settings.json 就是抛错拒绝覆盖，
+ * 两处必须同口径。
+ */
+function readJsonConfigForWrite(file: string): Record<string, unknown> {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, 'utf-8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return {};
+    }
+    throw error;
+  }
+  if (raw.trim() === '') {
+    // 空文件与不存在同义：没有任何用户内容会丢，照常写入。
+    // syncClaudeSettings 与 decideWrite 也是这么读空文件的。
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`Cannot parse ${file}; refusing to overwrite it. Fix or delete the file first.`);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Cannot parse ${file}; refusing to overwrite it. Fix or delete the file first.`);
+  }
+  return parsed as Record<string, unknown>;
 }
 
 /**
@@ -490,7 +636,8 @@ export function syncOmpMcp(searchfuseConfig: Record<string, unknown>, file = omp
   changed: boolean;
   backup?: string;
 } {
-  const existing = readJsonFile(file) ?? {};
+  // 写回路径用严格读取：解析不了的 mcp.json 必须拒绝覆盖，而不是当成空文件。
+  const existing = readJsonConfigForWrite(file);
   const existingServers =
     typeof existing.mcpServers === 'object' && existing.mcpServers !== null && !Array.isArray(existing.mcpServers)
       ? (existing.mcpServers as Record<string, unknown>)
@@ -520,7 +667,9 @@ export function syncOmpMcp(searchfuseConfig: Record<string, unknown>, file = omp
   const next = `${JSON.stringify({ ...existing, mcpServers: nextServers }, null, 2)}\n`;
   const decision = decideWrite(file, next);
   if (decision.changed) {
-    writeAtomic(file, next);
+    // 这个文件里可能有 headers 携带的 API key：不管磁盘上那份原来的权限
+    // 是什么，写回后一律 0600，与同目录其它含密钥文件同口径。
+    writeAtomic(file, next, 0o600);
   }
   return decision.backup === undefined
     ? { added, changed: decision.changed }

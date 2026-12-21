@@ -686,7 +686,13 @@ export function register(on: HostOn, _options: unknown): void {
     }
     return { result };
   })
-    .catch((_$, e, next) => next(e));
+    .catch((_$, e, next) => {
+      // 注册级兜底同样要区分取消：处理器内部多处刻意把取消上抛
+      // （isAbortLike），这里若无条件 next(e)，取消就被转成一次原生搜索
+      // 回退——用户点了取消，搜索却照旧跑一遍，与文件里的契约相反。
+      if (isAbortLike(e, abortSignalOf(next))) throw e;
+      next(e);
+    });
 
   // WebSearch 之外的额外工具已全部移除：searchfuse 现在只做网页搜索，
   // 由上面那条 WebSearch 钩子接管。

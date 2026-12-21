@@ -6,9 +6,14 @@ import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
 import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { redactSecrets } from '../util/redact.ts';
+import { parseJsonOrThrow } from '../util/parseJson.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
-import { assertCloudTarget } from './cloud-fetch-guard.ts';
+import {
+  assertCloudResolvedTarget,
+  assertCloudTarget,
+  CLOUD_TARGET_POLICY,
+} from './cloud-fetch-guard.ts';
 import { resolveEndpoint } from './endpoint.ts';
 import type {
   EngineFetchOptions,
@@ -93,7 +98,8 @@ async function firecrawlPost<T>(
     proxyOverride,
   );
   ensureOk(response, text, apiKey, apiKeySecrets);
-  return JSON.parse(text) as T;
+  // 200 的非 JSON 正文（网关 HTML）里可能回显 Authorization：先脱敏再抛。
+  return parseJsonOrThrow<T>('firecrawl', text, apiKeySecrets);
 }
 
 /** 把非 2xx 的 API 响应转成可操作的错误，包含配额类别。 */
@@ -214,9 +220,19 @@ async function firecrawlFetch(
 ): Promise<EngineFetchOutput> {
   // 云端爬虫够不到内网，发出去既无意义又泄露内网地址；带凭据的 URL 等于把
   // 密码送给第三方。协议、凭据、私有网段三判都在这一次调用里做完。
-  const target = assertCloudTarget(url, { allowPrivateNetwork: options.allowPrivateNetwork === true });
+  // 目标策略是硬编码的 CLOUD_TARGET_POLICY：allowPrivateNetwork 只服务本地
+  // 抓取器，打开它也不会让内网地址流向云端。
+  const target = assertCloudTarget(url, CLOUD_TARGET_POLICY);
+  await assertCloudResolvedTarget(target);
+  // 只在内网解析的域名（wiki.corp.example）光看 URL 认不出，发出去同样泄露
+  // 内网拓扑：先本地解析一遍，解析到私有段就拒绝，不把主机名交给第三方。
 
-  const timeoutMs = clampTimeout(options.timeoutMs ?? 30_000);
+  // 两个超时要分开：请求体里的 timeout 受 Firecrawl 1000-300000 的契约约束，
+  // 而本地中止不该被抬到 1 秒。抓页链给这个引擎的剩余预算可能只有几十毫秒，
+  // 把本地信号抬到 1000 会让最后一个抓页引擎越过整条链的截止时间约 1 秒。
+  const requestedMs = options.timeoutMs ?? 30_000;
+  const bodyTimeoutMs = clampTimeout(requestedMs);
+  const localTimeoutMs = Math.max(1, Math.floor(requestedMs));
   const apiKeys = splitApiKeys(options.settings.apiKey);
   const apiKey = apiKeys[0] ?? null;
   const apiKeySecrets = [...new Set(apiKeys)];
@@ -235,10 +251,10 @@ async function firecrawlFetch(
       maxAge: 0,
       storeInCache: false,
       skipTlsVerification: false,
-      timeout: timeoutMs,
+      timeout: bodyTimeoutMs,
     },
-    timeoutOrCancel(timeoutMs, options.signal),
-    timeoutMs,
+    timeoutOrCancel(localTimeoutMs, options.signal),
+    localTimeoutMs,
     resolveExplicitProxy(options.settings.proxy),
   );
 

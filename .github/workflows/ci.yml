@@ -7,6 +7,15 @@ on:
   # fork 仓库的 push 事件不一定触发流水线（取决于 Actions 的默认策略），
   # 手动触发是把它跑起来的唯一稳定办法。
   workflow_dispatch:
+  # 但手动 dispatch 没人记得跑，整张矩阵于是长期闲置。每周一次定时运行，
+  # 让 push 无法触发的跨平台矩阵也有定期真值。
+  schedule:
+    - cron: '0 3 * * 1'
+
+# 最小权限：CI 只需要读仓库内容。不声明的话令牌权限完全由仓库默认值决定，
+# 而 PR 上的 pnpm install 会执行依赖的安装脚本。release.yml 同样显式声明。
+permissions:
+  contents: read
 
 jobs:
   lint:
@@ -25,6 +34,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
+      # 徽章文本由 engines.dsh 推导，不跑这一步它就会静默漂移。
+      - run: pnpm badges:check
 
   test:
     strategy:
@@ -64,7 +75,9 @@ jobs:
       # dshPlugin.test.ts 直接读 dsh/index.js 与 dsh/client.js。
       # 顺序反过来的话 checkout 之后这些文件根本不存在，测试会报 ENOENT。
       - run: pnpm build
-      - run: pnpm test
+      # test 脚本自身是 build + vitest；上面已显式 build 过，这里只跑单测，
+      # 每条矩阵腿少一次 vite + tsc。
+      - run: pnpm test:unit
 
   audit:
     # 依赖审计单独一个 job：它只需要一个 runner，而且失败信息与测试失败是

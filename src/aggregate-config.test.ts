@@ -33,6 +33,14 @@ describe('aggregate mode resolution', () => {
     expect(aggregateDeadlineMs({ aggregate: { deadlineMs: -5 } })).toBe(8_000);
     expect(aggregateDeadlineMs({ aggregate: { deadlineMs: 'soon' as never } })).toBe(8_000);
   });
+
+  it('floors and clamps the budget to what a timer accepts', () => {
+    // AbortSignal.timeout 只收 1..4294967295 的整数；原值返回会让
+    // 8000.5 / 5e9 在 fanout 里抛与「配置写错」无关的 RangeError。
+    expect(aggregateDeadlineMs({ aggregate: { deadlineMs: 8_000.5 } })).toBe(8_000);
+    expect(aggregateDeadlineMs({ aggregate: { deadlineMs: 5e9 } })).toBe(4_294_967_295);
+    expect(aggregateDeadlineMs({ aggregate: { deadlineMs: 0.5 } })).toBe(1);
+  });
 });
 
 describe('exposeOf', () => {
@@ -68,6 +76,25 @@ describe('exposeOf', () => {
   it('treats a non-boolean aggregate flag as the default', () => {
     expect(exposeOf({ expose: { aggregate: 'no' as never } })).toEqual({
       aggregate: true,
+      tool: false,
+    });
+  });
+
+  it('reads string booleans the way the rest of the config layer does', () => {
+    // 同一配置层的 enabled / keylessFetch 以及 `config set expose.*` 都经过
+    // coerceBoolean。若这里只认严格布尔，手写的 "aggregate": "false" 会被
+    // 当成开启，行为与字面相反。
+    expect(exposeOf({ expose: { aggregate: 'false' as never } })).toEqual({
+      aggregate: false,
+      tool: false,
+    });
+    expect(exposeOf({ expose: { tool: 'true' as never } })).toEqual({
+      aggregate: true,
+      tool: true,
+    });
+    // 大小写与空白不影响判定。
+    expect(exposeOf({ expose: { aggregate: ' FALSE ' as never } })).toEqual({
+      aggregate: false,
       tool: false,
     });
   });

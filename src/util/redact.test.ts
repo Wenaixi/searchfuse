@@ -195,8 +195,29 @@ describe('maskUrlCredentials', () => {
     expect(maskUrlCredentials('http://proxy.example:8080/path@segment')).toBe(
       'http://proxy.example:8080/path@segment',
     );
-    expect(maskUrlCredentials('http://proxy.example?contact=owner@example.net')).toBe(
-      'http://proxy.example?contact=owner@example.net',
+    expect(maskUrlCredentials('http://proxy.example#contact=owner@example.net')).toBe(
+      'http://proxy.example#contact=owner@example.net',
     );
+  });
+
+  it('masks every query value while keeping keys and userinfo masking', () => {
+    expect(
+      maskUrlCredentials('https://alice:s3cr3t@proxy.example:8080/path?api_key=hunter2-secret&tag=a#frag'),
+    ).toBe('https://***@proxy.example:8080/path?api_key=[redacted]&tag=[redacted]#frag');
+    expect(maskUrlCredentials('http://proxy.example?contact=owner@example.net')).toBe(
+      'http://proxy.example/?contact=[redacted]',
+    );
+    expect(
+      maskUrlCredentials(
+        'https://mcp.example.test/mcp?access_token=supersecretvalue123&api_key=abc123&foo=customsecretvalue123',
+      ),
+    ).toBe(
+      'https://mcp.example.test/mcp?access_token=[redacted]&api_key=[redacted]&foo=[redacted]',
+    );
+    // 裸参数没有值，保持原样；空值与键顺序保留。
+    expect(maskUrlCredentials('https://mcp.example.test/mcp?token&&x=&y=1')).toBe(
+      'https://mcp.example.test/mcp?token&&x=[redacted]&y=[redacted]',
+    );
+    expect(maskUrlCredentials('not a url ?foo=secret')).toBe('not a url ?foo=secret');
   });
 });

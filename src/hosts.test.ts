@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  clearOmpLegacyWiring,
   installClaudeSkill,
   installOmpExtension,
   ompStatus,
@@ -13,6 +14,12 @@ import {
   syncOmp,
   syncOmpMcp,
 } from './hosts.ts';
+import {
+  IS_WINDOWS,
+  cleanupTempDirs,
+  expectPosixMode,
+  withTempHome,
+} from './testing/helpers.ts';
 
 /** 造一个临时文件，用完删掉。 */
 function tempFile(name: string, contents: string): string {
@@ -29,6 +36,8 @@ afterEach(() => {
   for (const dir of created.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+  // withTempHome 的临时目录登记在共享 helper 自己的数组里，不在本文件的 created 中。
+  cleanupTempDirs();
 });
 
 describe('setYamlScalar', () => {
@@ -76,6 +85,30 @@ describe('setYamlScalar', () => {
     expect(out).toContain('  vision: b');
     expect(out).toContain('  web: web/searxng');
     expect(out).toContain('retry:');
+  });
+
+  it('段行带行尾注释时仍按块状段处理，不追加重复段', () => {
+    // 只认 `section:` 精确一行时，`modelRoles: # routing` 被判成「段不存在」，
+    // 随后在文件末尾又写一个 modelRoles:，产生重复顶层键。
+    const src = 'modelRoles: # routing\n  smol: a\ntheme:\n  dark: x';
+    const out = setYamlScalar(src, 'modelRoles', 'web', 'web/searxng');
+    expect(out.match(/^modelRoles:/gm)?.length).toBe(1);
+    expect(out).toContain('modelRoles: # routing');
+    expect(out).toContain('  web: web/searxng');
+    // 子键插在该段内，而不是文件末尾。
+    const lines = out.split('\n');
+    expect(lines.indexOf('  web: web/searxng')).toBeLessThan(lines.indexOf('theme:'));
+  });
+
+  it('段行带内联值时拒绝编辑，而不是造出重复的顶层键', () => {
+    // 内联映射没法按行安全改写，往末尾追加同名段又会让严格 YAML 解析器报错。
+    expect(() => setYamlScalar('searxng: {}\n', 'searxng', 'endpoint', 'http://x')).toThrow(
+      /block style/,
+    );
+    // disable 同样不能装作做到了。
+    expect(() => setYamlScalar('searxng: {}\n', 'searxng', 'endpoint', undefined)).toThrow(
+      /block style/,
+    );
   });
 });
 
@@ -132,6 +165,82 @@ describe('syncOmp', () => {
     const backup = JSON.parse(JSON.stringify(result.backup));
     expect(fs.readFileSync(backup, 'utf-8')).toContain('http://old');
   });
+
+  it('clearOmpLegacyWiring clears legacy HTTP keys without touching modelRoles.web', () => {
+    const file = tempFile(
+      'config.yml',
+      [
+        '# 用户注释',
+        'searxng:',
+        '  endpoint: http://127.0.0.1:7799',
+        '  token: old-token',
+        '  basicUsername: me',
+        '  basicPassword: pw',
+        'modelRoles:',
+        '  web: web/custom',
+        '  smol: a',
+        'other: keep/other',
+      ].join('\n'),
+    );
+    const result = clearOmpLegacyWiring(file);
+    expect(result.changed).toBe(true);
+    expect(result.backup).toBeDefined();
+    const out = fs.readFileSync(file, 'utf-8');
+    expect(out).not.toContain('endpoint:');
+    expect(out).not.toContain('token:');
+    expect(out).not.toContain('basicUsername:');
+    expect(out).not.toContain('basicPassword:');
+    expect(out).toContain('web: web/custom');
+    expect(out).toContain('smol: a');
+    expect(out).toContain('other: keep/other');
+    expect(out).toContain('# 用户注释');
+
+    // 只有 modelRoles.web 时没有可清理的旧接线：不写、不备份。
+    const onlyRole = tempFile('config.yml', 'modelRoles:\n  web: web/custom\n');
+    const nochange = clearOmpLegacyWiring(onlyRole);
+    expect(nochange.changed).toBe(false);
+    expect(fs.readFileSync(onlyRole, 'utf-8')).toContain('web: web/custom');
+
+    // 缺失或空文件：不新建、不改写。
+    const missing = path.join(os.tmpdir(), `sf-missing-omp-${process.pid}-${Date.now()}`, 'config.yml');
+    expect(clearOmpLegacyWiring(missing)).toEqual({ changed: false });
+    expect(fs.existsSync(missing)).toBe(false);
+    const empty = tempFile('empty.yml', '');
+    expect(clearOmpLegacyWiring(empty)).toEqual({ changed: false });
+    expect(fs.readFileSync(empty, 'utf-8')).toBe('');
+  });
+
+  it.skipIf(IS_WINDOWS)('tightens credential-bearing backups to 0600 on POSIX', () => {
+    const ompFile = tempFile(
+      'config.yml',
+      ['searxng:', '  endpoint: http://old', '  token: old-secret'].join('\n'),
+    );
+    fs.chmodSync(ompFile, 0o644);
+    const ompResult = syncOmp(
+      { endpoint: 'http://127.0.0.1:7799', token: 'new-token', webRole: 'web/searxng' },
+      ompFile,
+    );
+    expect(ompResult.backup).toBeDefined();
+    expect(fs.statSync(ompResult.backup!).mode & 0o777).toBe(0o600);
+
+    const mcpFile = tempFile('mcp.json', JSON.stringify({ mcpServers: {} }));
+    fs.chmodSync(mcpFile, 0o644);
+    const mcpResult = syncOmpMcp(
+      {
+        mcp: {
+          ctx: {
+            transport: 'streamable-http',
+            url: 'https://mcp.example',
+            headers: { authorization: 'Bearer secret-token' },
+          },
+        },
+      },
+      mcpFile,
+    );
+    expect(mcpResult.backup).toBeDefined();
+    expect(fs.statSync(mcpResult.backup!).mode & 0o777).toBe(0o600);
+  });
+
 });
 
 describe('syncClaudeSettings', () => {
@@ -213,29 +322,33 @@ describe('syncClaudeSettings', () => {
     const file = tempFile('settings.json', '{ this is not json');
     expect(() => syncClaudeSettings(true, { runtimePath: "/tmp/rt.json", kernelPath: "/tmp/k.js" }, file)).toThrow('refusing to overwrite');
   });
+
+  it.each(['[]', '"x"', '42', 'null'])('拒绝覆盖顶层不是对象的 settings（%s），文件不变', (contents) => {
+    // 解析成功但顶层是数组/字符串/数字/null 时，旧实现把它当成空对象整份重写，
+    // 而对解析失败的非空文件却会拒绝——同一份用户配置的两种坏法处置相反。
+    const file = tempFile('settings.json', contents);
+    expect(() =>
+      syncClaudeSettings(true, { runtimePath: '/tmp/rt.json', kernelPath: '/tmp/k.js' }, file),
+    ).toThrow('refusing to overwrite');
+    expect(fs.readFileSync(file, 'utf-8')).toBe(contents);
+  });
+
+  it('沿用目标文件已有的权限，不因原子写把 0600 放宽', () => {
+    // writeAtomic 的临时文件默认 0644，改名之后它就是目标的新权限。
+    // settings.json（以及带 MCP 凭据头的 mcp.json）里可能有秘密，
+    // 同步一次不该把它们变成人人可读。
+    const file = tempFile('settings.json', JSON.stringify({ permissions: { allow: [] } }));
+    fs.chmodSync(file, 0o600);
+    syncClaudeSettings(true, { runtimePath: '/tmp/rt.json', kernelPath: '/tmp/k.js' }, file);
+    expectPosixMode(file, 0o600);
+  });
 });
 
 describe('omp 扩展的装卸', () => {
-  /**
-   * 把家目录指到临时目录：两个函数都按 `os.homedir()` 拼路径，
-   * Windows 上读 `USERPROFILE`，所以改这一个就够了。
-   */
-  function withTempHome(): () => void {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'searchfuse-home-'));
-    created.push(home);
-    const previous = process.env.USERPROFILE;
-    process.env.USERPROFILE = home;
-    return () => {
-      if (previous === undefined) {
-        delete process.env.USERPROFILE;
-      } else {
-        process.env.USERPROFILE = previous;
-      }
-    };
-  }
-
   it('装上之后能被卸载掉，返回 true', () => {
-    const restore = withTempHome();
+    // 共享 helper 同时重定向 HOME 与 USERPROFILE：os.homedir() 在 POSIX 上读
+    // HOME，只改 USERPROFILE 会让这条用例在 Linux 上读写真实 ~/.omp。
+    const { restore } = withTempHome();
     try {
       const target = installOmpExtension('const K = "__SEARCHFUSE_KERNEL_PATH__";', 'C:/x/kernel.js');
       expect(fs.existsSync(target)).toBe(true);
@@ -247,7 +360,7 @@ describe('omp 扩展的装卸', () => {
   });
 
   it('本来就没装时返回 false，不抛异常', () => {
-    const restore = withTempHome();
+    const { restore } = withTempHome();
     try {
       // 关键：关闭一个「没装过」的宿主不该让 hosts sync 崩掉。
       expect(removeOmpExtension()).toBe(false);
@@ -255,6 +368,7 @@ describe('omp 扩展的装卸', () => {
       restore();
     }
   });
+
 });
 
 describe('Claude Code mod 的常驻安装', () => {
@@ -377,6 +491,56 @@ describe('syncOmpMcp', () => {
     expect(result.changed).toBe(false);
   });
 
+  it('mcp.json 解析失败时拒绝覆盖，文件字节不变', () => {
+    // 一个尾逗号不该让用户的全部 MCP 配置消失：旧实现把解析失败当成空文件，
+    // 补进新 server 后整份写回。
+    const broken = '{ "mcpServers": { "mine": { "type": "http", "url": "https://x" }, } }';
+    const file = tempFile('mcp.json', broken);
+    expect(() =>
+      syncOmpMcp({ mcp: { grep: { transport: 'streamable-http', url: 'https://mcp.grep.app' } } }, file),
+    ).toThrow(/refusing to overwrite/);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(broken);
+  });
+
+  it('mcp.json 顶层不是对象时同样拒绝覆盖', () => {
+    const file = tempFile('mcp.json', '["not", "an", "object"]');
+    expect(() =>
+      syncOmpMcp({ mcp: { grep: { transport: 'streamable-http', url: 'https://mcp.grep.app' } } }, file),
+    ).toThrow(/refusing to overwrite/);
+    expect(fs.readFileSync(file, 'utf-8')).toBe('["not", "an", "object"]');
+  });
+
+  it('mcp.json 不存在时仍能正常补写', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'searchfuse-hosts-'));
+    created.push(dir);
+    const file = path.join(dir, 'mcp.json');
+    const result = syncOmpMcp(
+      { mcp: { grep: { transport: 'streamable-http', url: 'https://mcp.grep.app' } } },
+      file,
+    );
+    expect(result.added).toEqual(['grep']);
+    expect(result.changed).toBe(true);
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers.grep).toEqual({
+      type: 'http',
+      url: 'https://mcp.grep.app',
+    });
+  });
+
+  it('mcp.json 是空文件时当成空配置写入，而不是永久拒绝', () => {
+    // 崩溃或手工创建留下的 0 字节文件没有用户内容可丢；
+    // syncClaudeSettings 与 decideWrite 也把空文件读作空对象。
+    const file = tempFile('mcp.json', '');
+    const result = syncOmpMcp(
+      { mcp: { grep: { transport: 'streamable-http', url: 'https://mcp.grep.app' } } },
+      file,
+    );
+    expect(result.added).toEqual(['grep']);
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers.grep).toEqual({
+      type: 'http',
+      url: 'https://mcp.grep.app',
+    });
+  });
+
   it('把 stdio 与 http 两种 transport 都翻译对', () => {
     const file = tempFile('mcp.json', '{}');
     syncOmpMcp(
@@ -391,6 +555,33 @@ describe('syncOmpMcp', () => {
     const out = JSON.parse(fs.readFileSync(file, 'utf-8'));
     expect(out.mcpServers.a).toEqual({ type: 'stdio', command: 'npx', args: ['-y', 'pkg'] });
     expect(out.mcpServers.b).toEqual({ type: 'http', url: 'https://b.example' });
+  });
+
+  it('写了带凭据头的 server 后，mcp.json 一律 0600', () => {
+    // 这个文件里的 headers 可能就是 API key。磁盘上那份原来是人人可读的
+    // 0644 时，同步一次也必须收紧到 0600，而不是沿用旧模式。
+    //
+    // Windows 上跳过：它用 ACL 管权限，chmod 只映射只读位，stat.mode
+    // 反映不出 rwx；expectPosixMode 在那边是 no-op。
+    const file = tempFile('mcp.json', JSON.stringify({ mcpServers: {} }));
+    fs.chmodSync(file, 0o644);
+    const result = syncOmpMcp(
+      {
+        mcp: {
+          ctx: {
+            transport: 'streamable-http',
+            url: 'https://mcp.example',
+            headers: { authorization: 'Bearer secret-token' },
+          },
+        },
+      },
+      file,
+    );
+    expect(result.added).toEqual(['ctx']);
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers.ctx.headers).toEqual({
+      authorization: 'Bearer secret-token',
+    });
+    expectPosixMode(file, 0o600);
   });
 });
 

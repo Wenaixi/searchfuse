@@ -191,6 +191,14 @@ function readServeTokenFile(file = serveTokenPath()): string | undefined {
 }
 
 /**
+ * 这个端口的服务是不是本 home 自己的、且此刻健康：/identity 指纹匹配，
+ * 然后 /healthz 才返回成功。认证先于健康，别处只答 /healthz 的冒充者过不了。
+ */
+export async function matchesServeIdentity(port: number, fingerprint: string): Promise<boolean> {
+  return (await identityOnce(port)) === fingerprint && (await healthOnce(port));
+}
+
+/**
  * 判断服务是否已经在跑，返回它的端口。
  *
  * `serve --ensure` 与插件侧共用这一个判据。顺序是：
@@ -218,8 +226,7 @@ export async function findRunningServe(
   // 发到那个程序。第二分支走 `discoverServe` 有指纹校验，两条必须一致。
   if (
     fromFile !== undefined &&
-    (await identityOnce(fromFile.port)) === identity.fingerprint &&
-    (await healthOnce(fromFile.port))
+    (await matchesServeIdentity(fromFile.port, identity.fingerprint))
   ) {
     return fromFile.port;
   }
@@ -245,16 +252,23 @@ export async function findRunningServe(
  */
 export async function ensureServeRunning(options: EnsureOptions = {}): Promise<EnsureOutcome> {
   const file = runtimePath();
-  // 第一层：文件指向的服务还健康，直接用。
+  // 第一层：文件指向的服务确实是我们的、且健康，直接用。
+  //
+  // **文件分支也要验指纹**，与 findRunningServe / discoverServe 逐字一致：
+  // runtime.json 会在服务被 kill 时残留，端口随后可能被别的 HTTP 程序接手。
+  // 只探 /healthz 200 就认，调用方接下来会把 Bearer token 发给那个程序。
+  const identity = identityOf(os.homedir());
   const existing = readServeRuntimeFile(file);
-  if (existing !== undefined && (await healthOnce(existing.port))) {
+  if (
+    existing !== undefined &&
+    (await matchesServeIdentity(existing.port, identity.fingerprint))
+  ) {
     return { started: false, port: existing.port };
   }
 
-  // 第二层：文件不在或指向死端口——按目录推导出的候选端口找回来。
+  // 第二层：文件不在或指向死端口/冒充者——按目录推导出的候选端口找回来。
   // 这一层就是「同目录 = 同服务」的落地：服务被 kill 时 runtime.json 会
   // 消失（close 跑不到），但服务仍在候选端口上听着，靠指纹校验认出来。
-  const identity = identityOf(os.homedir());
   const discovered = await discoverServe(identity.fingerprint, identity.ports);
   if (discovered !== undefined && (await healthOnce(discovered.port))) {
     return { started: false, port: discovered.port };
@@ -312,7 +326,9 @@ export async function ensureServeRunning(options: EnsureOptions = {}): Promise<E
 
     const runtime = readServeRuntimeFile(file);
     if (runtime !== undefined) {
-      if (await healthOnce(runtime.port)) {
+      // 与第一层同一判据：文件可能指向残留端口上的别的程序，只认指纹
+      // 匹配的服务，否则会把 token 发给它。
+      if (await matchesServeIdentity(runtime.port, identity.fingerprint)) {
         return { started: true, port: runtime.port };
       }
     } else if (exitedEarly === 0) {

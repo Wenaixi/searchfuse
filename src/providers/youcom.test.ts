@@ -136,4 +136,18 @@ describe('youcom provider', () => {
     expect(isApiKeyFailure(error)).toBe(false);
     expect((error as Error).message).toMatch(/youcom returned 500/);
   });
+
+  it('redacts configured secrets echoed by a 200 non-JSON body before throwing', async () => {
+    // youcom 是免密钥引擎，它能提供给脱敏层的「已知秘密」只有配置里的 baseURL。
+    const baseURL = 'abcd1234';
+    mockFetchJson({}, { text: `${baseURL}<html>gateway</html>` });
+    const error = await executeYoucomSearch({
+      mode: 'search',
+      query: 'q',
+      timeoutMs: 1000,
+      settings: { baseURL },
+    }).catch((caught: unknown) => caught);
+    expect((error as Error).message).toMatch(/not valid JSON/);
+    expect((error as Error).message).not.toContain(baseURL);
+  });
 });

@@ -7,7 +7,19 @@ import { createRequire } from 'module';
 import { Context } from '@deepseek-ai/cordis';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SEARCH_RESULT_SCHEMA } from './schema.ts';
+import { aggregateMode, exposeOf, type ModsearchConfig } from './config.ts';
 import { enginesForRole } from './providers/index.ts';
+import { identityOf } from './serveIdentity.ts';
+import { listenOnSafePort } from './testing/helpers.ts';
+// 预热迁移视图模块：引擎工具的初始注册改为异步迁移后，测试在应用插件后
+// 刷几轮微任务即可看到注册结果（不依赖会被 fake timers 拦下的计时器）。
+import '../dist/config-view.js';
+
+async function flushAsyncReload(): Promise<void> {
+  for (let round = 0; round < 16; round += 1) {
+    await Promise.resolve();
+  }
+}
 
 // 创建 symlink 需要平台能力：Windows 未开开发者模式、且非管理员时必然 EPERM。
 // 这个差异必须显式建模，否则该用例在 Windows 上硬失败、只在能建链接的环境里
@@ -33,8 +45,9 @@ const SEARCH_SCHEMA_PATH = new URL('../dsh/search-schema.json', import.meta.url)
  *
  * 宿主判定兼容性用的是 `semver.satisfies(runtime, range, { includePrerelease: true })`，
  * 所以「这条区间放不放行 0.3.0-alpha.1」必须用同一个函数问，不能靠读字符串。
- * 优先用真实 semver（本仓、全局 DSH 各可能带一份），都没有时落到下面这份内联
- * 实现——它只覆盖 `>= > <= < =` 这套比较符，语义与 semver 的 PRERELEASE 比较一致。
+ * semver 是 devDependency（另外也尝试全局 DSH 自带的那份）；**找不到就直接抛错**，
+ * 不再静默回退到下面那份内联实现：复制品只能自证，一旦与真 semver 漂移，
+ * 兼容性用例会全绿而实际判定已经错了。
  */
 const satisfiesRange: (version: string, range: string) => boolean = (() => {
   const resolve = createRequire(import.meta.url);
@@ -56,7 +69,9 @@ const satisfiesRange: (version: string, range: string) => boolean = (() => {
       // 换下一份
     }
   }
-  return (version, range) => inlineSatisfies(version, range, true);
+  throw new Error(
+    'semver is unavailable: run `pnpm install` (it is a devDependency) so compatibility checks use the real implementation',
+  );
 })();
 
 /**
@@ -210,9 +225,12 @@ describe('dsh plugin bundle', () => {
     const offered = [...card.matchAll(/'([^']+)'/g)].map((m) => m[1] as string);
     // 只约束参与搜索的引擎：卡片上是密钥、二进制、端点这些搜索侧的设置。
     // 纯抓页引擎（native）没有任何可配置项——它内置、免密钥、无端点——
-    // 在卡片上加一行空设置只会让用户以为那里有什么可调。
+    // 在卡片上加一行空设置只会让用户以为那里有什么可调。native 是纯抓页
+    // 引擎，不在 CARD_ENGINES 里，也不在 enginesForRole('search') 的返回里，
+    // 所以两个方向都应当成立，不会被这条断言误伤。
     const registered = enginesForRole('search').map((engine) => engine.name);
     expect(registered.filter((name) => !offered.includes(name))).toEqual([]);
+    expect(offered.filter((name) => !registered.includes(name))).toEqual([]);
   });
 
   it('keeps the default-off engine list in lockstep with the host half', () => {
@@ -259,7 +277,7 @@ describe('dsh plugin bundle', () => {
     ) as {
       dsh?: {
         bundle?: { patch?: string };
-        client?: { inject?: string[]; platform?: string; immediately?: boolean };
+        client?: { inject?: string[]; platform?: string };
       };
       exports?: Record<string, string>;
       files?: string[];
@@ -274,8 +292,10 @@ describe('dsh plugin bundle', () => {
     expect(pkg.dsh?.client).toEqual({
       inject: ['@deepseek-ai/dsh-client-ui-primitives'],
       platform: 'web',
-      immediately: true,
     });
+    // immediately 只留给 stage-one 预取基础设施（宿主 packages/client/AGENTS.md）；
+    // 设置卡片不是预取基础设施，声明它只会白占第一批预取。
+    expect(Object.hasOwn(pkg.dsh?.client ?? {}, 'immediately')).toBe(false);
     expect(pkg.exports?.['.']).toBe('./dsh/index.js');
     expect(pkg.exports?.['./dsh']).toBe('./dsh/index.js');
     expect(pkg.exports?.['./client']).toBe('./dsh/client.js');
@@ -322,13 +342,56 @@ describe('dsh plugin bundle', () => {
     }
   });
 
-  it('agrees with the host compatibility gate when a dsh install is present', async () => {
+  it('inlineSatisfies 与真实 semver 在版本 × 区间表上逐格一致', () => {
+    // inlineSatisfies 已不再作为运行时回退，但它仍是一份手写复制品：
+    // 保留它就等于保留漂移风险。这里拿真 semver（includePrerelease）
+    // 逐格对照，任何一格不同都说明这份复制品已经不能代表宿主判定。
+    // 可失败检验：把预发布比较写错（例如把「有预发布 < 无预发布」反过来），
+    // 0.3.0-alpha.1 与 0.3.0 那一列立刻不一致。
+    const versions = [
+      '0.2.2-rc.1',
+      '0.2.2-rc.5',
+      '0.2.3-alpha.4',
+      '0.3.0-alpha.1',
+      '0.3.0-alpha.2',
+      '0.3.0-rc.1',
+      '0.3.0-rc.2',
+      '0.3.0',
+      '0.3.1-alpha.1',
+      '0.3.99',
+      '0.3.100',
+      '0.4.0',
+      '1.0.0',
+    ];
+    const ranges = [
+      '>=0.3.0-0 <=0.3.99',
+      '>=0.2.2-rc.1 <=0.3.0-rc.3',
+      '<0.3.0',
+      '>=0.3.0',
+      '0.3.0-rc.1',
+      '>=0.3.0-alpha.1 <0.4.0',
+    ];
+    for (const range of ranges) {
+      for (const version of versions) {
+        expect(
+          inlineSatisfies(version, range, true),
+          `inlineSatisfies(${version}, ${range}) 与真实 semver 不一致`,
+        ).toBe(satisfiesRange(version, range));
+      }
+    }
+  });
+
+  it('agrees with the host compatibility gate when a dsh install is present', async (ctx) => {
     // 上面那条用的是「与宿主同源的 semver 语义」。这条更硬一层：直接 import
     // 宿主自己的 evaluatePluginCompatibility，拿它的判据问同一个 manifest。
     // 两者一致才说明我们对上界的理解就是宿主的理解，而不是碰巧等价。
-    // 找不到宿主安装时跳过——CI 里没有全局 dsh 是常态，这不是失败。
+    // 找不到宿主安装时如实标记 skipped——CI 里没有全局 dsh 是常态，
+    // 但「一条断言都没跑」不该在报告里显示为通过。
     const boot = await loadHostCompatGate();
-    if (boot === null) return;
+    if (boot === null) {
+      ctx.skip('没有 dsh 安装，宿主兼容性判定无法验证（CI 常态）');
+      return;
+    }
     const pkg = JSON.parse(
       fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8'),
     ) as { name: string; version: string; engines?: Record<string, string> };
@@ -387,6 +450,8 @@ describe('dsh plugin bundle', () => {
 
 interface RegisteredTool {
   name: string;
+  /** 工具与执行目标机器的关系；省略等于只允许本地宿主。 */
+  host?: string;
   parameters: unknown;
   output: {
     schema: unknown;
@@ -445,7 +510,10 @@ async function load(config?: Record<string, unknown>) {
     // 否则测试会在一个真实环境里不存在的形状上失败。
     effect: (execute: () => () => void) => execute(),
   };
-  plugin.apply(ctx as never, config);
+  // 默认关掉 MCP：注册链路会去连真实的 context7/grep 默认端点，单元测试
+  // 不该打真网络。要测 MCP 的用例显式传 mcp: true 并自己指一个本地服务。
+  plugin.apply(ctx as never, { mcp: false, ...config });
+  await flushAsyncReload();
   return { tools, providers, fetchProviders };
 }
 
@@ -508,6 +576,8 @@ interface StubServe {
   requests: Array<{ path: string; params: URLSearchParams; authorization: string | undefined }>;
   /** 改动下一次响应的行为。默认按已登记的响应表作答。 */
   respond: (status: number, body: string) => void;
+  /** 业务端点（非 /identity）的应答延迟；用来制造「服务端还在跑」。 */
+  setDelay: (ms: number) => void;
 }
 
 let stubServe: StubServe | undefined;
@@ -516,9 +586,13 @@ let originalUserProfile: string | undefined;
 let originalHomeEnv: string | undefined;
 
 /** 起桩服务并让插件指向它；测试只需要给一份响应。 */
-async function serveWith(status: number, body: unknown): Promise<StubServe> {
+async function serveWith(
+  status: number,
+  body: unknown,
+  options: { delayMs?: number } = {},
+): Promise<StubServe> {
   const payload = typeof body === 'string' ? body : JSON.stringify(body);
-  const stub = startStubServe({ path: '/v1/search', status, body: payload });
+  const stub = startStubServe({ path: '/v1/search', status, body: payload, delayMs: options.delayMs });
   stubServe = stub;
   await pointPluginAtStub();
   return stub;
@@ -543,9 +617,14 @@ function identityFingerprintOfHome(home: string): string {
   return crypto.createHash('sha256').update(resolved.toLowerCase()).digest('hex').slice(0, 8);
 }
 
-function startStubServe(endpoint: { path: string; status: number; body: string }): StubServe {
+function startStubServe(endpoint: {
+  path: string;
+  status: number;
+  body: string;
+  delayMs?: number;
+}): StubServe {
   const requests: StubServe['requests'] = [];
-  const state = { status: endpoint.status, body: endpoint.body };
+  const state = { status: endpoint.status, body: endpoint.body, delayMs: endpoint.delayMs ?? 0 };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     requests.push({
@@ -561,14 +640,26 @@ function startStubServe(endpoint: { path: string; status: number; body: string }
       res.end(JSON.stringify({ fingerprint: identityFingerprintOfHome(home) }));
       return;
     }
-    res.writeHead(state.status, { 'content-type': 'application/json' });
-    res.end(state.body);
+    const answer = () => {
+      // 客户端可能已经在延迟期间中止了：对着一个已销毁的响应写会抛。
+      if (res.destroyed || res.writableEnded) return;
+      res.writeHead(state.status, { 'content-type': 'application/json' });
+      res.end(state.body);
+    };
+    if (state.delayMs > 0) {
+      setTimeout(answer, state.delayMs);
+      return;
+    }
+    answer();
   });
   const stub: StubServe = {
     requests,
     respond: (status: number, body: string) => {
       state.status = status;
       state.body = body;
+    },
+    setDelay: (ms: number) => {
+      state.delayMs = ms;
     },
   };
   stubServer = server;
@@ -577,11 +668,7 @@ function startStubServe(endpoint: { path: string; status: number; body: string }
 
 /** 把桩服务的地址写进临时 HOME，让插件读得到。 */
 async function pointPluginAtStub(): Promise<void> {
-  const port = await new Promise<number>((resolve) => {
-    stubServer!.listen(0, '127.0.0.1', () => {
-      resolve((stubServer!.address() as import('node:net').AddressInfo).port);
-    });
-  });
+  const port = await listenOnSafePort(stubServer!);
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'modsearch-dsh-home-'));
   created.push(home);
   fs.mkdirSync(path.join(home, '.searchfuse'), { recursive: true });
@@ -611,6 +698,96 @@ function fakeCli(body: string): void {
 
 function envelopeCli(entry: Record<string, unknown>): void {
   fakeCli(`console.log(JSON.stringify({ results: [${JSON.stringify(entry)}] }))`);
+}
+
+/** 轮询直到 check 为真或超时；返回最后一次判定。 */
+async function waitFor(check: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return check();
+}
+
+/**
+ * 一个最小的 MCP 服务端。
+ *
+ * 第一次 `initialize` 故意拖延 `delayMs` 再回答，模拟真实握手（最长可达
+ * 数十秒）；之后的握手立刻应答。`tools/list` 永远公布 `advertised` 里的
+ * 工具。用它才能制造出「注册还在飞、配置已经改了」的那个窗口。
+ */
+async function startDelayedMcpServer(options: {
+  delayMs: number;
+  advertised: string[];
+}): Promise<{ url: string; close: () => Promise<void> }> {
+  let delayedOnce = false;
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      let message: { method?: string; id?: unknown } = {};
+      try {
+        message = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        // 通知也可能不带正文。
+      }
+      const answer = (body: string, status = 200): void => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(body);
+      };
+      if (message.method === 'initialize') {
+        const reply = () =>
+          answer(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: message.id,
+              result: {
+                protocolVersion: '2025-06-18',
+                capabilities: {},
+                serverInfo: { name: 'delayed', version: '1' },
+              },
+            }),
+          );
+        if (!delayedOnce) {
+          delayedOnce = true;
+          setTimeout(reply, options.delayMs);
+          return;
+        }
+        reply();
+        return;
+      }
+      if (message.method === 'notifications/initialized') {
+        answer('', 202);
+        return;
+      }
+      if (message.method === 'tools/list') {
+        answer(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: message.id,
+            result: {
+              tools: options.advertised.map((name) => ({ name, inputSchema: { type: 'object' } })),
+            },
+          }),
+        );
+        return;
+      }
+      answer('{}', 400);
+    });
+  });
+  const port = await listenOnSafePort(server);
+  return {
+    url: `http://127.0.0.1:${port}/mcp`,
+    close: () =>
+      new Promise<void>((done) => {
+        // keep-alive 的客户端连接会让 close 一直等；测试要的是立刻收场。
+        server.closeAllConnections();
+        server.close(() => done());
+      }),
+  };
 }
 
 const okSearchEntry = {
@@ -676,6 +853,42 @@ describe('dsh web search provider', () => {
     ]);
   });
 
+  it('provider and per-engine tools accept option-shaped queries via -q=', async () => {
+    const stub = await serveWith(200, { results: [okSearchEntry] });
+    const { providers } = await load();
+    for (const query of ['--deadline', '--timeout', '--engine', '--max-results', '-e', 'a=b', 'hello']) {
+      await providers[0].search({ query });
+      const last = stub.requests.filter((request) => request.path === '/v1/search').at(-1)!;
+      expect(last.params.get('q'), query).toBe(query);
+      expect(last.params.get('timeout')).toMatch(/^\d+$/);
+      expect(last.params.get('deadline')).toMatch(/^\d+$/);
+    }
+
+    fs.writeFileSync(
+      path.join(process.env.HOME!, '.searchfuse', 'config.json'),
+      JSON.stringify({
+        engines: { tavily: { expose: { tool: true } }, exa: { expose: { tool: true } } },
+      }),
+    );
+    const { tools } = await load();
+    const tavily = toolNamed(tools, 'tavily_search');
+    await tavily.execute({ query: '--engine', max_results: 3 }, { signal: new AbortController().signal });
+    let last = stub.requests.filter((request) => request.path === '/v1/search').at(-1)!;
+    expect(last.params.get('q')).toBe('--engine');
+    expect(last.params.get('engine')).toBe('tavily');
+    expect(last.params.get('max')).toBe('3');
+
+    await tavily.execute({ query: '--max-results' }, { signal: new AbortController().signal });
+    last = stub.requests.filter((request) => request.path === '/v1/search').at(-1)!;
+    expect(last.params.get('q')).toBe('--max-results');
+    expect(last.params.get('engine')).toBe('tavily');
+
+    await tavily.execute({ query: 'a=b --timeout' }, { signal: new AbortController().signal });
+    last = stub.requests.filter((request) => request.path === '/v1/search').at(-1)!;
+    expect(last.params.get('q')).toBe('a=b --timeout');
+    expect(last.params.get('engine')).toBe('tavily');
+  });
+
   it('names the attempt trail when every engine failed', async () => {
     await serveWith(200, {
       results: [
@@ -702,6 +915,19 @@ describe('dsh web search provider', () => {
     await expect(providers[0].search({ query: 'anything' })).rejects.toThrow(
       /500.*Every engine for the web source failed/s,
     );
+  });
+
+  it('carries a 4xx error body too, instead of waking and searching again', async () => {
+    // 401（旧 token）与 400（参数错误）是服务活着的真实回答。旧实现只上抛
+    // 5xx，4xx 被当成「连不上」：上层 wake 之后再请求一次，最后报成
+    // 服务不可达，真实原因完全消失。用一个不存在的 CLI 保证旧实现即使
+    // 唤醒也起不了进程，不会在这个用例里留下真实服务。
+    const stub = await serveWith(401, 'stale token');
+    process.env.MODSEARCH_DSH_CLI = path.join(os.tmpdir(), 'definitely-missing-searchfuse-cli.js');
+    const { providers } = await load();
+    await expect(providers[0].search({ query: 'anything' })).rejects.toThrow(/401.*stale token/s);
+    // 只发一次业务请求：没有 wake 后的重发。
+    expect(stub.requests.filter((r) => r.path === '/v1/search')).toHaveLength(1);
   });
 
   it('says how to reinstall when the CLI build is missing, as after a GitHub source install', async () => {
@@ -779,30 +1005,144 @@ describe('dsh CLI budgets', () => {
     expect(budgetOf(stub).deadline).toBe('50000');
   });
 
+  it('floors a fractional aggregate deadline from the file before sending it', async () => {
+    // --deadline 与 AbortSignal.timeout 都只收整数：8000.5 必须在 dsh 侧
+    // 取整，而不是原样拼进命令行被 kernel 拒绝。
+    const stub = await serveWith(200, { results: [okSearchEntry] });
+    const configFile = path.join(process.env.USERPROFILE as string, '.searchfuse', 'config.json');
+    fs.writeFileSync(configFile, JSON.stringify({ aggregate: { deadlineMs: 8_000.5 } }));
+    const { providers } = await load();
+    await providers[0].search({ query: 'anything' });
+    expect(budgetOf(stub).deadline).toBe('8000');
+  });
+
+  it('times out once at the round budget instead of waking and searching again', async () => {
+    // 服务端按整轮 deadline 在跑，而客户端若只等单引擎的 timeout，会先放弃；
+    // 超时又被吞成 undefined，上层 wake 之后重发一次，同一个查询在服务端跑
+    // 出第二份搜索。判据：只发一次请求，且超时作为错误上抛。
+    const stub = await serveWith(200, { results: [okSearchEntry] }, { delayMs: 800 });
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const requested: number[] = [];
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      requested.push(ms);
+      // 真的等到 5 秒太慢；这里测的是预算取值与失败分类，不是等满。
+      return realTimeout(Math.min(ms, 120));
+    });
+    try {
+      const { providers } = await load({ providerTimeoutMs: 100, providerDeadlineMs: 100 });
+      await expect(providers[0].search({ query: 'slow' })).rejects.toThrow(/did not finish within/);
+      // 预算取整轮 deadline 并留 5 秒余量，而不是单引擎的 timeout。
+      expect(requested).toContain(5_100);
+      expect(stub.requests.filter((r) => r.path === '/v1/search')).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 20_000);
+
+});
+
+describe('toServeRequest 的选项取值位置', () => {
+  type Request = { endpoint: string; params: URLSearchParams } | undefined;
+  const translate = async (args: string[]): Promise<Request> => {
+    const mod = (await import('../dsh/index.js')) as {
+      toServeRequest: (args: string[]) => Request;
+    };
+    return mod.toServeRequest(args);
+  };
+
+  it('不把像选项的查询词当成预算参数', async () => {
+    // 旧实现用 args.indexOf('--timeout')，命中的是查询词本身（下标 1），
+    // 于是 timeout='--timeout' 进了 URL，服务端的 positiveInt 直接 400。
+    expect(await translate(['-q', '--timeout', '--timeout', '55000'])).toBeUndefined();
+  });
+
+  it('--name=value 让以破折号开头的查询词仍然可表达', async () => {
+    const request = await translate(['-q=--timeout', '--timeout', '55000']);
+    expect(request?.params.get('q')).toBe('--timeout');
+    expect(request?.params.get('timeout')).toBe('55000');
+  });
+
+  it('--deadline、-e 与 --max-results 同样跳过取值位置', async () => {
+    // 每一个「像选项的值」都不得写进对应的参数：旧实现会把 --max-results
+    // 当成 engine、把 --max-results 当成 max、把 --deadline 当成 deadline。
+    const request = await translate([
+      '-q', 'x',
+      '-e', '--max-results',
+      '--max-results', '--deadline',
+      '--deadline', '--deadline',
+      '9000',
+    ]);
+    expect(request?.params.get('q')).toBe('x');
+    expect(request?.params.get('engine')).toBeNull();
+    expect(request?.params.get('max')).toBeNull();
+    // 第一个 --deadline 的下一项仍是选项：缺值，不许把 '--deadline' 当预算。
+    expect(request?.params.get('deadline')).toBeNull();
+  });
+
+  it('正常取值仍然照旧', async () => {
+    const request = await translate([
+      '-q', 'x',
+      '--timeout', '55000',
+      '--deadline', '9000',
+      '-e', 'exa',
+      '--max-results', '5',
+    ]);
+    expect(request?.params.get('q')).toBe('x');
+    expect(request?.params.get('timeout')).toBe('55000');
+    expect(request?.params.get('deadline')).toBe('9000');
+    expect(request?.params.get('engine')).toBe('exa');
+    expect(request?.params.get('max')).toBe('5');
+  });
+});
+
+describe('dsh provider budgets', () => {
+  it('caps the round deadline and the per-engine timeout under the host web_search budget', async () => {
+    // 宿主 web_search 的默认协作式预算是 60 秒（bundle 里 tool-web 的
+    // searchTimeoutMs）。插件读不到宿主解析后的值，所以它必须保守地把
+    // 整轮压在 55 秒以内：配置文件与插件都写 90 秒也不许越线。
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'modsearch-budget-home-'));
+    created.push(home);
+    const file = path.join(home, '.searchfuse', 'config.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ aggregate: { deadlineMs: 90_000 } }));
+    const realHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    try {
+      const { __config } = (await import('../dsh/index.js')) as {
+        __config: {
+          providerBudgets: (config: Record<string, unknown>) => Record<string, unknown>;
+        };
+      };
+      expect(__config.providerBudgets({ providerTimeoutMs: 90_000 })).toEqual({
+        deadlineMs: 55_000,
+        timeoutMs: 55_000,
+      });
+    } finally {
+      if (realHome.HOME === undefined) delete process.env.HOME;
+      else process.env.HOME = realHome.HOME;
+      if (realHome.USERPROFILE === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = realHome.USERPROFILE;
+    }
+  });
 });
 
 type RouteHandler = (req: unknown, res: unknown) => Promise<void>;
 
-interface Namespace {
-  ns: string;
-  schema: ((value: unknown) => unknown) & { toJSON: () => unknown };
-  options: unknown;
-}
-
 /**
- * A host that offers webServer and settings on scoped injects, like dsh's web
- * profile. Each scope collects what its `effect` calls return and runs them
- * on `unload()`, the way cordis tears down a plugin that is switched off, and
+ * A host that offers webServer on a scoped inject, like dsh's web profile.
+ * Each scope collects what its `effect` calls return and runs them on
+ * `unload()`, the way cordis tears down a plugin that is switched off, and
  * the route table refuses a second route on one path, as dsh's does. The
  * webServer outlives the plugin, so a later `apply` models switching it back
- * on. `settings` replaces the service: dsh before 0.1.7 served the namespace
- * registry recorded here, 0.1.7 serves Config forms with no register at all,
- * and `null` is a host that serves no settings service.
+ * on.
  */
-function house(options: { settings?: Record<string, unknown> | null } = {}) {
+function house() {
   const routes: Record<string, RouteHandler> = {};
-  const namespaces: Namespace[] = [];
   const injected: string[][] = [];
+  // 每次 ctx.inject 都是一个子 fiber。真 cordis 里 Fiber.dispose 会撤销它，
+  // 这里的假 fiber 只记录「还活着没」，让测试能看见插件有没有撤销它。
+  const injectFibers: Array<{ deps: string[]; run: (scope: unknown) => void; live: boolean }> = [];
   const tools = new Map<string, RegisteredTool>();
   const providers: RegisteredProvider[] = [];
   const fetchProviders: RegisteredProvider[] = [];
@@ -816,13 +1156,19 @@ function house(options: { settings?: Record<string, unknown> | null } = {}) {
     },
   });
   const webServer = {
-    register: (route: { name: string; path: string; handler: RouteHandler }) => {
-      if (Object.hasOwn(routes, route.name)) {
-        throw new Error(`webserver: duplicate exact route "${route.path}"`);
+    // 真宿主的 WebRoute 只有 kind/path/handler/auth（auth 缺省即 required），
+    // 没有 name。假宿主也按这个形状记账，并盯住产品侧真的写对了 kind 与 auth：
+    // 只按 name 记账时，kind 写成 prefix、auth 改成匿名都不会被发现。
+    register: (route: { kind: string; path: string; handler: RouteHandler; auth?: unknown }) => {
+      expect(route.kind).toBe('exact');
+      expect(route.auth).toBe('required');
+      const key = `${route.kind}:${route.path}`;
+      if (Object.hasOwn(routes, key)) {
+        throw new Error(`webserver: duplicate ${route.kind} route "${route.path}"`);
       }
-      routes[route.name] = route.handler;
+      routes[key] = route.handler;
       return () => {
-        delete routes[route.name];
+        delete routes[key];
       };
     },
   };
@@ -845,6 +1191,10 @@ function house(options: { settings?: Record<string, unknown> | null } = {}) {
       if (index >= 0) store.splice(index, 1);
     };
   };
+  const webService = {
+    registerSearchProvider: registerInto(providers),
+    registerFetchProvider: registerInto(fetchProviders),
+  };
   const ctx = {
     tools: {
       register: (definition: RegisteredTool) => {
@@ -862,31 +1212,25 @@ function house(options: { settings?: Record<string, unknown> | null } = {}) {
         return undo;
       },
     },
-    web: {
-      // 真宿主把 provider 注册挂在 WebRuntime 服务自己的 ctx 上，返回的
-      // disposer 是插件唯一的注销通道；同 id 重复注册会直接抛错。这两点
-      // 都必须复现，否则「关开 bundle 两次 apply 抛重名」这条真实隐患
-      // 在验收里完全不可见。
-      registerSearchProvider: registerInto(providers),
-      registerFetchProvider: registerInto(fetchProviders),
-    },
+    web: webService,
     inject: (deps: string[], run: (scope: unknown) => void) => {
       injected.push(deps);
+      const entry = { deps, run, live: true };
+      injectFibers.push(entry);
+      if (deps.includes('web')) {
+        run(scope({ web: webService }));
+      }
       if (deps.includes('webServer')) {
         run(scope({ webServer }));
       }
-      if (deps.includes('settings') && options.settings !== null) {
-        run(
-          scope({
-            settings: options.settings ?? {
-              register: (ns: string, schema: Namespace['schema'], registered: unknown) => {
-                namespaces.push({ ns, schema, options: registered });
-                return { get: () => ({}), watch: () => () => {} };
-              },
-            },
-          }),
-        );
-      }
+      // 真 cordis 的 ctx.inject 返回 Fiber（可当 disposer 用）。假宿主返回
+      // 一个只记录存活的等价物：插件若不撤销它，「关开开关累积旧回调」
+      // 这个缺陷在验收里就完全不可见。
+      return {
+        dispose: () => {
+          entry.live = false;
+        },
+      };
     },
     // 真 cordis 的顶层 ctx 也带 effect（基础 API，不是可选服务）。
     // registerSearchProvider 与 registerConfigRoute 都用它持有注册句柄，
@@ -903,7 +1247,7 @@ function house(options: { settings?: Record<string, unknown> | null } = {}) {
     }
     disposers = [];
   };
-  return { routes, namespaces, injected, tools, providers, fetchProviders, ctx, unload };
+  return { routes, injected, injectFibers, tools, providers, fetchProviders, ctx, unload };
 }
 
 async function callRoute(
@@ -969,8 +1313,10 @@ async function withConfig(
       apply: (ctx: unknown, config?: Record<string, unknown>) => void;
     };
     const stage = house();
-    plugin.apply(stage.ctx as never, pluginConfig);
-    await run(stage.routes['modsearch-config'], file, stage);
+    // 同 load()：默认不启动 MCP 注册，避免连真实的默认端点。
+    plugin.apply(stage.ctx as never, { mcp: false, ...pluginConfig });
+    await flushAsyncReload();
+    await run(stage.routes['exact:/searchfuse/config'], file, stage);
   } finally {
     process.env.HOME = realHome.HOME;
     process.env.USERPROFILE = realHome.USERPROFILE;
@@ -993,6 +1339,75 @@ describe('本地服务的状态与拉起动作', () => {
       // 常量或忘记 await（于是下发一个 Promise），这里都会红。
       expect(body.serve).toEqual({ running: false });
     });
+  });
+
+  it('摘要里的 baseURL、proxy 与 MCP url 先打码再下发', async () => {
+    // 这份 JSON 会进浏览器 DOM 与截图：带 userinfo 的端点、代理或 MCP url
+    // 等于把凭据送到前端。主机部分保留可读，密码必须消失。
+    await withConfig(
+      {
+        engines: {
+          // youcom 没有 *_BASE_URL 环境变量入口，文件里的值不会被环境覆盖。
+          youcom: {
+            baseURL:
+              'https://user:secret-pass@youcom.example.com/v1?api_key=shortsecret&foo=customsecretvalue123',
+          },
+          tavily: {
+            proxy:
+              'http://user:proxy-pass@127.0.0.1:7890?token=customsecretvalue456',
+          },
+        },
+        mcp: {
+          context7: {
+            url: 'https://user:mcp-pass@mcp.context7.com/mcp?access_token=qsecretvalue789',
+            proxy: 'http://user:mcp-proxy-pass@proxy.example.com:8080?foo=customsecretvalue789',
+          },
+        },
+      },
+      async (handler) => {
+        const { status, body } = await callRoute(handler, { method: 'GET', url: '/searchfuse/config' });
+        expect(status).toBe(200);
+        const json = JSON.stringify(body);
+        for (const secret of [
+          'secret-pass',
+          'proxy-pass',
+          'mcp-pass',
+          'mcp-proxy-pass',
+          'shortsecret',
+          'customsecretvalue123',
+          'customsecretvalue456',
+          'qsecretvalue789',
+          'customsecretvalue789',
+        ]) {
+          expect(json).not.toContain(secret);
+        }
+        expect(json).toContain('***@');
+        expect(json).toContain('[redacted]');
+      },
+    );
+  });
+
+  it('摘要里的 MCP proxy 也先打码再下发，null 仍报 direct', async () => {
+    // 同一条脱敏承诺：引擎代理与 MCP url 都掩了，MCP proxy 不能漏。
+    // 这份摘要会进浏览器 DOM，客户端还会把它渲染进 placeholder。
+    await withConfig(
+      {
+        mcp: {
+          context7: { proxy: 'http://user:mcp-proxy-pass@proxy.example.com:8080' },
+          grep: { proxy: null },
+        },
+      },
+      async (handler) => {
+        const { status, body } = await callRoute(handler, { method: 'GET', url: '/searchfuse/config' });
+        expect(status).toBe(200);
+        const mcp = body.mcp as Record<string, { proxy: string }>;
+        expect(mcp.context7?.proxy).not.toContain('mcp-proxy-pass');
+        expect(mcp.context7?.proxy).not.toContain('user:');
+        expect(mcp.context7?.proxy).toContain('proxy.example.com:8080');
+        // null 是显式直连，不是空串：三态必须保持可区分。
+        expect(mcp.grep?.proxy).toBe('direct');
+      },
+    );
   });
 
   it('action=ensureServe 是独立动作，不写配置文件', async () => {
@@ -1028,18 +1443,25 @@ describe('本地服务的状态与拉起动作', () => {
     // 只走失败分支。缺了这条，把早退段删掉（于是服务在跑时还白起一个子进程，
     // 那正是雪崩的一个来源）测试也照样绿。
     await withConfig({ engine: 'exa' }, async (handler, _file, house) => {
-      // 起一个真的回环服务当「已在跑」的服务：healthOnce 必须真的打通。
+      // 起一个真的回环服务当「已在跑」的服务：healthOnce 必须真的打通，
+      // 且 /identity 必须答出本 HOME 的指纹——判据是「文件 + 指纹 + 健康」，
+      // 只回 /healthz 的桩会被正确地认成外来服务（见下一条用例）。
+      const fingerprint = identityOf(os.homedir()).fingerprint;
       const health = http.createServer((req, res) => {
         if (req.url === '/healthz') {
           res.writeHead(200, { 'content-type': 'text/plain' });
           res.end('OK');
           return;
         }
+        if (req.url === '/identity') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ fingerprint, port: 0, pid: process.pid, version: 'test' }));
+          return;
+        }
         res.writeHead(404);
         res.end();
       });
-      await new Promise<void>((resolve) => health.listen(0, '127.0.0.1', resolve));
-      const port = (health.address() as { port: number }).port;
+      const port = await listenOnSafePort(health);
 
       // runtime.json 写到临时家目录：withConfig 已经把 HOME/USERPROFILE 指过去。
       const runtimeFile = path.join(process.env.HOME as string, '.searchfuse', 'runtime.json');
@@ -1076,6 +1498,60 @@ describe('本地服务的状态与拉起动作', () => {
       }
     });
   });
+
+  it('action=ensureServe 不认只回 /healthz 的外来服务', async () => {
+    // runtime.json 可能是残留文件，端口随后被另一个 HOME 的实例或任意 HTTP
+    // 程序接手。只探 /healthz 会把「拉起」谎报成成功并返回错误端口；判据必须
+    // 带 /identity 指纹，不匹配时真的去 spawn。
+    await withConfig({ engine: 'exa' }, async (handler) => {
+      const foreign = http.createServer((req, res) => {
+        if (req.url === '/healthz') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end('OK');
+          return;
+        }
+        if (req.url === '/identity') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          // 自称是另一个 HOME 的服务：指纹对不上。
+          res.end(JSON.stringify({ fingerprint: 'not-this-home', port: 0, pid: process.pid, version: 'x' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      const port = await listenOnSafePort(foreign);
+
+      const runtimeFile = path.join(process.env.HOME as string, '.searchfuse', 'runtime.json');
+      fs.mkdirSync(path.dirname(runtimeFile), { recursive: true });
+      fs.writeFileSync(runtimeFile, JSON.stringify({ port, token: 'test-token', pid: 1 }), 'utf-8');
+
+      // 假 CLI：被 spawn 就写标记并 exit 1，不留下常驻进程。
+      const marker = path.join(os.tmpdir(), `sf-spawned-foreign-${Date.now()}-${Math.random()}.txt`);
+      const fakeCli = path.join(os.tmpdir(), `sf-fake-cli3-${Date.now()}-${Math.random()}.cjs`);
+      fs.writeFileSync(
+        fakeCli,
+        `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'spawned');\nprocess.exit(1);\n`,
+        'utf-8',
+      );
+      const savedCli = process.env.SEARCHFUSE_SERVE_CLI;
+      process.env.SEARCHFUSE_SERVE_CLI = fakeCli;
+      try {
+        const { status, body } = await callRoute(handler, postOf({ action: 'ensureServe' }));
+        expect(status).toBe(200);
+        // 绝不能把外来服务的端口当成自己的报成功。
+        expect(body).not.toEqual(expect.objectContaining({ ok: true, port }));
+        // 早退若把外来服务认成自己的，就永远不会 spawn；给异步 spawn 留窗口再判。
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect(fs.existsSync(marker), '没有尝试 spawn：外来服务被认成了自己的').toBe(true);
+      } finally {
+        if (savedCli === undefined) delete process.env.SEARCHFUSE_SERVE_CLI;
+        else process.env.SEARCHFUSE_SERVE_CLI = savedCli;
+        fs.rmSync(fakeCli, { force: true });
+        fs.rmSync(marker, { force: true });
+        await new Promise<void>((resolve) => foreign.close(() => resolve()));
+      }
+    });
+  }, 30_000);
 });
 
 describe('dsh settings card route', () => {
@@ -1189,6 +1665,151 @@ describe('dsh settings card route', () => {
         expect(saved.engines.firecrawl).toEqual({ keylessFetch: false });
       },
     );
+  });
+
+  it('persists an explicit enable for a default-off engine with no file entry yet', async () => {
+    // 空配置下打开默认关闭的引擎：holders 为空，旧实现一个字段都不写，
+    // 保存成功而摘要仍是 enabled:false，开关立刻弹回。
+    await withConfig({}, async (handler, file) => {
+      const { status, body } = await callRoute(
+        handler,
+        postOf({ enabled: { 'antigravity-cli': true } }),
+      );
+      expect(status).toBe(200);
+      const engines = body.engines as Record<string, { enabled?: boolean }>;
+      expect(engines['antigravity-cli'].enabled).toBe(true);
+      const saved = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      expect(saved.engines['antigravity-cli']).toEqual({ enabled: true });
+    });
+  });
+
+  it('lets the card re-enable a legacy providers engine and persists the explicit override', async () => {
+    const legacy = { providers: { tavily: { apiKey: 'tvly-legacy-secret', enabled: false } } };
+    await withConfig(JSON.stringify(legacy), async (handler, file) => {
+      const before = await callRoute(handler, { method: 'GET', url: '/searchfuse/config' });
+      expect(before.status).toBe(200);
+      expect(
+        (before.body.engines as Record<string, { enabled?: boolean }>).tavily.enabled,
+      ).toBe(false);
+      const saved = await callRoute(handler, postOf({ enabled: { tavily: true } }));
+      expect(saved.status).toBe(200);
+      expect(
+        (saved.body.engines as Record<string, { enabled?: boolean }>).tavily.enabled,
+      ).toBe(true);
+      const after = await callRoute(handler, { method: 'GET', url: '/searchfuse/config' });
+      expect(
+        (after.body.engines as Record<string, { enabled?: boolean }>).tavily.enabled,
+      ).toBe(true);
+      const disk = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      expect(disk.providers).toEqual(legacy.providers);
+      expect(disk.engines.tavily.enabled).toBe(true);
+    });
+  });
+
+  it('re-enables a legacy providers entry and keeps the old section byte-for-byte', async () => {
+    const legacy = { providers: { tavily: { apiKey: 'tvly-legacy', enabled: true } } };
+    await withConfig(JSON.stringify(legacy), async (handler, file) => {
+      const saved = await callRoute(handler, postOf({ enabled: { tavily: false } }));
+      expect(saved.status).toBe(200);
+      expect(
+        (saved.body.engines as Record<string, { enabled?: boolean }>).tavily.enabled,
+      ).toBe(false);
+      const after = await callRoute(handler, { method: 'GET', url: '/searchfuse/config' });
+      expect(
+        (after.body.engines as Record<string, { enabled?: boolean }>).tavily.enabled,
+      ).toBe(false);
+      const disk = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      expect(disk.engines.tavily.enabled).toBe(false);
+      expect(disk.providers).toEqual(legacy.providers);
+    });
+  });
+
+  it('registers and reserves a tool named by a legacy providers entry', async () => {
+    vi.resetModules();
+    const reserved: string[][] = [];
+    vi.doMock('../dist/mcp-registry.js', () => ({
+      registerMcpServers: async (_ctx: unknown, options: { reservedNames?: string[] }) => {
+        reserved.push(options.reservedNames ?? []);
+        return { reports: [], disposeTools: () => {}, closeAll: async () => {} };
+      },
+    }));
+    try {
+      await withConfig(
+        {
+          providers: {
+            tavily: {
+              apiKey: 'tvly-legacy',
+              enabled: true,
+              expose: { tool: true },
+              toolName: 'kagi_search',
+            },
+          },
+          mcp: {
+            srv: { transport: 'streamable-http', url: 'http://127.0.0.1:1/mcp', proxy: null },
+          },
+        },
+        async (_handler, _file, stage) => {
+          expect(
+            await waitFor(() => stage.tools.has('kagi_search') && reserved.length === 1, 5_000),
+          ).toBe(true);
+          expect(stage.tools.get('kagi_search')?.name).toBe('kagi_search');
+          expect(reserved[0]).toContain('kagi_search');
+          stage.unload();
+        },
+        { mcp: true },
+      );
+    } finally {
+      vi.doUnmock('../dist/mcp-registry.js');
+      vi.resetModules();
+    }
+  }, 30_000);
+
+  it('reports a pinned default-off engine as enabled, matching what the router does', async () => {
+    // engineSettings() 在引擎被 chosenEngine 钉住时不补 enabled=false：
+    // 钉住一个引擎然后又拒绝运行它是自相矛盾。卡片判据必须同源，
+    // 否则路由真在用、卡片却显示关闭。
+    await withConfig({ engine: 'antigravity-cli' }, async (handler) => {
+      const { status, body } = await callRoute(handler, {
+        method: 'GET',
+        url: '/searchfuse/config',
+      });
+      expect(status).toBe(200);
+      const engines = body.engines as Record<string, { enabled?: boolean }>;
+      expect(engines['antigravity-cli'].enabled).toBe(true);
+    });
+  });
+
+  it('registers a pinned default-off engine tool without an explicit enabled flag', async () => {
+    // 与上一条同一判据的第二个出口：独立工具注册。钉住后不注册，
+    // 用户会看到「引擎开着」却没有它自己的工具。
+    await withConfig(
+      {
+        engine: 'antigravity-cli',
+        engines: { 'antigravity-cli': { expose: { tool: true } } },
+      },
+      async (_handler, _file, stage) => {
+        expect([...stage.tools.keys()]).toContain('antigravity-cli_search');
+      },
+    );
+  });
+
+  it('shows the aggregate mode the backend actually runs, for any casing or spacing', async () => {
+    // 卡片与 src/config.ts 的 aggregateMode() 必须同判据：'RRF' 或 ' rrf '
+    // 时后端按融合跑，卡片却显示退避模式，属判据漂移。
+    for (const mode of ['rrf', 'RRF', ' rrf ']) {
+      await withConfig({ aggregate: { mode } }, async (handler) => {
+        const { status, body } = await callRoute(handler, {
+          method: 'GET',
+          url: '/searchfuse/config',
+        });
+        expect(status).toBe(200);
+        expect(body.aggregateMode).toBe('rrf');
+        // 手写文件可以出现任意字符串，后端按聚合判据解释它，这里用同一函数对表。
+        expect(body.aggregateMode).toBe(
+          aggregateMode({ aggregate: { mode } } as unknown as ModsearchConfig),
+        );
+      });
+    }
   });
 
   it('leaves every setting the card does not own exactly as it was', async () => {
@@ -1329,6 +1950,59 @@ describe('dsh settings card route', () => {
     });
   });
 
+  it('refuses to write a masked endpoint back into the config', async () => {
+    // 卡片下发的 baseURL / MCP url 带着 ***@，客户端拿它当草稿初值。用户在
+    // 它上面编辑后保存，若不拦，字面 *** 会覆盖真实凭据，属静默数据损坏。
+    await withConfig(
+      { engine: '', engines: { tavily: { baseURL: 'https://user:secret@gw.example.com' } } },
+      async (handler, file) => {
+        const before = fs.readFileSync(file, 'utf-8');
+        for (const patch of [
+          { target: 'tavily', baseURL: 'https://***@gw.example.com' },
+          { mcpTarget: 'context7', mcpUrl: 'https://***@mcp.context7.com/mcp' },
+          {
+            target: 'tavily',
+            baseURL: 'https://gw.example.com/v1?api_key=[redacted]',
+          },
+          {
+            target: 'tavily',
+            proxy: 'http://proxy.example:7890?token=[redacted]',
+          },
+          {
+            mcpTarget: 'context7',
+            mcpUrl: 'https://mcp.context7.com/mcp?access_token=[redacted]',
+          },
+          {
+            mcpTarget: 'context7',
+            mcpProxy: 'http://proxy.example:7890?token=[redacted]',
+          },
+        ]) {
+          const { status, body } = await callRoute(handler, postOf(patch));
+          expect(status, JSON.stringify(patch)).toBe(400);
+          expect(String(body.error), JSON.stringify(patch)).toMatch(/masked|\[redacted\]|\*\*\*/);
+        }
+        expect(fs.readFileSync(file, 'utf-8')).toBe(before);
+      },
+    );
+  });
+
+  it('never echoes credentials from a rejected base URL or proxy', async () => {
+    // dsh/index.ts 不能 import src/，它的掩码是 src/util/redact.ts 的副本；
+    // 这条用例守两份语义不分叉，也守着错误文本不进终端历史与日志。
+    await withConfig({ engine: '', engines: {} }, async (handler, file) => {
+      const before = fs.readFileSync(file, 'utf-8');
+      for (const patch of [
+        { target: 'tavily', baseURL: 'ftp://user:hunter2-secret@host' },
+        { target: 'tavily', proxy: 'ftp://user:hunter2-secret@host' },
+      ]) {
+        const { status, body } = await callRoute(handler, postOf(patch));
+        expect(status, JSON.stringify(patch)).toBe(400);
+        expect(String(body.error), JSON.stringify(patch)).not.toContain('hunter2-secret');
+      }
+      expect(fs.readFileSync(file, 'utf-8')).toBe(before);
+    });
+  });
+
   it('refuses a key for an engine that has nowhere to put one', async () => {
     await withConfig({ engine: '', engines: {} }, async (handler, file) => {
       const before = fs.readFileSync(file, 'utf-8');
@@ -1349,41 +2023,46 @@ describe('dsh settings card route', () => {
     });
   });
 
-  // 这条曾经叫「without a plugin host/origin policy」，断言任意 Host/Origin 都放行。
-  // 那正好是本次修掉的漏洞：裸 webServer 不继承 dsh 的 Connection 鉴权，浏览器里
-  // 任意第三方页面都能用简单请求改 baseURL，把已存的密钥送到攻击者主机。
-  // 现在反向断言：非本机来源一律 403，且磁盘上的配置不会被改动。
-  it.each([
-    { host: 'dsh.example.com', origin: 'https://dsh.example.com' },
-    { host: '192.168.1.10:3080', origin: 'http://192.168.1.10:3080' },
-    { host: '127.0.0.1:3080', origin: 'https://dsh.example.com' },
-    { host: 'dsh.example.com' },
-    {
-      host: '127.0.0.1:3080',
-      origin: 'https://dsh.example.com',
-      'sec-fetch-site': 'cross-site',
-    },
-  ])('rejects non-loopback host or cross-site origin: %j', async (headers) => {
+  it('refuses to pin the card to an engine that can only fetch pages', async () => {
+    // native 已注册但只有 fetch 角色：钉住它之后搜索路由静默忽略，
+    // 用户却得到「已保存」而毫无反馈。
+    await withConfig({ engine: '' }, async (handler, file) => {
+      const before = fs.readFileSync(file, 'utf-8');
+      const { status, body } = await callRoute(handler, postOf({ engine: 'native' }));
+      expect(status).toBe(400);
+      expect(String(body.error)).toMatch(/fetch/);
+      expect(fs.readFileSync(file, 'utf-8')).toBe(before);
+    });
+  });
+
+  it('leaves Host/Origin policy to the host and accepts trusted-host requests at the handler', async () => {
+    // 插件路由显式 auth:'required'，Host/Origin/Fetch-Metadata 与鉴权交给宿主
+    // webserver + Connection 的 isTrustedApiRequest（支持 trustedHosts/远程绑定；
+    // 裸 webServer 无 authorize 监听时 required 默认 deny 503）。这里直接调
+    // handler，确认插件不再用“只比 hostname∈回环”的弱规则误拒可信主机。
     await withConfig(
       { engine: 'tavily', engines: { tavily: { apiKey: 'tvly-secret' } } },
       async (handler, file) => {
+        const before = fs.readFileSync(file, 'utf-8');
+        const trusted = { host: 'harness.internal', origin: 'https://harness.internal' };
         const read = await callRoute(handler, {
           method: 'GET',
           url: '/searchfuse/config',
-          headers,
+          headers: trusted,
         });
-        expect(read.status).toBe(403);
-
-        const write = await callRoute(handler, {
-          ...postOf({ engine: 'exa' }),
-          headers,
+        expect(read.status).toBe(200);
+        expect(read.body.engine).toBe('tavily');
+        // 应用层校验仍在：非 JSON content-type 仍被 415 拒绝，配置不变。
+        const bad = await callRoute(handler, {
+          method: 'POST',
+          url: '/searchfuse/config',
+          headers: { ...trusted, 'content-type': 'text/plain' },
+          [Symbol.asyncIterator]: async function* () {
+            yield Buffer.from(JSON.stringify({ engine: 'exa' }));
+          },
         });
-        expect(write.status).toBe(403);
-        // 关键：被拒之后磁盘上仍是原配置，攻击者没能改掉 baseURL。
-        expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
-          engine: 'tavily',
-          engines: { tavily: { apiKey: 'tvly-secret' } },
-        });
+        expect(bad.status).toBe(415);
+        expect(fs.readFileSync(file, 'utf-8')).toBe(before);
       },
     );
   });
@@ -1408,6 +2087,92 @@ describe('dsh settings card route', () => {
         });
       },
     );
+  });
+
+  it('shows a legacy config the way the runtime reads it, without rewriting the file', async () => {
+    // 卡片摘要与运行时对同一份旧配置必须给出同一解释：providers/provider
+    // 在运行时会被折叠成 engines/engine。卡片若直接读原文件，会显示
+    // 「自动、无密钥」，诱导老用户重复录入。
+    const savedKey = process.env.TAVILY_API_KEY;
+    delete process.env.TAVILY_API_KEY;
+    try {
+      const legacy = {
+        providers: { tavily: { apiKey: 'tvly-legacy' } },
+        provider: 'tavily',
+      };
+      await withConfig(legacy, async (handler, file) => {
+        const before = fs.readFileSync(file, 'utf-8');
+        const read = await callRoute(handler, { method: 'GET', url: '/searchfuse/config' });
+        expect(read.body.engine).toBe('tavily');
+        const engines = read.body.engines as Record<
+          string,
+          { hasKey: boolean; keySource: string | null }
+        >;
+        expect(engines.tavily.hasKey).toBe(true);
+        expect(engines.tavily.keySource).toBe('file');
+        // 读一次摘要不得改动文件。
+        expect(fs.readFileSync(file, 'utf-8')).toBe(before);
+
+        // 保存别的字段：迁移结果不得被写回，旧段原样保留。
+        await callRoute(handler, postOf({ engineOrder: [] }));
+        const written = JSON.parse(fs.readFileSync(file, 'utf-8')) as Record<string, any>;
+        expect(written.providers).toEqual(legacy.providers);
+        expect(written.provider).toBe('tavily');
+        expect(written.engines?.tavily).toBeUndefined();
+      });
+    } finally {
+      if (savedKey === undefined) delete process.env.TAVILY_API_KEY;
+      else process.env.TAVILY_API_KEY = savedKey;
+    }
+  });
+
+  it('reads a config left in the pre-rename directory, and still saves to the new one', async () => {
+    // 新路径还没有文件、旧目录里却有配置：卡片若只认新路径，会把用户已保存的
+    // 引擎与密钥显示成「什么都没有」。回退必须是只读的，保存写新路径。
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'modsearch-legacy-home-'));
+    created.push(home);
+    const legacy = path.join(home, '.modsearch', 'config.json');
+    const current = path.join(home, '.searchfuse', 'config.json');
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    const legacyContents = JSON.stringify({
+      engine: 'tavily',
+      engines: { tavily: { apiKey: 'tvly-legacy' } },
+    });
+    fs.writeFileSync(legacy, legacyContents);
+
+    const realHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    const savedKey = process.env.TAVILY_API_KEY;
+    delete process.env.TAVILY_API_KEY;
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    try {
+      const plugin = (await import('../dsh/index.js')) as {
+        apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+      };
+      const stage = house();
+      plugin.apply(stage.ctx as never, { mcp: false });
+      const route = stage.routes['exact:/searchfuse/config'];
+      const read = await callRoute(route, { method: 'GET', url: '/searchfuse/config' });
+      expect(read.status).toBe(200);
+      expect(read.body.engine).toBe('tavily');
+      expect(
+        (read.body.engines as Record<string, { hasKey: boolean }>).tavily.hasKey,
+      ).toBe(true);
+
+      const write = await callRoute(route, postOf({ engine: 'exa' }));
+      expect(write.status).toBe(200);
+      // 保存写新路径，旧文件一个字节都不动。
+      expect(JSON.parse(fs.readFileSync(current, 'utf-8')).engine).toBe('exa');
+      expect(fs.readFileSync(legacy, 'utf-8')).toBe(legacyContents);
+      stage.unload();
+    } finally {
+      if (realHome.HOME === undefined) delete process.env.HOME;
+      else process.env.HOME = realHome.HOME;
+      if (realHome.USERPROFILE === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = realHome.USERPROFILE;
+      if (savedKey === undefined) delete process.env.TAVILY_API_KEY;
+      else process.env.TAVILY_API_KEY = savedKey;
+    }
   });
 
   it('reports a broken config instead of treating it as empty', async () => {
@@ -1439,9 +2204,9 @@ describe('dsh settings card route', () => {
         apply: (ctx: unknown, config?: Record<string, unknown>) => void;
       };
       const stage = house();
-      plugin.apply(stage.ctx as never, {});
+      plugin.apply(stage.ctx as never, { mcp: false });
       const { status, body } = await callRoute(
-        stage.routes['modsearch-config'],
+        stage.routes['exact:/searchfuse/config'],
         postOf({ target: 'tavily', apiKey: 'tvly-x' }),
       );
       expect(status).toBe(400);
@@ -1489,7 +2254,13 @@ describe('dsh settings card route', () => {
             role: 'search',
             candidates: [
               { engine: 'firecrawl', ready: true, reason: 'keyless', keySource: null },
-              { engine: 'tavily', ready: false, reason: 'no API key', keySource: null },
+              {
+                engine: 'tavily',
+                ready: false,
+                reason: 'no API key',
+                fix: 'searchfuse config set tavily.apiKey <key>',
+                keySource: null,
+              },
             ],
           },
         ],
@@ -1505,7 +2276,13 @@ describe('dsh settings card route', () => {
         expect.objectContaining({ engine: 'firecrawl', ready: true }),
       );
       expect(readiness).toContainEqual(
-        expect.objectContaining({ engine: 'tavily', ready: false, keySource: null }),
+        expect.objectContaining({
+          engine: 'tavily',
+          ready: false,
+          keySource: null,
+          // 修法提示必须一路透传到卡片：只报原因，用户就只看到「坏了」。
+          fix: 'searchfuse config set tavily.apiKey <key>',
+        }),
       );
     });
 
@@ -1520,6 +2297,52 @@ describe('dsh settings card route', () => {
       expect(status).toBe(200);
       expect(body.readiness).toBe(null);
     });
+  });
+
+  it('takes firecrawl readiness from the search role when doctor lists fetch first', async () => {
+    const fetchRole = {
+      role: 'fetch',
+      candidates: [
+        {
+          engine: 'firecrawl',
+          ready: false,
+          reason: 'fetch reason',
+          fix: 'fetch-fix',
+          keySource: null,
+        },
+      ],
+    };
+    const searchRole = {
+      role: 'search',
+      candidates: [
+        { engine: 'firecrawl', ready: true, reason: 'search reason', keySource: 'file' },
+      ],
+    };
+    for (const roles of [[fetchRole, searchRole], [searchRole, fetchRole]]) {
+      fakeCli(`
+        if (process.argv[2] !== 'doctor' || process.argv[3] !== '--json') {
+          process.exit(9);
+        }
+        console.log(JSON.stringify({ roles: ${JSON.stringify(roles)} }));
+      `);
+      await withConfig({ engine: '' }, async (handler) => {
+        const { status, body } = await callRoute(handler, {
+          method: 'GET',
+          url: '/searchfuse/config?doctor=1',
+        });
+        expect(status).toBe(200);
+        const readiness = body.readiness as Array<Record<string, unknown>>;
+        const firecrawl = readiness.find((entry) => entry.engine === 'firecrawl');
+        expect(firecrawl).toMatchObject({
+          engine: 'firecrawl',
+          role: 'search',
+          ready: true,
+          reason: 'search reason',
+          keySource: 'file',
+        });
+        expect(firecrawl?.fix).not.toBe('fetch-fix');
+      });
+    }
   });
 
   it('forgets the cached doctor verdict once a save has rewritten the config', async () => {
@@ -1557,54 +2380,96 @@ describe('dsh settings card route', () => {
     });
   });
 
-  it('serves the settings namespace the card is keyed by', async () => {
-    await withConfig({ engine: '' }, async (_handler, _file, stage) => {
-      expect(stage.namespaces).toHaveLength(1);
-      expect(stage.namespaces[0].ns).toBe('modsearch');
-      const schema = stage.namespaces[0].schema;
-      expect(schema(undefined)).toEqual({});
-      expect(schema({ kept: 1 })).toEqual({ kept: 1 });
-      expect(schema.toJSON()).toEqual({
-        uid: 0,
-        refs: { 0: { type: 'object', meta: { default: {} }, dict: {} } },
-      });
-      expect(stage.injected).toContainEqual(['webServer']);
-      expect(stage.injected).toContainEqual(['settings']);
-    });
-  });
-
-  it('serves no namespace on dsh 0.1.7, which dropped the registry, and logs nothing', async () => {
-    // 0.1.7's settings service only projects volatile Config fields, and the
-    // card has been keyed by package name since 0.1.6-alpha.2. Calling the
-    // removed register put a TypeError in every harness log.
-    const plugin = (await import('../dsh/index.js')) as {
-      apply: (ctx: unknown, config?: Record<string, unknown>) => void;
-    };
-    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  it('drops a doctor verdict that arrives after the plugin was unloaded', async () => {
+    // 探测是 async 的：卸载不会取消在飞的那一次。它回来时若仍写回模块级
+    // 缓存，下一代实例会在一分钟 TTL 内复用上一代的结果，而那一代可能
+    // 已经换了配置甚至换了 web 服务。
+    const counterDir = fs.mkdtempSync(path.join(os.tmpdir(), 'modsearch-doctor-epoch-'));
+    const counter = path.join(counterDir, 'calls');
+    fakeCli(`
+      const fs = require('fs');
+      const counter = ${JSON.stringify(counter)};
+      const calls = (fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf-8')) : 0) + 1;
+      fs.writeFileSync(counter, String(calls));
+      setTimeout(() => {
+        console.log(JSON.stringify({
+          roles: [{
+            role: 'search',
+            candidates: [{ engine: 'tavily', ready: true, reason: 'probe ' + calls, keySource: null }],
+          }],
+        }));
+      }, 300);
+    `);
     try {
-      const stage = house({ settings: { describe: () => [], configure: () => () => {} } });
-      plugin.apply(stage.ctx as never, {});
-      expect(stage.injected).toContainEqual(['settings']);
-      expect(stage.routes['modsearch-config']).toBeDefined();
-      expect([...stage.tools.keys()]).toEqual([]);
-      expect(stage.providers).toHaveLength(1);
-      expect(errors).not.toHaveBeenCalled();
+      await withConfig({ engine: '' }, async (handler, _file, stage) => {
+        const plugin = (await import('../dsh/index.js')) as {
+          apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+        };
+        const probe = { method: 'GET', url: '/searchfuse/config?doctor=1' };
+        // 第一代：请求发出但不等待，探测在飞。
+        const first = callRoute(handler, probe);
+        // 等假 CLI 真的被拉起（计数文件出现），确保探测入口已经记下代次。
+        expect(await waitFor(() => fs.existsSync(counter), 2_000)).toBe(true);
+        // 卸载这一代：缓存清空、代次 +1。
+        stage.unload();
+        plugin.apply(stage.ctx as never, { mcp: false });
+        expect((await first).status).toBe(200);
+        // 第二代再问一次。未修时上一代的结果已写回缓存，这里直接命中 TTL，
+        // 假 CLI 不会被第二次拉起（计数停在 1）。
+        const second = await callRoute(stage.routes['exact:/searchfuse/config'], probe);
+        expect(second.status).toBe(200);
+        const calls = fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf-8')) : 0;
+        expect(calls, '卸载后才完成的探测被下一代复用了').toBe(2);
+        stage.unload();
+      });
     } finally {
-      errors.mockRestore();
+      fs.rmSync(counterDir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
+
+  it('kills the in-flight doctor probe when the plugin is unloaded', async () => {
+    // 代次号只丢弃结果，不终止子进程：未接 abort 时，卸载后的 doctor
+    // 子进程会活到自然结束（实测）。这里用「先记已启动、睡 3 秒再写完成
+    // 标记」的假 CLI 观测它到底有没有被杀掉。
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'modsearch-doctor-abort-'));
+    const started = path.join(dir, 'started');
+    const finished = path.join(dir, 'finished');
+    fakeCli(`
+      const fs = require('fs');
+      fs.writeFileSync(${JSON.stringify(started)}, '1');
+      setTimeout(() => {
+        fs.writeFileSync(${JSON.stringify(finished)}, '1');
+        console.log(JSON.stringify({ roles: [] }));
+      }, 3000);
+    `);
+    try {
+      await withConfig({ engine: '' }, async (handler, _file, stage) => {
+        const probe = { method: 'GET', url: '/searchfuse/config?doctor=1' };
+        // 探测在飞，不等它。
+        const first = callRoute(handler, probe);
+        // 等假 CLI 真的被拉起，确保探测已经拿到当前的取消器。
+        expect(await waitFor(() => fs.existsSync(started), 2_000)).toBe(true);
+        stage.unload();
+        expect((await first).status).toBe(200);
+        // 3.5 秒后再看：子进程若没被杀，它会在第 3 秒写出完成标记。
+        await new Promise((resolve) => setTimeout(resolve, 3_500));
+        expect(fs.existsSync(finished), '卸载后 doctor 子进程仍在跑').toBe(false);
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   it('keeps search on a host that serves no settings service', async () => {
-    // The settings service is optional: a profile may leave it out, and the
-    // scoped inject then never runs. Nothing else may hang on it.
+    // 0.3 线 SettingsForms 没有 register，插件也不再请求 settings：
+    // 一个不提供该服务的 profile 不能拦住加载。
     const plugin = (await import('../dsh/index.js')) as {
       apply: (ctx: unknown, config?: Record<string, unknown>) => void;
     };
-    const stage = house({ settings: null });
-    plugin.apply(stage.ctx as never, {});
-    expect(stage.injected).toContainEqual(['settings']);
-    expect(stage.namespaces).toEqual([]);
-    expect(stage.routes['modsearch-config']).toBeDefined();
+    const stage = house();
+    plugin.apply(stage.ctx as never, { mcp: false });
+    expect(stage.injected).not.toContainEqual(['settings']);
+    expect(stage.routes['exact:/searchfuse/config']).toBeDefined();
     expect([...stage.tools.keys()]).toEqual([]);
     expect(stage.providers).toHaveLength(1);
   });
@@ -1619,12 +2484,12 @@ describe('dsh settings card route', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const stage = house();
-      plugin.apply(stage.ctx as never, {});
-      expect(stage.routes['modsearch-config']).toBeDefined();
+      plugin.apply(stage.ctx as never, { mcp: false });
+      expect(stage.routes['exact:/searchfuse/config']).toBeDefined();
       stage.unload();
-      expect(stage.routes['modsearch-config']).toBeUndefined();
-      plugin.apply(stage.ctx as never, {});
-      expect(stage.routes['modsearch-config']).toBeDefined();
+      expect(stage.routes['exact:/searchfuse/config']).toBeUndefined();
+      plugin.apply(stage.ctx as never, { mcp: false });
+      expect(stage.routes['exact:/searchfuse/config']).toBeDefined();
       expect(errors).not.toHaveBeenCalled();
     } finally {
       errors.mockRestore();
@@ -1641,11 +2506,11 @@ describe('dsh settings card route', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const stage = house();
-      plugin.apply(stage.ctx as never, {});
+      plugin.apply(stage.ctx as never, { mcp: false });
       expect(stage.providers).toHaveLength(1);
       stage.unload();
       expect(stage.providers).toHaveLength(0);
-      plugin.apply(stage.ctx as never, {});
+      plugin.apply(stage.ctx as never, { mcp: false });
       expect(stage.providers).toHaveLength(1);
       expect(errors).not.toHaveBeenCalled();
     } finally {
@@ -1664,12 +2529,12 @@ describe('dsh settings card route', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const stage = house();
-      plugin.apply(stage.ctx as never, {});
+      plugin.apply(stage.ctx as never, { mcp: false });
       expect(stage.fetchProviders).toHaveLength(1);
       expect(stage.fetchProviders[0].id).toBe('searchfuse');
       stage.unload();
       expect(stage.fetchProviders).toHaveLength(0);
-      plugin.apply(stage.ctx as never, {});
+      plugin.apply(stage.ctx as never, { mcp: false });
       expect(stage.fetchProviders).toHaveLength(1);
       expect(errors).not.toHaveBeenCalled();
     } finally {
@@ -1682,10 +2547,207 @@ describe('dsh settings card route', () => {
     const plugin = (await import('../dsh/index.js')) as {
       apply: (ctx: unknown, config?: Record<string, unknown>) => void;
     };
-    plugin.apply(stage.ctx as never, { fetchProvider: false });
+    plugin.apply(stage.ctx as never, { mcp: false, fetchProvider: false });
     expect(stage.fetchProviders).toHaveLength(0);
     expect(stage.providers).toHaveLength(1);
   });
+
+  it('keeps the fetch provider available before its adapter finishes loading', async () => {
+    const plugin = (await import('../dsh/index.js')) as {
+      apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+    };
+    const stage = house();
+    plugin.apply(stage.ctx as never, { mcp: false });
+    expect(stage.fetchProviders).toHaveLength(1);
+    // 适配器是异步 import 的，apply 刚返回时它必然还没就位。旧实现此时回答
+    // false，而 patch 钉死了 fetchProvider：宿主对「已配置但不可用」直接报
+    // WEB_PROVIDER_CONFIGURED_UNAVAILABLE，不会退回 http。注册成功就必须
+    // 如实回答可用，真正的失败在 fetch 里说。
+    expect(stage.fetchProviders[0].available()).toBe(true);
+  });
+
+  it('reports the real reason when the fetch adapter cannot be loaded, and recovers after a rebuild', async () => {
+    vi.resetModules();
+    vi.doMock('../dist/web-fetch-provider.js', () => {
+      throw new Error('adapter exploded');
+    });
+    try {
+      const plugin = (await import('../dsh/index.js')) as {
+        apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+      };
+      const stage = house();
+      plugin.apply(stage.ctx as never, { mcp: false });
+      const provider = stage.fetchProviders[0] as unknown as {
+        fetch: (request: { url: string }, signal?: AbortSignal) => Promise<unknown>;
+      };
+      // 旧实现的固定文案「抓页适配器未能加载」不带原因；新实现把 import 的
+      // 真实错误拼进消息，用户与日志才知道该查哪里。
+      await expect(provider.fetch({ url: 'https://example.com' })).rejects.toThrow(
+        /adapter exploded/,
+      );
+
+      // 补跑构建之后：同一个 provider 实例的下一次 fetch 必须重新 import。
+      // 旧实现在失败后仍复用已兑现的 loading，第二次永远拿到第一次的错误。
+      vi.doMock('../dist/web-fetch-provider.js', () => ({
+        runFetchChain: async () => ({ output: {} }),
+        toWebFetchProvider: () => ({
+          id: 'searchfuse',
+          available: () => true,
+          fetch: async (request: { url: string }) => ({
+            url: request.url,
+            statusCode: 200,
+            body: { kind: 'text', content: 'recovered' },
+            truncated: false,
+          }),
+        }),
+      }));
+      // 清掉失败那次留下的模块缓存；**不要**重新 import dsh/index.js，
+      // 继续复用同一个 provider 实例，测的才是 loading 的重置。
+      vi.resetModules();
+      await expect(provider.fetch({ url: 'https://example.com' })).resolves.toMatchObject({
+        statusCode: 200,
+      });
+    } finally {
+      vi.doUnmock('../dist/web-fetch-provider.js');
+      vi.resetModules();
+    }
+  });
+
+  it('runs fetch once the adapter module has loaded', async () => {
+    vi.resetModules();
+    vi.doMock('../dist/web-fetch-provider.js', () => ({
+      runFetchChain: async () => ({ output: {} }),
+      toWebFetchProvider: () => ({
+        id: 'searchfuse',
+        available: () => true,
+        fetch: async (request: { url: string }) => ({
+          url: request.url,
+          statusCode: 200,
+          body: { kind: 'text', content: 'hi' },
+          truncated: false,
+        }),
+      }),
+    }));
+    try {
+      const plugin = (await import('../dsh/index.js')) as {
+        apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+      };
+      const stage = house();
+      plugin.apply(stage.ctx as never, { mcp: false });
+      const provider = stage.fetchProviders[0] as unknown as {
+        fetch: (request: { url: string }, signal?: AbortSignal) => Promise<unknown>;
+      };
+      await expect(provider.fetch({ url: 'https://example.com' })).resolves.toMatchObject({
+        url: 'https://example.com',
+        statusCode: 200,
+      });
+    } finally {
+      vi.doUnmock('../dist/web-fetch-provider.js');
+      vi.resetModules();
+    }
+  });
+
+  it('re-registers the web providers when the web service is rebuilt', async () => {
+    // 旧实现只在 apply 时读一次 ctx.get('web') 并注册：web 服务重建后，旧注册
+    // 随旧作用域撤销，而插件不会重跑，搜索与抓页一起静默消失。改成在
+    // ctx.inject(['web']) 的子作用域里注册后，服务重建会让回调在新作用域重跑。
+    const plugin = (await import('../dsh/index.js')) as {
+      apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+    };
+    const registered: string[] = [];
+    const disposed: string[] = [];
+    const webInjects: Array<(scope: unknown) => void> = [];
+    const ctx = {
+      tools: { register: () => () => {} },
+      inject: (deps: string[], run: (scope: unknown) => void) => {
+        if (deps.includes('web')) webInjects.push(run);
+      },
+      effect: (execute: () => () => void) => execute(),
+    };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      plugin.apply(ctx as never, { mcp: false });
+      // 搜索与抓页各注册一次，各有一个随 web 服务重建的回调。
+      expect(webInjects).toHaveLength(2);
+      const makeScope = (generation: number, sink: Array<() => void>) => ({
+        web: {
+          registerSearchProvider: (provider: { id: string }) => {
+            registered.push(`search:${provider.id}:${generation}`);
+            return () => disposed.push(`search:${provider.id}:${generation}`);
+          },
+          registerFetchProvider: (provider: { id: string }) => {
+            registered.push(`fetch:${provider.id}:${generation}`);
+            return () => disposed.push(`fetch:${provider.id}:${generation}`);
+          },
+        },
+        effect: (execute: () => () => void) => {
+          const dispose = execute();
+          sink.push(dispose);
+          return dispose;
+        },
+      });
+      const first: Array<() => void> = [];
+      for (const run of webInjects) run(makeScope(1, first));
+      expect(registered).toEqual(['search:modsearch:1', 'fetch:searchfuse:1']);
+      // web 服务重建：旧作用域被销毁，它持有的 effect disposer 全部执行。
+      for (const dispose of first.splice(0).reverse()) dispose();
+      expect(disposed).toEqual(['fetch:searchfuse:1', 'search:modsearch:1']);
+      const second: Array<() => void> = [];
+      for (const run of webInjects) run(makeScope(2, second));
+      expect(registered).toEqual([
+        'search:modsearch:1',
+        'fetch:searchfuse:1',
+        'search:modsearch:2',
+        'fetch:searchfuse:2',
+      ]);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('disposes the inject child fiber when hosts.dsh.enabled goes off, so a web rebuild registers once', async () => {
+    // ctx.inject 每次都新建子 fiber；只执行 provider 的 effect disposer 不撤销
+    // 子 fiber，反复关开开关会累积一串旧回调，web 重建时它们对同一 id 重复注册。
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await withConfig(
+        { engine: '', hosts: { dsh: { enabled: true } } },
+        async (_handler, file, stage) => {
+          const liveWeb = () =>
+            stage.injectFibers.filter((fiber) => fiber.live && fiber.deps.includes('web'));
+          expect(liveWeb()).toHaveLength(2);
+          // 关→开两轮：每轮都由监视器触发 syncHostProviders。
+          for (const enabled of [false, true, false, true]) {
+            fs.writeFileSync(file, JSON.stringify({ engine: '', hosts: { dsh: { enabled } } }));
+            await vi.advanceTimersByTimeAsync(6_000);
+          }
+          // 两轮之后只剩最新一代的两个子 fiber 还活着。
+          expect(liveWeb()).toHaveLength(2);
+          // 模拟 web 重建：宿主只会在仍存活的作用域上重跑回调。未修时 6 个
+          // 回调全部存活，第二个就撞上同 id 重复注册。
+          const seen = new Set<string>();
+          const register = (kind: string) => (provider: { id: string }) => {
+            const key = `${kind}:${provider.id}`;
+            if (seen.has(key)) throw new Error(`duplicate ${key}`);
+            seen.add(key);
+            return () => {};
+          };
+          const scope = {
+            web: {
+              registerSearchProvider: register('search'),
+              registerFetchProvider: register('fetch'),
+            },
+            effect: (execute: () => () => void) => execute(),
+          };
+          for (const fiber of liveWeb()) fiber.run(scope);
+          expect([...seen].sort()).toEqual(['fetch:searchfuse', 'search:modsearch']);
+          stage.unload();
+        },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 20_000);
 
   it('skips both providers but keeps the route and tools when hosts.dsh.enabled is false', async () => {
     // 三宿主 spec §6.1：hosts.dsh.enabled=false 只关 provider，不早退整个 apply。
@@ -1693,7 +2755,6 @@ describe('dsh settings card route', () => {
       expect(handler).toBeDefined();
       expect(stage.providers).toHaveLength(0);
       expect(stage.fetchProviders).toHaveLength(0);
-      expect(stage.namespaces.some((row) => row.ns === 'modsearch')).toBe(true);
     });
   });
 
@@ -1705,7 +2766,6 @@ describe('dsh settings card route', () => {
         // No route means dsh answers 404, which is how the browser half knows
         // to stand down instead of rendering a broken card.
         expect(handler).toBeUndefined();
-        expect(stage.namespaces).toEqual([]);
       },
       { settingsCard: false },
     );
@@ -1713,6 +2773,60 @@ describe('dsh settings card route', () => {
 });
 
 describe('engine tool hot reload', () => {
+  it('agrees with exposeOf on string booleans for expose.tool', async () => {
+    // 同一份配置三处两种解释是这批插件的复发缺陷：卡片（client.ts）与
+    // src/config.ts 的 exposeOf 都做字符串布尔归一，注册侧却曾只认严格
+    // true。手写 "tool": "true" 时卡片显示已开、实际不建工具、重载签名
+    // 也认为没变。这个矩阵把两侧的判定钉在一起：任一处改回 `!== true`
+    // 都会红。
+    for (const value of [true, 'true', false, 'false'] as const) {
+      const expected = exposeOf({ expose: { tool: value } } as Parameters<typeof exposeOf>[0]).tool;
+      await withConfig(
+        { engine: 'exa', engines: { exa: { expose: { tool: value } } } },
+        async (_handler, _file, stage) => {
+          expect(
+            [...stage.tools.keys()],
+            `expose.tool=${JSON.stringify(value)}`,
+          ).toEqual(expected ? ['exa_search'] : []);
+        },
+      );
+    }
+  });
+
+  it('removes the tool when expose.tool flips from a string boolean to false', async () => {
+    // 签名与注册必须同一判据：签名只认严格 true 时，"true" -> false 这一步
+    // 签名不变（false -> false），重载被跳过，工具永远留着。
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await withConfig(
+        { engine: 'exa', engines: { exa: { expose: { tool: 'true' } } } },
+        async (_handler, file, stage) => {
+          expect([...stage.tools.keys()]).toEqual(['exa_search']);
+          fs.writeFileSync(
+            file,
+            JSON.stringify({ engine: 'exa', engines: { exa: { expose: { tool: false } } } }),
+          );
+          await vi.advanceTimersByTimeAsync(6_000);
+          expect([...stage.tools.keys()]).toEqual([]);
+        },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('declares engine tools independent of the execution host', async () => {
+    // 省略 host 等于只允许本地宿主：远程调用在策略判定之前就报
+    // HOST_UNSUPPORTED。独立引擎工具不接受目标机器，因此在任何宿主选择下
+    // 都应可运行（官方 web_search / web_fetch 同样声明 independent）。
+    await withConfig(
+      { engine: 'tavily', engines: { tavily: { expose: { tool: true } } } },
+      async (_handler, _file, stage) => {
+        expect(stage.tools.get('tavily_search')?.host).toBe('independent');
+      },
+    );
+  });
+
   it('replaces the engine tools when the config file names a different engine', async () => {
     // Web users have no terminal, so `expose.tool` is switched from the card.
     // Without this, flipping it took a restart to show up.
@@ -1734,6 +2848,51 @@ describe('engine tool hot reload', () => {
           // 通过。产品已把 size 并入判据，这里就按真实写入验证。
           await vi.advanceTimersByTimeAsync(6_000);
 
+          expect([...stage.tools.keys()].sort()).toEqual(['exa_search']);
+        },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries the engine tools after a registration failure instead of early-exiting', async () => {
+    // lastSignature 曾在注册循环之前就写死：任一 register 抛错后，下一轮
+    // 同签名直接早退，剩余引擎的工具永久消失。
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await withConfig(
+        { engine: 'tavily', engines: { tavily: { expose: { tool: true } } } },
+        async (_handler, file, stage) => {
+          expect([...stage.tools.keys()].sort()).toEqual(['tavily_search']);
+
+          const originalRegister = stage.ctx.tools.register;
+          let failNext = true;
+          stage.ctx.tools.register = ((definition: RegisteredTool) => {
+            if (failNext) {
+              failNext = false;
+              throw new Error('host refused the tool');
+            }
+            return originalRegister(definition);
+          }) as typeof stage.ctx.tools.register;
+
+          // 换成 exa：这一轮先撤掉旧工具，注册 exa_search 时抛错。
+          fs.writeFileSync(
+            file,
+            JSON.stringify({ engine: 'exa', engines: { exa: { expose: { tool: true } } } }),
+          );
+          await vi.advanceTimersByTimeAsync(6_000);
+          expect([...stage.tools.keys()]).toEqual([]);
+
+          // 同签名（apiKey 不进签名）、不同体积：必须重新尝试并成功注册。
+          fs.writeFileSync(
+            file,
+            JSON.stringify({
+              engine: 'exa',
+              engines: { exa: { expose: { tool: true }, apiKey: 'k' } },
+            }),
+          );
+          await vi.advanceTimersByTimeAsync(6_000);
           expect([...stage.tools.keys()].sort()).toEqual(['exa_search']);
         },
       );
@@ -1840,6 +2999,315 @@ describe('engine tool hot reload', () => {
       vi.useRealTimers();
     }
   });
+
+  it('skips an engine tool name the host already registered instead of failing apply', async () => {
+    // 真宿主的 tools.register 对重名会抛，而 apply 对初始 reload 没有
+    // try/catch：一个重名就让整个插件加载失败，连搜索 provider 一起消失。
+    // MCP 路径对同一风险早有预检，引擎工具路径也必须有一份同判据的。
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'modsearch-home-'));
+    created.push(home);
+    const file = path.join(home, '.searchfuse', 'config.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        engines: { tavily: { expose: { tool: true } }, exa: { expose: { tool: true } } },
+      }),
+    );
+    const realHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const plugin = (await import('../dsh/index.js')) as {
+        apply: (ctx: unknown, config?: Record<string, unknown>) => void;
+      };
+      const tools = new Map<string, RegisteredTool>();
+      // 宿主里已经有同名工具（别的插件先注册了）。
+      tools.set('tavily_search', { name: 'tavily_search' } as RegisteredTool);
+      const ctx = {
+        tools: {
+          get: (name: string) => tools.get(name),
+          register: (definition: RegisteredTool) => {
+            // 复现真宿主的语义：重名直接抛。
+            if (tools.has(definition.name)) {
+              throw new Error(`tool "${definition.name}" is already registered`);
+            }
+            tools.set(definition.name, definition);
+            return () => tools.delete(definition.name);
+          },
+        },
+        effect: (execute: () => () => void) => execute(),
+      };
+      expect(() =>
+        plugin.apply(ctx, {
+          searchProvider: false,
+          fetchProvider: false,
+          mcp: false,
+          settingsCard: false,
+        }),
+      ).not.toThrow();
+      await flushAsyncReload();
+      // 被占的那个跳过，其余照常注册。
+      expect([...tools.keys()].sort()).toEqual(['exa_search', 'tavily_search']);
+      expect(errors.mock.calls.map((call) => String(call[0])).join('\n')).toContain(
+        'is already registered by the host',
+      );
+    } finally {
+      if (realHome.HOME === undefined) delete process.env.HOME;
+      else process.env.HOME = realHome.HOME;
+      if (realHome.USERPROFILE === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = realHome.USERPROFILE;
+      errors.mockRestore();
+    }
+  });
+});
+
+describe('mcp tool hot reload', () => {
+  it('reserves a string-boolean expose.tool name so an MCP server cannot take it', async () => {
+    // engineToolNames 是曝光矩阵的第三个判据：它决定 MCP 注册时要保留哪些
+    // 名字。只认严格 true 时，手写 "tool": "true" 的引擎工具名没被保留，
+    // MCP 服务器可以抢注同一个名字。
+    vi.resetModules();
+    const reserved: string[][] = [];
+    vi.doMock('../dist/mcp-registry.js', () => ({
+      registerMcpServers: async (_ctx: unknown, options: { reservedNames?: string[] }) => {
+        reserved.push(options.reservedNames ?? []);
+        return { reports: [], disposeTools: () => {}, closeAll: async () => {} };
+      },
+    }));
+    try {
+      await withConfig(
+        {
+          engine: 'exa',
+          engines: { exa: { expose: { tool: 'true' }, toolName: 'exa_custom' } },
+          mcp: { srv: { transport: 'streamable-http', url: 'http://127.0.0.1:1/mcp', proxy: null } },
+        },
+        async (_handler, _file, stage) => {
+          expect(await waitFor(() => reserved.length === 1, 5_000)).toBe(true);
+          expect(reserved[0]).toContain('exa_custom');
+          stage.unload();
+        },
+        { mcp: true },
+      );
+    } finally {
+      vi.doUnmock('../dist/mcp-registry.js');
+      vi.resetModules();
+    }
+  }, 30_000);
+
+  it('clears the failed-connect retry timer once a later reload succeeds', async () => {
+    // 失败重试定时器只在自身触发和卸载时清理。一次成功的配置重载若不清它，
+    // 30 秒后回调仍会 force 重连，把已经健康的会话全量 disposeTools + closeAll。
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.resetModules();
+    const attempts: number[] = [];
+    vi.doMock('../dist/mcp-registry.js', () => ({
+      registerMcpServers: async () => {
+        attempts.push(attempts.length + 1);
+        return {
+          // 第一次握手失败 → 排下 30 秒重试；之后成功。
+          reports:
+            attempts.length === 1
+              ? [{ serverKey: 'flaky', error: 'handshake failed' }]
+              : [{ serverKey: 'flaky' }],
+          disposeTools: () => {},
+          closeAll: async () => {},
+        };
+      },
+    }));
+    try {
+      await withConfig(
+        {
+          mcp: {
+            flaky: { transport: 'streamable-http', url: 'http://127.0.0.1:1/mcp', proxy: null },
+          },
+        },
+        async (_handler, file, stage) => {
+          expect(await waitFor(() => attempts.length === 1, 5_000)).toBe(true);
+          // 改配置让签名变化，触发一次成功的注册。
+          fs.writeFileSync(
+            file,
+            JSON.stringify({
+              mcp: {
+                flaky: { transport: 'streamable-http', url: 'http://127.0.0.1:2/mcp', proxy: null },
+              },
+            }),
+          );
+          await vi.advanceTimersByTimeAsync(6_000);
+          expect(await waitFor(() => attempts.length === 2, 5_000)).toBe(true);
+          // 再推进 31 秒：未修时排队的重试会触发第三次注册。
+          await vi.advanceTimersByTimeAsync(31_000);
+          await waitFor(() => attempts.length > 2, 1_000);
+          expect(attempts).toHaveLength(2);
+          stage.unload();
+        },
+        { mcp: true },
+      );
+    } finally {
+      vi.doUnmock('../dist/mcp-registry.js');
+      vi.resetModules();
+      vi.useRealTimers();
+    }
+  }, 30_000);
+
+  it('rebuilds the session when only the headers change', async () => {
+    // 改凭据（headers）不改变「哪些工具存在」，早先因此不触发重建：旧会话
+    // 继续用旧凭据，故障只表现为 401。这里断言旧连接先被释放、新连接拿到
+    // 新 headers。
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.resetModules();
+    const rounds: Array<Record<string, { headers?: Record<string, string> }>> = [];
+    const disposed: number[] = [];
+    const closed: number[] = [];
+    vi.doMock('../dist/mcp-registry.js', () => ({
+      registerMcpServers: async (
+        _ctx: unknown,
+        options: { servers: Record<string, { headers?: Record<string, string> }> },
+      ) => {
+        rounds.push(options.servers);
+        const round = rounds.length;
+        return {
+          reports: [],
+          disposeTools: () => disposed.push(round),
+          closeAll: async () => {
+            closed.push(round);
+          },
+        };
+      },
+    }));
+    try {
+      const base = { transport: 'streamable-http', url: 'http://127.0.0.1:1/mcp', proxy: null };
+      await withConfig(
+        { mcp: { srv: { ...base, headers: { Authorization: 'Bearer old' } } } },
+        async (_handler, file, stage) => {
+          expect(await waitFor(() => rounds.length === 1, 5_000)).toBe(true);
+          fs.writeFileSync(
+            file,
+            JSON.stringify({ mcp: { srv: { ...base, headers: { Authorization: 'Bearer new' } } } }),
+          );
+          await vi.advanceTimersByTimeAsync(6_000);
+          expect(await waitFor(() => rounds.length === 2, 5_000)).toBe(true);
+          // 旧的一代先走：先释放工具与会话，再注册新的。
+          expect(disposed).toEqual([1]);
+          expect(closed).toEqual([1]);
+          expect(rounds[1]?.srv?.headers).toEqual({ Authorization: 'Bearer new' });
+          stage.unload();
+        },
+        { mcp: true },
+      );
+    } finally {
+      vi.doUnmock('../dist/mcp-registry.js');
+      vi.resetModules();
+      vi.useRealTimers();
+    }
+  }, 30_000);
+
+  it('re-registers with the new config when it changes during a handshake', async () => {    // 握手窗口最长数十秒。监视器在 onChange 之前就更新了指纹，同一次保存
+    // 不会再触发；注册侧若没有脏标记，这次变更就被静默丢弃，工具停在旧
+    // 配置上。这里让第一次 initialize 故意拖延，在它完成之前改写配置。
+    const server = await startDelayedMcpServer({ delayMs: 8_000, advertised: ['alpha'] });
+    try {
+      await withConfig(
+        {
+          mcp: {
+            // 默认集合会连真实端点：这里显式关掉，只留本地服务。
+            context7: { enabled: false },
+            grep: { enabled: false },
+            old: { transport: 'streamable-http', url: server.url, proxy: null },
+          },
+        },
+        async (_handler, file, stage) => {
+          fs.writeFileSync(
+            file,
+            JSON.stringify({
+              mcp: {
+                context7: { enabled: false },
+                grep: { enabled: false },
+                fresh: { transport: 'streamable-http', url: server.url, proxy: null },
+              },
+            }),
+          );
+          // 监视器 5 秒轮询一次；握手 8 秒后完成。窗口足够宽。
+          const settled = await waitFor(() => stage.tools.has('mcp__fresh__alpha'), 20_000);
+          expect(settled, '握手期间的配置变更被丢弃了：工具仍停在旧配置').toBe(true);
+          expect([...stage.tools.keys()]).toEqual(['mcp__fresh__alpha']);
+          stage.unload();
+        },
+        // 这条用例本身就是在测 MCP 注册。
+        { mcp: true },
+      );
+    } finally {
+      await server.close();
+    }
+  }, 40_000);
+});
+
+describe('mcp defaults', () => {
+  it('registers a default server the file only switched on, against the default endpoint', async () => {
+    // 文件里只写 {context7:{enabled:true}} 时，registry 必须拿到默认端点：
+    // settle 早先直接读 config.mcp，url 是 undefined，握手在 new URL() 处就炸，
+    // 卡片却把 context7 显示成「默认注册」。这里用一个假网络把真实
+    // registry/protocol 跑起来，断言实际请求打的正是默认端点。
+    const savedProxy = {
+      http_proxy: process.env.http_proxy,
+      HTTP_PROXY: process.env.HTTP_PROXY,
+      https_proxy: process.env.https_proxy,
+      HTTPS_PROXY: process.env.HTTPS_PROXY,
+      no_proxy: process.env.no_proxy,
+      NO_PROXY: process.env.NO_PROXY,
+    };
+    for (const key of Object.keys(savedProxy)) delete process.env[key];
+    const seen: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown, init?: { method?: string; body?: string }) => {
+        seen.push(String(input));
+        if (init?.method === 'DELETE') return new Response('', { status: 405 });
+        const message = init?.body
+          ? (JSON.parse(init.body) as { id?: unknown; method?: string })
+          : {};
+        const reply = (result: unknown) =>
+          new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        if (message.method === 'initialize') {
+          return reply({
+            protocolVersion: '2025-06-18',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'stub', version: '1' },
+          });
+        }
+        if (message.method === 'notifications/initialized') {
+          return new Response('', { status: 202 });
+        }
+        if (message.method === 'tools/list') {
+          return reply({ tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] });
+        }
+        return new Response('{}', { status: 400 });
+      }),
+    );
+    try {
+      await withConfig(
+        { mcp: { context7: { enabled: true }, grep: { enabled: false } } },
+        async (_handler, _file, stage) => {
+          const settled = await waitFor(() => stage.tools.has('mcp__context7__lookup'), 10_000);
+          expect(settled, '默认项只写了 enabled，registry 却没拿到默认可用的端点').toBe(true);
+          expect(seen.length).toBeGreaterThan(0);
+          expect(seen.every((url) => url === 'https://mcp.context7.com/mcp')).toBe(true);
+          stage.unload();
+        },
+        { mcp: true },
+      );
+    } finally {
+      vi.unstubAllGlobals();
+      for (const [key, value] of Object.entries(savedProxy)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }, 20_000);
 });
 
 describe('dsh plugin config switches', () => {
@@ -1871,7 +3339,7 @@ describe('dsh plugin config switches', () => {
     const fiber = root.plugin({
       name: 'searchfuse-under-test',
       inject: plugin.inject,
-      apply: (ctx: unknown) => plugin.apply(ctx, {}),
+      apply: (ctx: unknown) => plugin.apply(ctx, { mcp: false }),
     });
     await new Promise((resolve) => setTimeout(resolve, 60));
     try {
@@ -1902,7 +3370,7 @@ describe('dsh plugin config switches', () => {
       inject: plugin.inject,
       apply: (ctx: unknown) => {
         applied += 1;
-        plugin.apply(ctx, {});
+        plugin.apply(ctx, { mcp: false });
       },
     });
     await new Promise((resolve) => setTimeout(resolve, 60));

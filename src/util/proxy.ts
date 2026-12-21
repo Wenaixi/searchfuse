@@ -31,6 +31,38 @@ function urlPort(url: URL): number {
   return url.protocol === 'https:' ? 443 : 80;
 }
 
+/** `URL.hostname` 对 IPv6 带方括号，no_proxy 条目两种写法都有；比较前统一去掉。 */
+function stripIpv6Brackets(host: string): string {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+}
+
+/**
+ * 拆一条 no_proxy 条目：主机（已去方括号、小写）与可选端口。
+ *
+ * 三种形态，顺序不能反：
+ * - 方括号 IPv6：`[::1]`、`[::1]:3000`；
+ * - 无方括号、含多个冒号：整体是 IPv6 主机（`::1`、`2001:db8::1`），不拆端口。
+ *   按 host:port 拆会把 `::1` 拆成主机 ':' 加端口 1，条目于是永不命中；
+ * - 其余（主机名、IPv4、`host:port`）：按最后一个冒号拆。
+ */
+function parseNoProxyEntry(part: string): { host: string; port?: number } {
+  const bracketed = part.match(/^\[([^\]]+)\](?::(\d+))?$/);
+  if (bracketed) {
+    const host = bracketed[1]!.toLowerCase();
+    return bracketed[2] === undefined
+      ? { host }
+      : { host, port: Number.parseInt(bracketed[2], 10) };
+  }
+  if ((part.match(/:/g) ?? []).length > 1) {
+    return { host: part.toLowerCase() };
+  }
+  const parsed = part.match(/^(.+):(\d+)$/);
+  if (parsed) {
+    return { host: parsed[1]!.toLowerCase(), port: Number.parseInt(parsed[2]!, 10) };
+  }
+  return { host: part.toLowerCase() };
+}
+
 function isExcludedByNoProxy(url: URL, env: NodeJS.ProcessEnv): boolean {
   const raw = env.no_proxy ?? env.NO_PROXY;
   if (raw === undefined) {
@@ -44,7 +76,7 @@ function isExcludedByNoProxy(url: URL, env: NodeJS.ProcessEnv): boolean {
     return true;
   }
 
-  const hostname = url.hostname.toLowerCase();
+  const hostname = stripIpv6Brackets(url.hostname).toLowerCase();
   const port = urlPort(url);
 
   for (const part of trimmed.split(/[,\s]/)) {
@@ -54,10 +86,8 @@ function isExcludedByNoProxy(url: URL, env: NodeJS.ProcessEnv): boolean {
     if (part === '*') {
       return true;
     }
-    const parsed = part.match(/^(.+):(\d+)$/);
-    const hostRaw = parsed ? parsed[1] : part;
-    const entryHost = hostRaw.replace(/^\*?\./, '').toLowerCase();
-    const entryPort = parsed ? Number.parseInt(parsed[2], 10) : undefined;
+    const { host: entryHostRaw, port: entryPort } = parseNoProxyEntry(part);
+    const entryHost = entryHostRaw.replace(/^\*?\./, '');
     if (entryPort !== undefined && entryPort !== port) {
       continue;
     }

@@ -111,4 +111,21 @@ describe('resolveProxyForUrl', () => {
     expect(resolveProxyForUrl(httpUrl, env)).toBeNull();
     expect(resolveProxyForUrl(new URL('http://other.com/'), env)).toBe(proxy);
   });
+
+  it('matches IPv6 literals in no_proxy, bare or bracketed, with or without a port', () => {
+    // URL.hostname 对 IPv6 是 '[::1]'，而用户在 no_proxy 里常写裸 '::1'。
+    // 旧拆分把 '::1' 当成主机 ':' 加端口 1，条目于是永不命中。
+    const bare = { http_proxy: proxy, no_proxy: 'localhost,127.0.0.1,::1' };
+    expect(resolveProxyForUrl(new URL('http://[::1]:3000/'), bare)).toBeNull();
+    expect(resolveProxyForUrl(new URL('http://[::1]/'), bare)).toBeNull();
+    const bracketed = { http_proxy: proxy, no_proxy: '[::1]' };
+    expect(resolveProxyForUrl(new URL('http://[::1]:3000/'), bracketed)).toBeNull();
+    const withPort = { http_proxy: proxy, no_proxy: '[::1]:3000' };
+    expect(resolveProxyForUrl(new URL('http://[::1]:3000/'), withPort)).toBeNull();
+    // 端口不符时不命中，别的地址也不被 IPv6 条目误伤。
+    expect(
+      resolveProxyForUrl(new URL('http://[::1]:3000/'), { http_proxy: proxy, no_proxy: '[::1]:3001' }),
+    ).toBe(proxy);
+    expect(resolveProxyForUrl(httpUrl, bare)).toBe(proxy);
+  });
 });

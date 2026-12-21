@@ -27,6 +27,29 @@ const statePath = () => path.join(tempDir('modsearch-state-'), 'state.json');
 const at = (iso: string) => new Date(iso);
 
 describe('cooldown state file', () => {
+  it('leaves no temp file behind when the atomic rename fails', () => {
+    // 目标位置是目录：rename 一个文件到它上面必然失败（Windows 上是 EPERM）。
+    // 没有清理时，每次失败写盘都会在状态目录里残留一个 .state.*.tmp。
+    const dir = tempDir('modsearch-state-');
+    const statePath = path.join(dir, 'state.json');
+    fs.mkdirSync(statePath);
+    const reported: unknown[] = [];
+    const entry = recordQuotaCooldown(
+      emptyCooldownState(),
+      'exa',
+      new Error('402 Payment Required: quota exhausted'),
+      at('2026-01-01T00:00:00Z'),
+      statePath,
+      (error) => reported.push(error),
+    );
+    // 写盘失败不该打断搜索：内存里的冷却仍在，错误经回调上报。
+    expect(entry?.reason).toContain('quota');
+    expect(reported).toHaveLength(1);
+    expect(
+      fs.readdirSync(dir).filter((name) => name.startsWith('.state.') && name.endsWith('.tmp')),
+    ).toEqual([]);
+  });
+
   it('reads a missing file as empty state, never throwing', () => {
     expect(loadCooldownState(statePath())).toEqual(emptyCooldownState());
   });
@@ -174,6 +197,16 @@ describe('classifyQuota', () => {
 
   it.each([432, 433])('holds a Tavily monthly-cap %i for 24 hours, not 45 minutes', (status) => {
     const until = classifyQuota(new Error(`tavily is out of monthly quota (HTTP ${status}).`), now);
+    expect((until as Date).getTime() - now.getTime()).toBe(MONTHLY_COOLDOWN_MS);
+  });
+
+  it('does not read a bare 432 inside a timeout message as a monthly cap', () => {
+    // 432 ms 是超时耗时，不是 Tavily 的状态码：这是瞬时故障，不该冷却。
+    expect(classifyQuota(new Error('engine timed out after 432 ms.'), now)).toBeNull();
+  });
+
+  it('still reads a status-context 432 as a monthly cap', () => {
+    const until = classifyQuota(new Error('tavily returned 432'), now);
     expect((until as Date).getTime() - now.getTime()).toBe(MONTHLY_COOLDOWN_MS);
   });
 

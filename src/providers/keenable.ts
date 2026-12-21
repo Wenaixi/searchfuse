@@ -8,9 +8,14 @@ import { asArray } from '../util/asArray.ts';
 import { safeHostname } from '../util/host.ts';
 import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { redactSecrets } from '../util/redact.ts';
+import { parseJsonOrThrow } from '../util/parseJson.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
-import { assertCloudTarget } from './cloud-fetch-guard.ts';
+import {
+  assertCloudResolvedTarget,
+  assertCloudTarget,
+  CLOUD_TARGET_POLICY,
+} from './cloud-fetch-guard.ts';
 import { resolveEndpoint } from './endpoint.ts';
 import type {
   EngineFetchOptions,
@@ -25,7 +30,7 @@ const DEFAULT_MAX_RESULTS = 10;
 const MAX_RESULTS_CEILING = 50;
 const KEENABLE_DEFAULT_BASE = 'https://api.keenable.ai';
 /** 免密钥调用必填：Keenable 用它归属匿名流量。 */
-const APP_TITLE = 'modsearch';
+const APP_TITLE = 'searchfuse';
 
 interface KeenableResult {
   title?: string;
@@ -106,7 +111,12 @@ export async function executeKeenableSearch(options: EngineRequest): Promise<Eng
     throw new Error(message);
   }
 
-  const data = JSON.parse(text) as KeenableResponse;
+  // 200 却不是 JSON 时 Node 的解析错误会引用正文，正文里可能回显密钥：
+  // 先脱敏再抛，与 http-engine 同一口径。
+  const data = parseJsonOrThrow<KeenableResponse>('keenable', text, [
+    ...apiKeySecrets,
+    options.settings.baseURL,
+  ]);
 
   const items = asArray<KeenableResult>(data.results).map((r) => {
     const item: {
@@ -180,7 +190,12 @@ async function keenableFetch(
 ): Promise<EngineFetchOutput> {
   // 云端爬虫够不到内网，发出去既无意义又泄露内网地址；带凭据的 URL 等于把
   // 密码送给第三方。协议、凭据、私有网段三判都在这一次调用里做完。
-  const target = assertCloudTarget(url, { allowPrivateNetwork: options.allowPrivateNetwork === true });
+  // 目标策略是硬编码的 CLOUD_TARGET_POLICY：allowPrivateNetwork 只服务本地
+  // 抓取器，打开它也不会让内网地址流向云端。
+  const target = assertCloudTarget(url, CLOUD_TARGET_POLICY);
+  await assertCloudResolvedTarget(target);
+  // 只在内网解析的域名（wiki.corp.example）光看 URL 认不出，发出去同样泄露
+  // 内网拓扑：先本地解析一遍，解析到私有段就拒绝，不把主机名交给第三方。
 
   const timeoutMs = options.timeoutMs ?? 30_000;
   const apiKeys = splitApiKeys(options.settings.apiKey);
@@ -229,7 +244,10 @@ async function keenableFetch(
     throw new Error(message);
   }
 
-  const data = JSON.parse(text) as KeenableFetchResponse;
+  const data = parseJsonOrThrow<KeenableFetchResponse>('keenable', text, [
+    ...apiKeySecrets,
+    options.settings.baseURL,
+  ]);
   const entry = asArray<KeenableFetchEntry>(data.results)[0];
   if (!entry) {
     throw new Error('keenable returned no page for the requested URL.');

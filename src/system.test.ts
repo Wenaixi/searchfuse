@@ -54,4 +54,21 @@ describe('commandOnPath', () => {
 
     expect(commandOnPath(bin, { PATH: '/nonexistent' }, 'win32')).toBe(true);
   });
+
+  it('treats a forward-slash absolute path as a path on Windows', () => {
+    // Windows 的 path.sep 是反斜杠，但 JSON 配置里写正斜杠是最自然的。
+    // PATH 指向不存在的目录：只有「按路径判存在」才可能返回 true。
+    const dir = tempDir('modsearch-windows-slash-');
+    const bin = executable(dir, 'agy.exe');
+    const forwardSlash = bin.replaceAll(path.sep, '/');
+
+    expect(commandOnPath(forwardSlash, { PATH: '/nonexistent' }, 'win32')).toBe(true);
+  });
+
+  it.runIf(process.platform === 'win32')('treats a backslash absolute path as a path on Windows', () => {
+    const dir = tempDir('modsearch-windows-backslash-');
+    const bin = executable(dir, 'agy.exe');
+
+    expect(commandOnPath(bin, { PATH: '/nonexistent' }, 'win32')).toBe(true);
+  });
 });

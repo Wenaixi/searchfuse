@@ -9,12 +9,14 @@
 
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { currentConfigPath, engineSettings, loadConfigFile } from './config.ts';
 import { buildCooldownController } from './cooldown.ts';
 import { runSearch } from './search.ts';
 import { identityOf } from './serveIdentity.ts';
+import { parsePositiveInt } from './util/cliNumber.ts';
 
 /**
  * `Promise.withResolvers` 在 Node 20+ 的运行时存在，但本仓库的 tsconfig
@@ -54,25 +56,122 @@ export function runtimePath(): string {
   return path.join(os.homedir(), '.searchfuse', 'runtime.json');
 }
 
-/** 读 token；没有就生成一个并写盘（POSIX 上用 0600）。 */
+function readNonEmptyToken(file: string): string | undefined {
+  try {
+    const token = fs.readFileSync(file, 'utf-8').trim();
+    return token === '' ? undefined : token;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 读 token；没有就生成一个并原子发布（0600）。
+ *
+ * 读→判空→生成→覆写不是并发安全的：两个并发的 serve 会各自返回不同的
+ * token，最终文件只留下后写者的，先返回的那个随后请求全是 401。这里改为
+ * 同目录临时文件完整写好（0600）后 linkSync 原子独占发布：成功者返回自己
+ * 的 token，EEXIST 的竞争者重读正式文件并返回落盘真值。空/空白旧文件先
+ * 移走再发布，避免把新 token 写进旧 inode（旧权限可能更宽）；极小窗口内若
+ * 误移了别人刚发布的非空文件，原样链回正式名字，不吞掉竞争者的 token。
+ *
+ * ponytail: 双源 HTTP 叠加（运行中删 token + 新实例让位还原旧 runtime）
+ * 不在本函数范围，仍待隔离验收；这里只保证签发与落盘一致。
+ */
 export function ensureServeToken(): string {
   const file = serveTokenPath();
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
-    const existing = fs.readFileSync(file, 'utf-8').trim();
-    if (existing !== '') return existing;
+    fs.chmodSync(dir, 0o700);
   } catch {
-    // 不存在：往下生成。
+    // 权限是加固，尽力而为。
   }
-  const token = randomToken();
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, `${token}\n`, { mode: 0o600 });
-  try {
-    // Windows 上 chmod 静默无效；POSIX 上再确认一次。
-    fs.chmodSync(file, 0o600);
-  } catch {
-    // 忽略：权限是加固，不是正确性前提。
+
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const existing = readNonEmptyToken(file);
+    if (existing !== undefined) {
+      try {
+        // Windows 上 chmod 静默无效；POSIX 上再确认一次。
+        fs.chmodSync(file, 0o600);
+      } catch {
+        // 忽略：权限是加固，不是正确性前提。
+      }
+      return existing;
+    }
+
+    // 正式文件不存在、为空或只有空白：移走空壳，交给下面的 linkSync 独占发布。
+    const moved = `${file}.empty-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    try {
+      fs.renameSync(file, moved);
+      const displaced = readNonEmptyToken(moved);
+      if (displaced !== undefined) {
+        // 判定为空之后、改名之前，别的进程刚好发布了非空 token：把它原样
+        // 链回正式名字并重读，绝不丢掉已经返回给别人的那个值。
+        try {
+          fs.linkSync(moved, file);
+        } catch {
+          // 正式名字已被重建：下面重读落盘真值即可。
+        }
+        try {
+          fs.unlinkSync(moved);
+        } catch {
+          // 清理失败不影响正式文件。
+        }
+        continue;
+      }
+      try {
+        fs.unlinkSync(moved);
+      } catch {
+        // 空壳清理失败不影响正式文件。
+      }
+    } catch (error) {
+      // 不存在（通常情况）或被别人先移走：直接进入独占发布。其它错误留给
+      // linkSync 以真实 errno 暴露，或在下一轮重读时看到别人的结果。
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        // 文件存在但移不走（例如只读）：linkSync 会得到 EEXIST 并重试。
+      }
+    }
+
+    const token = randomToken();
+    const tmp = path.join(
+      dir,
+      `.serve-token.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`,
+    );
+    try {
+      fs.writeFileSync(tmp, `${token}\n`, { mode: 0o600 });
+      try {
+        fs.chmodSync(tmp, 0o600);
+      } catch {
+        // 同 tmp 权限加固。
+      }
+      try {
+        fs.linkSync(tmp, file);
+        try {
+          fs.chmodSync(file, 0o600);
+        } catch {
+          // 忽略。
+        }
+        return token;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'EEXIST' || code === 'ENOENT') {
+          // 竞争者先发布了（或空壳刚被清走/目录变动）：重读权威值后再试。
+          continue;
+        }
+        throw error;
+      }
+    } finally {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // tmp 链接已发布或已失败：清理临时名即可。
+      }
+    }
   }
-  return token;
+  const final = readNonEmptyToken(file);
+  if (final !== undefined) return final;
+  throw new Error(`Could not atomically publish a serve token at ${file} after repeated contention.`);
 }
 
 /** 32 字节随机 token 的十六进制形式。 */
@@ -177,20 +276,53 @@ function enabledEngines(): Array<{ name: string; shortcut?: string }> {
 /**
  * 查询串里的正整数，与 `kernel.ts` 的 `takeNumber` 同一判据。
  *
- * `Number(raw) || undefined` 挡不住 `Infinity` 与 `1e999`——两者都是
- * truthy。而 `setTimeout(fn, Infinity)` 会被 Node 截成 1ms，于是「不设
- * 上限」的请求立即超时，报出来的却是 `timed out after Infinity ms`。
+ * 三态：缺省（没有这个参数或空串）返回 `undefined`；合法返回数字；非法返回
+ * `null`，由路由回 400。
+ *
+ * 判据就是 `util/cliNumber.ts` 的 `parsePositiveInt`，与 CLI 入口共用一份：
+ * 早先这里是 `Number(raw)`，它会接受 `1e3`、`5.0`、`0x10`、' 5'，于是同一个
+ * 参数在 HTTP 与 CLI 两个入口的合法性不同。只判「有限正数」也挡不住
+ * `Infinity` 与 `1e999`（两者都 truthy），而 `setTimeout(fn, Infinity)` 会被
+ * Node 截成 1ms，于是「不设上限」的请求立即超时；1.5 与超过 4294967295 的
+ * 值则会让 `AbortSignal.timeout` 在更深处抛 RangeError，伪装成引擎失败。
  */
-function positiveInt(raw: string | null): number | undefined {
+function positiveInt(raw: string | null): number | undefined | null {
   if (raw === null || raw === '') return undefined;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : undefined;
+  return parsePositiveInt(raw) ?? null;
 }
 
 const JSON_HEADERS = {
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
 };
+
+/**
+ * Node 计时器的最大延迟（2^31-1 毫秒）。超过它的 `setTimeout` 会溢出成 1ms，
+ * 于是「快一个月后退出」变成「监听之后立刻退出」。
+ */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/**
+ * 空闲退出要等多少毫秒；`undefined` 表示不启用空闲退出。
+ *
+ * 三态判据：
+ * - 正数：`秒数 * 1000 + 2 秒确认窗`，并按计时器上限夹取；
+ * - 0 或负数：调用方显式关闭，不退出；
+ * - 非数字 / NaN / Infinity（只可能来自手改的配置文件）：退回「不退出」
+ *   这个安全默认。若按溢出后的 1ms 排计时器，服务会在启动后立刻关掉，
+ *   比不退出糟得多。
+ */
+export function idleExitDelayMs(idleExitSeconds: unknown): number | undefined {
+  if (
+    typeof idleExitSeconds !== 'number' ||
+    !Number.isFinite(idleExitSeconds) ||
+    idleExitSeconds <= 0
+  ) {
+    return undefined;
+  }
+  // 再等 2 秒确认真的没有新请求进来，避免与刚到的请求撞车。
+  return Math.min(idleExitSeconds * 1000 + 2000, MAX_TIMER_MS);
+}
 
 /** 从请求里取 bearer token，大小写不敏感。 */
 function bearerOf(header: string | undefined): string | undefined {
@@ -226,6 +358,15 @@ export interface ServeHandle {
   port: number;
   /** `/search` 成功应答的次数。S5 的验收依赖它。 */
   localHits(): number;
+  /**
+   * 把本实例启动时覆盖掉的 runtime.json 原样写回（原来不存在则删除）。
+   *
+   * 只在「起完发现已有更早的实例、要主动让位」时由调用方在 close 之前调用：
+   * close 会按 pid 删文件，而让位意味着这个文件本来就该属于更早的那个实例。
+   * 期间若有别的实例写过新内容，它比这份旧快照更可信，所以只在自己那份
+   * 仍是当前文件时才动手。
+   */
+  restoreRuntimeFile(): void;
   close(): Promise<void>;
 }
 
@@ -252,8 +393,17 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
   let hits = 0;
   let inFlight = 0;
   let idleTimer: NodeJS.Timeout | undefined;
+  /** 空闲退出的非法/超大配置只提醒一次，别让每个请求都刷屏。 */
+  let idleDelayWarned = false;
   /** 实际绑定的端口。listen 回调里才有值，`/healthz` 要把它报出去。 */
   let boundPortForHealth = options.port;
+  /**
+   * 本实例启动前 runtime.json 的内容（不存在时为 undefined）。
+   *
+   * 保存它是为了 `restoreRuntimeFile`：后起的实例会覆盖先起实例写的文件，
+   * 让位关闭时若不还回去，仍在运行的先起实例就失去了自己的登记。
+   */
+  let previousRuntime: string | undefined;
 
   const server = http.createServer((req, res) => {
     // 整个路由体必须包在 try/catch 里。
@@ -303,7 +453,16 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
       return;
     }
 
-    if (bearerOf(req.headers.authorization) !== options.token) {
+    // 常量时间比较：token 是随机长串，普通 !== 会按首个不同字节提前返回。
+    // timingSafeEqual 要求两段等长，所以长度不同先判 401；空 token 永不通过
+    // （没配 token 的服务不该等同于「谁都能进」）。
+    const provided = Buffer.from(bearerOf(req.headers.authorization) ?? '');
+    const expected = Buffer.from(typeof options.token === 'string' ? options.token : '');
+    if (
+      expected.length === 0 ||
+      provided.length !== expected.length ||
+      !timingSafeEqual(provided, expected)
+    ) {
       res.writeHead(401, JSON_HEADERS);
       res.end(JSON.stringify({ error: 'unauthorized' }));
       return;
@@ -328,16 +487,43 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
     // omp 扩展的**原生形状**：它们要的是 RunSearchResult（含 attempts、
     // durationSeconds、summary），而不是被压扁成 SearXNG 的样子。
     if (url.pathname === '/v1/search') {
+      // **先读配置，再登记在途。** loadConfigFile 对坏 JSON / 不可读的文件
+      // 会抛，外层 try/catch 只负责回 400；如果这时 inFlight 已经 +1，
+      // 没有任何路径会把它减回去，scheduleIdleExit 在 inFlight>0 时也不再
+      // 排计时器，空闲退出就被永久关死了。
+      const config = loadConfigFile(currentConfigPath());
+      // 数值参数先解析：非法时在登记在途之前回 400，避免再走一遍
+      // inFlight 的加减。
+      const maxResults = positiveInt(url.searchParams.get('max'));
+      const timeoutMs = positiveInt(url.searchParams.get('timeout'));
+      const deadlineMs = positiveInt(url.searchParams.get('deadline'));
+      if (maxResults === null || timeoutMs === null || deadlineMs === null) {
+        res.writeHead(400, JSON_HEADERS);
+        res.end(JSON.stringify({ error: 'max, timeout and deadline must be positive integers' }));
+        return;
+      }
       inFlight += 1;
       scheduleIdleExit();
-      const config = loadConfigFile(currentConfigPath());
       const query = url.searchParams.get('q') ?? '';
       if (query === '') {
         inFlight -= 1;
+        // 上面那次 scheduleIdleExit 是在 inFlight=1 时调的，它清掉了旧计时器
+        // 又因为仍有在途请求而不重排。这里减回 0 之后必须重排一次，否则这
+        // 一次参数错误会把空闲退出永久关死（/search 把 q 校验放在登记之前，
+        // 所以没有这个问题）。
+        scheduleIdleExit();
         res.writeHead(400, JSON_HEADERS);
         res.end(JSON.stringify({ error: 'missing q' }));
         return;
       }
+      // 客户端断开后停止搜索。HTTP 客户端拿不到结果就会断开连接，若不把
+      // 这件事告诉搜索层，它会照旧跑满整轮预算：常驻 serve 里每个被放弃的
+      // 请求都白占引擎额度与并发。引擎侧已经支持取消，缺的只是这一条链。
+      // 正常应答也会触发 close，所以只有应答尚未写完时才算取消。
+      const controller = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) controller.abort();
+      });
       const options = {
         query,
         // 引擎钉住：dsh 的 per-engine 工具（exa_search 等）靠 `--engine`
@@ -345,18 +531,16 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
         // 常驻时（文档推荐的形态）`exa_search` 实际跑的是全引擎融合——
         // 工具名说 Exa，行为是全融合，还烧掉所有引擎的额度。
         engine: url.searchParams.get('engine') ?? undefined,
-        maxResults: positiveInt(url.searchParams.get('max')),
-        // 与 `kernel.ts` 的 `takeNumber` 同一判据：只接受有限的、大于 0 的数。
-        // 早前这里是 `Number(raw) || undefined`，而 `Number('Infinity')` 与
-        // `Number('1e999')` 都得到 `Infinity`（truthy，不被 `||` 吃掉）——
-        // 于是 setTimeout(Infinity) 被 Node 截成 1ms，一次「不设上限」的请求
-        // 反而立即超时。两条入口对同一个参数不能宽严不一。
-        timeoutMs: positiveInt(url.searchParams.get('timeout')),
-        deadlineMs: positiveInt(url.searchParams.get('deadline')),
+        maxResults,
+        // 与 `kernel.ts` 的 `takeNumber` 同一判据：只接受整数、大于 0、
+        // 不超过计时器上限。
+        timeoutMs,
+        deadlineMs,
         config,
         // 冷却控制器：服务是三端（含 omp）跑搜索的路径之一，不传它
         // 被额度耗尽的引擎就永远不会被跳过（见 kernel.ts 同一处注释）。
         cooldown: buildCooldownController(config),
+        signal: controller.signal,
       };
       void search(options as Parameters<typeof search>[0])
         .then((result) => {
@@ -378,13 +562,38 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
 
     if (url.pathname === '/search') {
       const query = url.searchParams.get('q') ?? '';
+      // 空 q 是参数错误，不是一次搜索：早先把它直接交给 search，每个引擎
+      // 各抛一句「Search mode requires a query」，最终以 500 收场，把参数
+      // 错误伪装成引擎失败。检查放在读配置与登记在途之前。
+      if (query === '') {
+        res.writeHead(400, JSON_HEADERS);
+        res.end(JSON.stringify({ error: 'missing q' }));
+        return;
+      }
+      // 与 /v1/search 共用同一个数值判据。
+      const timeoutMs = positiveInt(url.searchParams.get('timeout'));
+      const deadlineMs = positiveInt(url.searchParams.get('deadline'));
+      if (timeoutMs === null || deadlineMs === null) {
+        res.writeHead(400, JSON_HEADERS);
+        res.end(JSON.stringify({ error: 'timeout and deadline must be positive integers' }));
+        return;
+      }
+      // 同 /v1/search：配置读取会抛，必须在登记在途之前完成。
+      const config = loadConfigFile(currentConfigPath());
+      // 同 /v1/search：客户端断开就中止搜索，正常应答触发的 close 不算。
+      const controller = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) controller.abort();
+      });
       inFlight += 1;
       scheduleIdleExit();
-      const config = loadConfigFile(currentConfigPath());
       void search({
         query,
+        timeoutMs,
+        deadlineMs,
         config,
         cooldown: buildCooldownController(config),
+        signal: controller.signal,
       })
         .then((result) => {
           const payload = toSearxngShape(result, query);
@@ -410,15 +619,61 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
 
   /** 空闲退出：**只统计空闲**，在途请求期间绝不退出。 */
   function scheduleIdleExit(): void {
-    if (options.idleExitSeconds <= 0) return;
+    const delay = idleExitDelayMs(options.idleExitSeconds);
+    if (delay === undefined) {
+      // 0 与负数是显式关闭。其余非法值（字符串、NaN、Infinity）来自手改的
+      // 配置文件：退回「不退出」，而不是按溢出后的 1ms 立刻关掉服务。
+      const explicitlyOff =
+        options.idleExitSeconds === 0 ||
+        (typeof options.idleExitSeconds === 'number' && options.idleExitSeconds < 0);
+      if (!explicitlyOff && !idleDelayWarned) {
+        idleDelayWarned = true;
+        console.warn(
+          `[searchfuse] ignoring serve.idleExitSeconds=${String(options.idleExitSeconds)}: it must be a positive number; idle exit stays off.`,
+        );
+      }
+      return;
+    }
     clearTimeout(idleTimer);
     if (inFlight > 0) return;
-    // 再等 2 秒确认真的没有新请求进来，避免与刚到的请求撞车。
+    const uncapped = options.idleExitSeconds * 1000 + 2000;
+    if (delay !== uncapped && !idleDelayWarned) {
+      idleDelayWarned = true;
+      console.warn(
+        `[searchfuse] serve.idleExitSeconds is too large for a timer; capping the idle exit at ${MAX_TIMER_MS} ms.`,
+      );
+    }
     idleTimer = setTimeout(() => {
       if (inFlight > 0) return;
       void close();
-    }, options.idleExitSeconds * 1000 + 2000);
+    }, delay);
     idleTimer.unref();
+  }
+
+  /**
+   * 把本实例启动时覆盖的 runtime.json 原样还回去（原来不存在则删除自己写的那份）。
+   *
+   * 只在文件仍是本进程写的那份时动手：期间别的实例写过的话，它的内容更新，
+   * 不该被这份旧快照盖掉。让位路径必须在 close 之前调用它，否则 close 会按
+   * pid 删掉文件，仍在运行的先起实例就失去了自己的登记。
+   */
+  function restoreRuntimeFile(): void {
+    try {
+      const target = runtimePath();
+      const current = JSON.parse(fs.readFileSync(target, 'utf-8')) as { pid?: unknown };
+      if (typeof current.pid !== 'number' || current.pid !== process.pid) {
+        return;
+      }
+      if (previousRuntime === undefined) {
+        fs.rmSync(target, { force: true });
+        return;
+      }
+      const tmp = `${target}.${process.pid}.restore.tmp`;
+      fs.writeFileSync(tmp, previousRuntime, { mode: 0o600 });
+      fs.renameSync(tmp, target);
+    } catch {
+      // 还原是尽力而为：runtime.json 只是诊断线索，失败不影响退出。
+    }
   }
 
   async function close(): Promise<void> {
@@ -438,7 +693,25 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
       // 文件不在或读不了：没有可删的，或者那是别人的。两种情况都不动手。
     }
     const closed = Promise.withResolvers<void>();
-    server.close(() => closed.resolve());
+    // 兜底强关：`server.close` 只停止接受新连接，既不会主动断空闲的
+    // keep-alive 连接，也不会断「请求只发了一半」的半开连接（Node 认为那条
+    // 连接上有在途请求）。没有这道兜底，空闲退出会被一条半开连接永久卡住，
+    // Ctrl+C 也要等完整一轮搜索。
+    const force = setTimeout(() => server.closeAllConnections(), 5_000);
+    // unref：这个计时器不该自己撑住进程；close() 的 promise 才是在等的那个。
+    force.unref();
+    server.close(() => {
+      clearTimeout(force);
+      closed.resolve();
+    });
+    // 空闲连接（已完成请求的 keep-alive）立即释放。
+    server.closeIdleConnections();
+    if (inFlight === 0) {
+      // 没有在途搜索：半开连接也没有需要保住的在途工作，直接全部断开。
+      server.closeAllConnections();
+    }
+    // inFlight > 0：最多等 force 那 5 秒。到点强制断开后 close 回调即触发；
+    // 进程随后的退出会终止引擎请求，不需要给搜索另加 AbortController。
     await closed.promise;
   }
 
@@ -485,10 +758,14 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
       return;
     }
     if (portLevel) {
+      // 候选模式下 options.port 是 0（或用户配置值），真正失败的是最后一次
+      // 尝试的候选端口。直接拼 options.port 会把用户引去查 `netstat :0`，
+      // 而同文件的全耗尽分支早已用 triedPorts 说话。
+      const lastPort = triedPorts[triedPorts.length - 1] ?? options.port;
       ready.reject(
         new Error(
-          `Port ${options.port} could not be bound (${error.code}). Find the holder with ` +
-            `\`netstat -ano | findstr :${options.port}\` (Windows) or \`lsof -i :${options.port}\` (POSIX), ` +
+          `Port ${lastPort} could not be bound (${error.code}); tried ${triedPorts.join(', ') || lastPort}. Find the holder with ` +
+            `\`netstat -ano | findstr :${lastPort}\` (Windows) or \`lsof -i :${lastPort}\` (POSIX), ` +
             'then either stop it or set serve.port to a free port.',
         ),
       );
@@ -513,7 +790,14 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
     // **必须带指纹**：客户端按目录推导候选端口时，靠它确认应答者是同一份
     // 状态目录的服务，而不是恰好占着那个端口的别的程序。
     try {
-      fs.mkdirSync(path.dirname(runtimePath()), { recursive: true, mode: 0o700 });
+      const target = runtimePath();
+      // 先记下被覆盖的内容，供让位关闭时 restoreRuntimeFile 还原。
+      try {
+        previousRuntime = fs.readFileSync(target, 'utf-8');
+      } catch {
+        previousRuntime = undefined;
+      }
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
       // 与 config / serve-token 一致：先写同目录临时文件再 rename，避免写到
       // 一半被 kill 留下一截 JSON（那会被四处读取函数当成「文件不在」，虽然
       // 良性，但会让并发启动的判定抖动）。
@@ -521,7 +805,6 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
       // 权限：`runtime.json` 里带一份 token 副本，所以它和 `serve-token` 一样
       // 需要 0600。**Windows 上 chmod 静默无效**（本仓库在 serve-token 那里
       // 已经如实记录过这一点），实际保护靠目录 ACL；POSIX 上这条是硬的。
-      const target = runtimePath();
       const tmp = `${target}.${process.pid}.tmp`;
       fs.writeFileSync(
         tmp,
@@ -538,7 +821,7 @@ export function startServe(options: ServeOptions): Promise<ServeHandle> {
       // 运行时文件是诊断用的，写不了不影响服务本身。
     }
     scheduleIdleExit();
-    ready.resolve({ server, port: boundPort, localHits: () => hits, close });
+    ready.resolve({ server, port: boundPort, localHits: () => hits, restoreRuntimeFile, close });
   });
 
   tryListenNext();

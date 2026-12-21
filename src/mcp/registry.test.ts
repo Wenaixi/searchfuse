@@ -1,26 +1,38 @@
 import * as http from 'node:http';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { listenOnSafePort } from '../testing/helpers.ts';
 import { extractText, MCP_OUTPUT_SCHEMA, registerMcpServers } from './registry.ts';
 
-function listen(server: http.Server): Promise<{ url: string; close: () => Promise<void> }> {
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = address && typeof address === 'object' ? address.port : 0;
-      resolve({
-        url: `http://127.0.0.1:${port}/mcp`,
-        close: () => new Promise<void>((done) => server.close(() => done())),
-      });
-    });
-  });
+async function listen(
+  server: http.Server,
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const port = await listenOnSafePort(server);
+  return {
+    url: `http://127.0.0.1:${port}/mcp`,
+    close: () => new Promise<void>((done) => server.close(() => done())),
+  };
 }
 
 const sse = (payload: unknown, id = 1) =>
   `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id, result: payload })}\n\n`;
 
 /** A server that advertises `tools` and answers calls with their name. */
-async function toolsServer(tools: Array<Record<string, unknown>>) {
+async function toolsServer(
+  tools: Array<Record<string, unknown>>,
+  callResult: (name: string) => Record<string, unknown> = (name) => ({
+    content: [{ type: 'text', text: `called ${name}` }],
+  }),
+) {
+  // 会话关闭请求（Connection.close 发出的 DELETE）的计数：零工具服务器
+  // 必须立即释放会话，这条计数是唯一能看见它的观测点。
+  let deletes = 0;
   const server = http.createServer((req, res) => {
+    if (req.method === 'DELETE') {
+      deletes += 1;
+      res.writeHead(200);
+      res.end();
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
@@ -32,7 +44,10 @@ async function toolsServer(tools: Array<Record<string, unknown>>) {
         /* notification */
       }
       if (message.method === 'initialize') {
-        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        // 带会话头：真实 streamable HTTP 服务端在 initialize 响应里下发
+        // mcp-session-id，Connection.close 靠它发 DELETE。没有它，「零工具
+        // 服务器有没有释放会话」就完全不可观测。
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'mcp-session-id': 'fake-session' });
         res.end(sse({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fake' } }));
         return;
       }
@@ -48,21 +63,15 @@ async function toolsServer(tools: Array<Record<string, unknown>>) {
       }
       if (message.method === 'tools/call') {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
-        res.end(
-          sse(
-            {
-              content: [{ type: 'text', text: `called ${message.params?.name}` }],
-            },
-            3,
-          ),
-        );
+        res.end(sse(callResult(message.params?.name ?? ''), 3));
         return;
       }
       res.writeHead(400);
       res.end();
     });
   });
-  return listen(server);
+  const listening = await listen(server);
+  return { ...listening, deletes: () => deletes };
 }
 
 interface FakeCtx {
@@ -159,6 +168,28 @@ describe('registerMcpServers', () => {
       });
       expect(ctx.registered.map((r) => r.name)).toEqual(['mcp__srv__a']);
       await result.closeAll();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('closes the session of a server whose tools were all filtered out', async () => {
+    // 零工具服务器没有使用者：如果它仍被推进 keepAlive，这条 HTTP 会话
+    // 就会常驻到插件卸载或下次配置变更，白占 socket、内存与服务端会话。
+    const ctx = fakeCtx();
+    const server = await toolsServer([{ name: 'grep', inputSchema: { type: 'object' } }]);
+    try {
+      const result = await registerMcpServers(ctx, {
+        servers: { srv: { transport: 'streamable-http', url: server.url } },
+        allowTools: { srv: [] },
+      });
+      expect(ctx.registered).toEqual([]);
+      expect(result.reports[0]?.tools).toEqual([]);
+      // 注册结束时会话已经被终止（Connection.close 发 DELETE）。
+      expect(server.deletes()).toBe(1);
+      // 它不在 keepAlive 里，closeAll 不会再发一次。
+      await result.closeAll();
+      expect(server.deletes()).toBe(1);
     } finally {
       await server.close();
     }
@@ -291,6 +322,184 @@ describe('registerMcpServers', () => {
         timeoutMs?: number;
       };
       expect(def.isConcurrencySafe?.()).toBe(true);
+      await result.closeAll();
+    } finally {
+      await server.close();
+    }
+  });
+
+  // 宿主按 output.schema 校验成功返回值，而 MCP_OUTPUT_SCHEMA 只允许
+  // { content }。原始 result 里可能带 isError / structuredContent / _meta，
+  // 透传会让整次调用被判非法。osError 必须转成失败而不是一个「成功」的值。
+  it('turns an isError result into a rejection carrying the server text', async () => {
+    const ctx = fakeCtx();
+    const server = await toolsServer(
+      [{ name: 'boom', inputSchema: { type: 'object' } }],
+      () => ({ content: [{ type: 'text', text: 'upstream said no' }], isError: true }),
+    );
+    try {
+      const result = await registerMcpServers(ctx, {
+        servers: { srv: { transport: 'streamable-http', url: server.url } },
+      });
+      const tool = ctx.registered[0] as unknown as {
+        execute: (args: unknown, exec: unknown) => Promise<unknown>;
+      };
+      await expect(tool.execute({}, {})).rejects.toThrow(/upstream said no/);
+      await result.closeAll();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('normalizes a successful result to the declared schema shape', async () => {
+    const ctx = fakeCtx();
+    const server = await toolsServer(
+      [{ name: 'ok', inputSchema: { type: 'object' } }],
+      () => ({
+        content: [{ type: 'text', text: 'found it' }],
+        structuredContent: { leaked: true },
+        _meta: { trace: 'abc' },
+      }),
+    );
+    try {
+      const result = await registerMcpServers(ctx, {
+        servers: { srv: { transport: 'streamable-http', url: server.url } },
+      });
+      const tool = ctx.registered[0] as unknown as {
+        execute: (args: unknown, exec: unknown) => Promise<unknown>;
+      };
+      const value = await tool.execute({}, {});
+      // 只保留 content：structuredContent / _meta 不在 schema 允许的键里。
+      expect(Object.keys(value as object)).toEqual(['content']);
+      expect((value as { content: unknown[] }).content).toEqual([
+        { type: 'text', text: 'found it' },
+      ]);
+      await result.closeAll();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('redacts report url/error and isError text before they leave registration', async () => {
+    const token = 'sk-registry-secret-123456';
+    const ctx = fakeCtx();
+
+    // (a) 失败握手：HTTP 500 回显了请求头与 URL 凭据。
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            `upstream echoed Authorization: Bearer ${token} and https://user:pass@mcp.example.test/mcp`,
+            { status: 500, headers: { 'content-type': 'text/plain' } },
+          ),
+      ),
+    );
+    try {
+      const failed = await registerMcpServers(ctx, {
+        servers: {
+          bad: {
+            transport: 'streamable-http',
+            url: 'https://user:pass@mcp.example.test/mcp?api_key=shortsecret',
+            headers: { Authorization: `Bearer ${token}` },
+            proxy: null,
+            timeoutMs: 500,
+          },
+        },
+      });
+      const report = failed.reports[0]!;
+      expect(report.url).not.toContain('user:pass');
+      expect(report.url).not.toContain('shortsecret');
+      expect(report.url).toContain('***@');
+      expect(report.url).toContain('api_key=[redacted]');
+      expect(String(report.error)).not.toContain(token);
+      expect(String(report.error)).not.toContain('user:pass');
+      expect(String(report.error)).not.toContain('shortsecret');
+      await failed.closeAll();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // (c) JSON-RPC error 经注册失败报告离开模块。
+    let round = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        round += 1;
+        if (round === 1) {
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-06-18' } }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (round === 2) return new Response('', { status: 202 });
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            error: {
+              code: -32602,
+              message: `bad auth Bearer ${token} at https://user:pass@mcp.example.test/mcp?api_key=shortsecret`,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }),
+    );
+    try {
+      const failed = await registerMcpServers(ctx, {
+        servers: {
+          rpc: {
+            transport: 'streamable-http',
+            url: 'https://user:pass@mcp.example.test/mcp?api_key=shortsecret',
+            headers: { Authorization: `Bearer ${token}` },
+            proxy: null,
+            timeoutMs: 500,
+          },
+        },
+      });
+      expect(failed.reports[0]?.connected).toBe(false);
+      expect(String(failed.reports[0]?.error)).not.toContain(token);
+      expect(String(failed.reports[0]?.error)).not.toContain('user:pass');
+      await failed.closeAll();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // (b) isError：工具错误文本回显了请求头与 URL 凭据。
+    const server = await toolsServer(
+      [{ name: 'boom', inputSchema: { type: 'object' } }],
+      () => ({
+        content: [
+          {
+            type: 'text',
+            text: `upstream echoed Authorization: Bearer ${token} and https://user:pass@mcp.example.test/mcp`,
+          },
+        ],
+        isError: true,
+      }),
+    );
+    try {
+      const result = await registerMcpServers(ctx, {
+        servers: {
+          srv: {
+            transport: 'streamable-http',
+            url: server.url,
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        },
+      });
+      const tool = ctx.registered[0] as unknown as {
+        execute: (args: unknown, exec: unknown) => Promise<unknown>;
+      };
+      const error = await tool.execute({}, {}).then(
+        () => null,
+        (caught: unknown) => caught,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain('upstream echoed');
+      expect((error as Error).message).not.toContain(token);
+      expect((error as Error).message).not.toContain('user:pass');
       await result.closeAll();
     } finally {
       await server.close();

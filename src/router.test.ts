@@ -14,15 +14,19 @@ function config(overrides: ModsearchConfig = {}): ModsearchConfig {
 }
 
 describe('engine chains per role', () => {
-  it('leads search with keyless firecrawl, then agy, then tavily when keyed', () => {
+  it('leads the default chain with keyless firecrawl and appends tavily when keyed', () => {
     const withKey = config({ engines: { tavily: { apiKey: 'k' } } });
-    expect(names(planRole('search', withKey, undefined, WITH_AGY).chain)).toEqual([
+    const chain = names(planRole('search', withKey, undefined, WITH_AGY).chain);
+    expect(chain).toEqual([
       'firecrawl',
       'keenable',
       'anysearch',
       'youcom',
       'tavily',
     ]);
+    // agy 的二进制就在 PATH 上，但它默认关闭（OFF_UNLESS_ENABLED），自动链里
+    // 不该有它。它的顺序只在 -e 点名时被测（见「honors the engine chosen…」）。
+    expect(chain).not.toContain('antigravity-cli');
   });
 
   it('adds exa to the search chain after tavily when an exa key exists', () => {
@@ -49,10 +53,11 @@ describe('engine chains per role', () => {
   });
 
   it('searches through the keyless engines on a bare machine', () => {
-    // Zero config, nothing installed: search still works, because every engine
-    // here accepts unauthenticated calls — three free-tier web indexes plus
-    // three public API indexes (Hacker News, Stack Overflow, arXiv), each
-    // backing up the one before.
+    // Zero config, nothing installed: search still works, because the four
+    // engines in the default chain all accept unauthenticated calls --
+    // firecrawl (keyless free tier), keenable and anysearch (free web indexes
+    // with anonymous quotas), youcom (shared-IP quota) -- each backing up the
+    // one before.
     expect(names(planRole('search', config(), undefined, BARE).chain)).toEqual([
       'firecrawl',
       'keenable',
@@ -68,6 +73,31 @@ describe('engine chains per role', () => {
       'anysearch',
       'youcom',
     ]);
+  });
+
+  it('leaves a tool-only engine (expose.aggregate false) out of the automatic chain', () => {
+    // 默认聚合模式是 chain，而文档承诺 web_search 会跳过 expose.aggregate:
+    // false 的引擎。融合路径一直在做这个过滤，链式路径曾经漏掉它。
+    const toolOnly = config({
+      engines: { firecrawl: { expose: { aggregate: false, tool: true } } },
+    });
+    expect(names(planRole('search', toolOnly, undefined, WITH_AGY).chain)).toEqual([
+      'keenable',
+      'anysearch',
+      'youcom',
+    ]);
+  });
+
+  it('still uses a tool-only engine when it is named explicitly', () => {
+    // 点名使用是另一回事：config.engine 是明确的偏好，-e 是硬指定，
+    // 两者都不该被 expose.aggregate 拦住。
+    const pinned = config({
+      engine: 'tavily',
+      engines: { tavily: { apiKey: 't', expose: { aggregate: false } } },
+    });
+    expect(names(planRole('search', pinned, undefined, WITH_AGY).chain)[0]).toBe('tavily');
+    const forced = config({ engines: { tavily: { apiKey: 't', expose: { aggregate: false } } } });
+    expect(names(planRole('search', forced, 'tavily', WITH_AGY).chain)).toEqual(['tavily']);
   });
 
   it('follows the user order for search, keeping unlisted engines behind it', () => {
@@ -126,6 +156,22 @@ describe('engine chains per role', () => {
     // 从没做那一步，空链在上层被当成「没有候选」退回自动链，实测
     // `-e nonsense` 会返回 6 台引擎的真实结果。所以判据落在抛错上。
     expect(() => planRole('search', config(), 'nonsense', BARE)).toThrow(/Unknown engine/);
+    // 引擎名是用户输入：普通拼写错误原样显示，密钥形状的值必须脱敏。
+    const secret = 'sk-live-SECRET12345678';
+    expect(() => planRole('search', config(), secret, BARE)).toThrow(/Unknown engine/);
+    let forced = '';
+    try {
+      planRole('search', config(), secret, BARE);
+    } catch (error) {
+      forced = (error as Error).message;
+    }
+    expect(forced).not.toContain(secret);
+    // 配置文件里钉住的同一类值走另一条出口，同样不能回显。
+    // chosenEngine 会先规范化成小写，所以按小写比较才真的覆盖这条出口。
+    const fromFile = planRole('search', config({ engine: secret }), undefined, BARE);
+    const note = fromFile.notes.join('\n');
+    expect(note).toContain('Unknown engine');
+    expect(note.toLowerCase()).not.toContain(secret.toLowerCase());
     // A search force does not fall through to the other search engine.
     expect(names(planRole('search', config({}), 'tavily', WITH_AGY).chain)).toEqual(['tavily']);
     // No note when nothing is forced.
@@ -149,6 +195,9 @@ describe('engine chains per role', () => {
     const planned = planRole('search', pinned, undefined, WITH_AGY);
     expect(names(planned.chain)).not.toContain('tavily');
     expect(planned.notes.join(' ')).toMatch(/tavily.*disabled/i);
+    // 警告文案会直接展示给用户与模型，产品名必须是 searchfuse。
+    expect(planned.notes.join(' ')).toMatch(/searchfuse skipped it/);
+    expect(planned.notes.join(' ')).not.toMatch(/modsearch/);
   });
 });
 

@@ -9,18 +9,21 @@ import * as path from 'path';
 import { fileURLToPath } from 'url';
 import {
   CONFIG_PATH,
+  coerceBoolean,
   initConfigFile,
   loadConfigFile,
   migrateLegacyDir,
   renderEffectiveConfig,
   setConfigValue,
 } from './config.ts';
+import { MAX_TIMER_MS, parsePositiveInt } from './util/cliNumber.ts';
 import { buildCooldownController, clearAllCooldowns, currentStatePath } from './cooldown.ts';
 import { effectiveMcp } from './config.ts';
 import { formatDoctorReport, runDoctor } from './doctor.ts';
 import {
   claudeSettingsPath,
   claudeSkillDir,
+  clearOmpLegacyWiring,
   installClaudeSkill,
   installOmpExtension,
   ompConfigPath,
@@ -30,15 +33,19 @@ import {
   syncOmp,
   syncOmpMcp,
 } from './hosts.ts';
-import { findEngine, listEngines } from './providers/index.ts';
+import { findEngine, listEngines, listSearchEngines } from './providers/index.ts';
 import { runSearch } from './search.ts';
 import { waitForPendingKills } from './subprocess.ts';
-import { checkMcpHealth, usableMcpNames } from './mcp/health.ts';
+import { checkMcpHealth, probeConfigOf, usableMcpNames } from './mcp/health.ts';
 import { ensureServeToken, runtimePath, startServe } from './serve.ts';
-import { discoverServe, findRunningServe } from './serveEnsure.ts';
+import { discoverServe, findRunningServe, matchesServeIdentity } from './serveEnsure.ts';
 import { identityOf } from './serveIdentity.ts';
 import { readSecret } from './util/secretInput.ts';
+import { shownEngineName } from './util/redact.ts';
 import { isAlive } from './util/isAlive.ts';
+import { shouldReclaimLock } from './util/serveLock.ts';
+import { createShutdown } from './util/shutdown.ts';
+import { writeFully } from './util/writeFully.ts';
 
 
 if (process.env.MODSEARCH_NESTED) {
@@ -64,13 +71,6 @@ const EXIT_BACKSTOP_MS = 2_000;
  */
 const EXIT_BACKSTOP_KEY = Symbol.for('searchfuse.exitBackstop');
 
-/** 写入并等到流确实收下，这样退出时不会把它截断。 */
-function writeFully(stream: NodeJS.WriteStream, text: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    stream.write(text, (error) => (error ? reject(error) : resolve()));
-  });
-}
-
 const program = new Command();
 
 program
@@ -87,9 +87,10 @@ program
   .option('-o, --output <path>', 'Write result JSON to a file')
   .option(
     '-e, --engine <name>',
-    // 从注册表生成而不是手写一份清单：手写的那份在新增 arXiv 引擎时漏了一项，
+    // 从注册表生成而不是手写一份清单：手写的那份在新增引擎时漏过项，
     // 于是帮助文本少了一个其实可用的选项，而没有任何东西会发现这件事。
-    `Engine for this run, overriding config (${listEngines().join(', ')})`,
+    // 只列能搜索的引擎：native 只有抓页角色，列出来只会引导用户选到它。
+    `Engine for this run, overriding config (${listSearchEngines().join(', ')})`,
   )
   .option('-m, --model <name>', 'Engine model, where the engine has one')
   .option('--prompt <text>', 'Extra constraints for this run')
@@ -103,22 +104,37 @@ program
   .action(async (options) => {
     let exitCode = 0;
     try {
-      const timeoutMs = Number.parseInt(options.timeout, 10);
-      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        throw new Error('Invalid --timeout. Use a positive integer in milliseconds.');
+      const timeoutMs = parsePositiveInt(options.timeout ?? '');
+      if (timeoutMs === undefined) {
+        await writeFully(
+          process.stderr,
+          `Invalid --timeout. Use a positive integer in milliseconds no greater than ${MAX_TIMER_MS}.\n`,
+        );
+        process.exitCode = 2;
+        return;
       }
 
       let deadlineMs: number | undefined;
       if (options.deadline !== undefined) {
-        deadlineMs = Number.parseInt(options.deadline, 10);
-        if (!Number.isFinite(deadlineMs) || deadlineMs <= 0) {
-          throw new Error('Invalid --deadline. Use a positive integer in milliseconds.');
+        deadlineMs = parsePositiveInt(String(options.deadline));
+        if (deadlineMs === undefined) {
+          await writeFully(
+            process.stderr,
+            `Invalid --deadline. Use a positive integer in milliseconds no greater than ${MAX_TIMER_MS}.\n`,
+          );
+          process.exitCode = 2;
+          return;
         }
       }
 
-      const maxResults = Number.parseInt(options.maxResults, 10);
-      if (!Number.isFinite(maxResults) || maxResults <= 0) {
-        throw new Error('Invalid --max-results. Use a positive integer.');
+      const maxResults = parsePositiveInt(options.maxResults ?? '');
+      if (maxResults === undefined) {
+        await writeFully(
+          process.stderr,
+          `Invalid --max-results. Use a positive integer no greater than ${MAX_TIMER_MS}.\n`,
+        );
+        process.exitCode = 2;
+        return;
       }
 
       // 只加载一次配置，好让冷却控制器读到与本次运行同一个开关。
@@ -210,7 +226,7 @@ config
         [
           `Created ${CONFIG_PATH}`,
           'Everything is optional. Things you can set:',
-          '  searchfuse config set engine <antigravity-cli|tavily|exa|firecrawl|keenable|youcom>   which engine searches',
+          `  searchfuse config set engine <${listSearchEngines().join('|')}>   which engine searches`,
           '  searchfuse config set <engine>.<apiKey|bin|model|baseURL|proxy|toolName> <value>   engine settings',
           '  searchfuse config set cooldown <on|off>   quota cooldown failover (default on)',
           'Search needs no settings at all: keyless Firecrawl works out of the box.',
@@ -234,7 +250,9 @@ config
         // 只有密钥可以交互式询问：其余字段都是普通配置，
         // 省略它的值属于值得点名的错误。
         if (!key.endsWith('.apiKey')) {
-          throw new Error(`${key} needs a value: searchfuse config set ${key} <value>`);
+          throw new Error(
+            `${shownEngineName(key)} needs a value: searchfuse config set ${shownEngineName(key)} <value>`,
+          );
         }
         // 在提示之前先校验引擎名：拼写错误必须在这里就失败，
         // 而不是等用户把密钥敲完以后（或者在管道上，等某人的标准输入
@@ -243,7 +261,7 @@ config
         const engineName = parts[0] === 'engines' ? parts[1] : parts[0];
         if (!engineName || !findEngine(engineName)) {
           throw new Error(
-            `Unknown engine: ${engineName ?? key}. Known engines: ${listEngines().join(', ')}.`,
+            `Unknown engine: ${shownEngineName(engineName ?? key)}. Known engines: ${listEngines().join(', ')}.`,
           );
         }
         value = await readSecret(`Enter the value for ${key} (input hidden): `);
@@ -286,10 +304,6 @@ state
     }
   });
 
-/** 锁久到多久就认为持有者不正常（PID 复用兜底）。正常起服务只要几百毫秒。 */
-const STALE_LOCK_MS = 120_000;
-
-
 /**
  * 读 `~/.searchfuse/runtime.json`，只取端口。
  *
@@ -322,7 +336,7 @@ function readRuntimeFile(): { port: number } | undefined {
 
 program
   .command('serve')
-  .description('Run the local HTTP search service that omp connects to')
+  .description('Run the local HTTP search service shared by dsh, Claude Code, and omp')
   .option('--ensure', 'Start only if not already running; exit 0 if healthy')
   .option('--daemon', 'Run until killed (no idle exit)')
   .option('--port <n>', 'Port to listen on (default: config serve.port, or 0 for any free port)')
@@ -337,6 +351,23 @@ program
 
     // 服务一就绪就调它放锁，见下面 startServe 之后那一段。
     let releaseLockFn: (() => void) | undefined;
+
+    // 信号处理只注册一轮，行为随启动阶段升级：
+    // - 启动期（可能持锁）：只放锁再退出；
+    // - 服务就绪后：先 close（它按 pid 删除 runtime.json），再放锁、退出。
+    // 旧实现只在 --ensure 持锁那条路挂了处理器，普通 serve 收到 Ctrl+C 直接
+    // 终止，runtime.json（含 token 副本）留在原地指向死端口；持锁路径也只
+    // 放锁不关服务。这里用同一个 shutdown 函数覆盖两种阶段，避免两套处理器
+    // 互相抢先 exit。
+    let shutdown = createShutdown({
+      release: () => releaseLockFn?.(),
+      exit: (code) => process.exit(code),
+    });
+    for (const signalName of ['SIGINT', 'SIGTERM'] as const) {
+      process.once(signalName, () => {
+        void shutdown();
+      });
+    }
 
     if (options.ensure) {
       // 「已在跑」的判据与插件侧**共用同一个函数**，不只是为了少写一遍：
@@ -454,25 +485,9 @@ program
       // 'retry' 表示刚清掉一个老版本残留的目录锁，再抢一次。
       holdsLock = take === true || (take === 'retry' && tryTakeLock() === true);
       if (!holdsLock) {
-        // 没抢到。判一下是不是陈旧锁（持有者已死 / 久到不可能是正常启动）。
-        //
-        // 判据顺序有讲究：先判持有者死活，mtime 只作 PID 复用时的兜底。
-        // 两个条件用 `||` 无条件并列的话，一台负载高、起服务超过 STALE_LOCK_MS
-        // 的机器上，一个**活着但慢**的持有者会被 mtime 门槛误抢，制造第二个服务。
-        let ownerPid = 0;
-        try {
-          ownerPid = Number(fs.readFileSync(lockFile, 'utf-8').trim());
-        } catch {
-          // 读不到就是空锁或半写的锁。
-        }
-        const ownerDead = ownerPid > 0 && !isAlive(ownerPid);
-        let tooOld = false;
-        try {
-          tooOld = Date.now() - fs.statSync(lockFile).mtimeMs > STALE_LOCK_MS;
-        } catch {
-          // stat 失败：文件可能在判定途中被持有者删掉了。
-        }
-        if (ownerDead || tooOld) {
+        // 没抢到。判一下是不是陈旧锁：持有者已死就立刻回收；mtime 只作
+        // PID 读不出时的兜底（判据与理由都在 util/serveLock.ts）。
+        if (shouldReclaimLock(lockFile)) {
           // 回收：删掉旧锁，让所有同样判成陈旧的进程重新去 link。
           // 这里**故意不自己建**——删完之后由下一次 tryTakeLock 决定谁赢，
           // 竞争交给 link 的原子性，不会出现「删旧建新两步之间被插队」的窗口。
@@ -496,19 +511,15 @@ program
       if (!holdsLock) {
         // 别人正在起。等它写文件，最多等 20 秒。
         const deadline = Date.now() + 20_000;
+        const ownFingerprint = identityOf(os.homedir()).fingerprint;
         while (Date.now() < deadline) {
           const ready = readRuntimeFile();
           if (ready !== undefined) {
-            try {
-              const res = await fetch(`http://127.0.0.1:${ready.port}/healthz`, {
-                signal: AbortSignal.timeout(2000),
-              });
-              if (res.ok) {
-                process.stdout.write(`Already running on 127.0.0.1:${ready.port}.\n`);
-                process.exit(0);
-              }
-            } catch {
-              // 还没就绪，继续等。
+            // 与 serveEnsure 同一个自有服务判据：/identity 指纹匹配且 /healthz
+            // 健康。只答 /healthz 200 的冒充者不能被当成「已在运行」。
+            if (await matchesServeIdentity(ready.port, ownFingerprint)) {
+              process.stdout.write(`Already running on 127.0.0.1:${ready.port}.\n`);
+              process.exit(0);
             }
           }
           await new Promise((resolve) => setTimeout(resolve, 300));
@@ -555,12 +566,6 @@ program
         }
       };
       process.once('exit', releaseLock);
-      for (const signalName of ['SIGINT', 'SIGTERM'] as const) {
-        process.once(signalName, () => {
-          releaseLock();
-          process.exit(0);
-        });
-      }
       releaseLockFn = releaseLock;
     }
 
@@ -577,6 +582,14 @@ program
         idleExitSeconds: options.daemon ? 0 : (config.serve?.idleExitSeconds ?? 0),
         fingerprint: identity.fingerprint,
         ...(useCandidates ? { candidatePorts: identity.ports } : {}),
+      });
+      // 服务就绪：信号处理从「只放锁」升级为「先关闭服务再退出」。close 会
+      // 按 pid 删除本进程写下的 runtime.json，所以正常 Ctrl+C 不再留下指向
+      // 死端口的登记文件。
+      shutdown = createShutdown({
+        close: () => handle.close(),
+        release: () => releaseLockFn?.(),
+        exit: (code) => process.exit(code),
       });
       process.stdout.write(`Listening on http://127.0.0.1:${handle.port}\n`);
 
@@ -599,6 +612,13 @@ program
             process.stdout.write(
               `Port ${handle.port} yielded to the instance already running on 127.0.0.1:${winner.port}.\n`,
             );
+            // 让位前先把被自己覆盖的 runtime.json 还回去。
+            //
+            // 自己在 listening 时无条件写过一份（pid 是本进程），而 close 会
+            // 按 pid 删掉它。先起的实例仍在服务，文件却消失，文件优先的客户端
+            // （dsh serveStatus、claude readServeRuntime）就暂时找不到它。
+            // 还原后当前文件的 pid 是对方的，close 自然不会再删。
+            handle.restoreRuntimeFile();
             await handle.close();
             releaseLockFn?.();
             process.exit(0);
@@ -638,13 +658,17 @@ hosts
       // 开关必须真的生效：早先无论 enabled 取值都调 syncOmp(undefined)，
       // 于是 `hosts disable omp` 只改配置、扩展照装，用户以为关掉了却
       // 仍在接管搜索。关闭时卸载扩展文件，才是「关掉」。
-      const ompEnabled = config.hosts?.omp?.enabled !== false;
+      //
+      // 经过 coerceBoolean：手写的 "false" 字符串与同一层其它布尔开关
+      // （enabled / keylessFetch / expose / allowPrivateNetwork）同一种解释。
+      // 只认严格布尔时，"false" 会被 `!== false` 当成开启。
+      const ompEnabled = coerceBoolean(config.hosts?.omp?.enabled) ?? true;
       if (options.dryRun) {
         lines.push(`omp: ${ompEnabled ? 'enable' : 'disable'} (${ompConfigPath()})`);
       } else {
-        const result = syncOmp(undefined);
+        const result = ompEnabled ? clearOmpLegacyWiring() : syncOmp(undefined);
         lines.push(
-          `omp: ${ompEnabled ? 'enabled' : 'disabled'} (HTTP wiring cleared)` +
+          `omp: ${ompEnabled ? 'enabled (legacy HTTP wiring cleared if present)' : 'disabled (HTTP wiring cleared)'}` +
             (result.changed ? '' : ', no change') +
             (result.backup ? ` [backup: ${path.basename(result.backup)}]` : ''),
         );
@@ -682,7 +706,7 @@ hosts
       }
 
       // Claude Code：镜像开关到它的 settings（插件自己写不进去）。
-      const claudeEnabled = config.hosts?.claudeCode?.enabled !== false;
+      const claudeEnabled = coerceBoolean(config.hosts?.claudeCode?.enabled) ?? true;
       if (options.dryRun) {
         lines.push(`claudeCode: ${claudeEnabled ? 'enable' : 'disable'} (${claudeSettingsPath()})`);
       } else {
@@ -738,15 +762,10 @@ hosts
             registeredNames
               .map((name) => [name, mcpSet[name]] as const)
               .filter(([, entry]) => entry !== undefined)
-              .map(([name, entry]) => [
-                name,
-                {
-                  transport: 'streamable-http' as const,
-                  url: typeof entry.url === 'string' ? entry.url : '',
-                  ...(typeof entry.timeoutMs === 'number' ? { timeoutMs: entry.timeoutMs } : {}),
-                },
-              ])
-              .filter(([, entry]) => (entry as { url: string }).url !== ''),
+              // 探测用的连接必须与真正注册时同参数：只带 url 会让需要鉴权
+              // 或只能走代理的服务端被误判不可达，然后从 omp 配置里剔除。
+              .map(([name, entry]) => [name, probeConfigOf(entry as Record<string, unknown>)] as const)
+              .filter(([, entry]) => entry.url !== ''),
           );
           const health = await checkMcpHealth(servers);
           usable = usableMcpNames(health);

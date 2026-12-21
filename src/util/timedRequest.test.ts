@@ -1,7 +1,9 @@
 import * as http from 'node:http';
 import * as net from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listenOnSafePort } from '../testing/helpers.ts';
 import { requestText } from './timedRequest.ts';
+import { timeoutOrCancel } from './timeoutOrCancel.ts';
 
 const PROXY_ENV_KEYS = [
   'http_proxy',
@@ -17,14 +19,9 @@ interface Server {
   close: () => Promise<void>;
 }
 
-function listen(server: http.Server): Promise<Server> {
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = address && typeof address === 'object' ? address.port : 0;
-      resolve({ port, close: () => new Promise<void>((done) => server.close(() => done())) });
-    });
-  });
+async function listen(server: http.Server): Promise<Server> {
+  const port = await listenOnSafePort(server);
+  return { port, close: () => new Promise<void>((done) => server.close(() => done())) };
 }
 
 /** The engine API stand-in. */
@@ -141,6 +138,31 @@ describe('requestText and the system HTTP proxy', () => {
       /^engine request failed: fetch failed; cause: .*ECONNREFUSED/,
     );
   });
+
+  it('cuts off a response body beyond the size limit', async () => {
+    // 端点能吐多少数据不该决定宿主的内存占用。用打桩的 fetch 返回一个
+    // 永远吐下去、但取消时会被记录的流：若还走裸 response.text()，
+    // 它会一直读到进程被拖垮，cancelled 也永远是 false。
+    let cancelled = false;
+    const chunk = new TextEncoder().encode('x'.repeat(1024 * 1024));
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status: 200 })));
+    try {
+      await expect(call('http://engine.invalid/search')).rejects.toThrow(
+        /exceeded the 16 MiB limit/,
+      );
+      expect(cancelled).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 /**
@@ -201,5 +223,69 @@ describe('requestText and a per-engine proxy override', () => {
     const { text } = await callWithProxy('http://engine-api.invalid/search', undefined);
     expect(text).toBe('{"from":"origin"}');
     expect(proxy.seen).toEqual(['GET http://engine-api.invalid/search']);
+  });
+});
+
+describe('requestText cancellation classification', () => {
+  beforeEach(() => {
+    for (const key of PROXY_ENV_KEYS) {
+      vi.stubEnv(key, '');
+    }
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  function abortableFetch() {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_url: string, init: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const abort = () =>
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            if (init.signal?.aborted) abort();
+            else init.signal?.addEventListener('abort', abort);
+          }),
+      ),
+    );
+  }
+
+  it('reports caller cancellation as cancelled, not timed out', async () => {
+    abortableFetch();
+    const controller = new AbortController();
+    const pending = requestText(
+      'probe',
+      'http://example.test/',
+      {},
+      timeoutOrCancel(5000, controller.signal),
+      5000,
+      [],
+      null,
+    );
+    controller.abort();
+    const error = await pending.then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/probe cancelled\./);
+    expect((error as Error).message).not.toMatch(/timed out/);
+  });
+
+  it('still reports a genuine timeout as timed out', async () => {
+    abortableFetch();
+    const pending = requestText(
+      'probe',
+      'http://example.test/',
+      {},
+      timeoutOrCancel(30, undefined),
+      30,
+      [],
+      null,
+    );
+    await expect(pending).rejects.toThrow(/probe timed out after 30 ms\./);
   });
 });

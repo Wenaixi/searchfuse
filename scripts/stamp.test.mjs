@@ -19,6 +19,7 @@ describe('launcher version stamping', () => {
       expect.arrayContaining([
         'INSTALL.md dsh install',
         'INSTALL.md dsh config',
+        'INSTALL.md config set',
         'README.md dsh install',
         // README 是唯一保留双语的文件，所以两个版本号行都还在。
         'README.zh-CN.md dsh install',
@@ -26,6 +27,23 @@ describe('launcher version stamping', () => {
     );
     for (const stamped of stampedVersions) {
       expect(stamped.version, `${stamped.file} is not stamped to ${version}`).toBe(version);
+    }
+  });
+
+  // INSTALL.md 的第三处钉版本（`npx -y <pkg>@<ver> config set`）曾经不在盖章表
+  // 里，下次发版同一份文档就会出现两个版本号。这条不看盖章目标，直接扫整份
+  // 文件：任何形态漏配都会红。
+  it('pins every package@version occurrence in INSTALL.md to the package version', () => {
+    const name = readPackageName();
+    const version = readPackageVersion();
+    const text = readFileSync(join(repoRoot, 'INSTALL.md'), 'utf-8');
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const found = [...text.matchAll(new RegExp(`${escaped}@(\\d+\\.\\d+\\.\\d+)`, 'g'))].map(
+      (match) => match[1],
+    );
+    expect(found.length).toBeGreaterThan(0);
+    for (const pinned of found) {
+      expect(pinned, `INSTALL.md pins ${name}@${pinned}, expected ${version}`).toBe(version);
     }
   });
 

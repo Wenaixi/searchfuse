@@ -1,4 +1,5 @@
 import { EnvHttpProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
+import { MAX_RESPONSE_BYTES, readBodyBounded } from './boundedBody.ts';
 import { formatErrorWithCause } from './errorCause.ts';
 import { resolveProxyForUrl } from './proxy.ts';
 import { redactSecrets } from './redact.ts';
@@ -8,9 +9,14 @@ import { redactSecrets } from './redact.ts';
  * 信号会一直武装到响应体进入内存为止：只在等到响应头之前就中断，会让一个
  * 慢慢吐响应体的服务端把整轮运行拖过它的超时。
  *
- * 超时读作 `<label> timed out after <ms> ms.`，冷却层会把它视为瞬时故障。
+ * 自身超时读作 `<label> timed out after <ms> ms.`，冷却层会把它视为瞬时故障；
+ * 调用方取消读作 `<label> cancelled.`，不再误报超时。
  * 其他传输失败读作 `<label> request failed: ...`，附带原因且密钥已脱敏。
  * 错误响应如果响应体读不出来，会带着空文本返回，调用方仍能报告状态码。
+ *
+ * 响应体有字节上限（`MAX_RESPONSE_BYTES`，由 util/boundedBody.ts 执行）：
+ * 端点吐多少数据都不该决定宿主进程的内存占用，超限读作
+ * `<label> response exceeded the <n> MiB limit.`。
  *
  * 这个调用对 http_proxy / https_proxy / no_proxy 的处理与本地页面抓取一致。
  * Node 的 fetch 只有在设置了 NODE_USE_ENV_PROXY 时才会理会它们，而启动本 CLI
@@ -31,15 +37,21 @@ export async function requestText(
    */
   explicitProxy?: string | null,
 ): Promise<{ response: Response; text: string }> {
-  const fail = (error: unknown): Error =>
-    signal.aborted
-      ? new Error(`${label} timed out after ${timeoutMs} ms.`)
-      : new Error(
-          `${label} request failed: ${redactSecrets(
-            formatErrorWithCause(error),
-            secrets,
-          )}`,
-        );
+  // 合并信号保留了先到者的 reason：timeoutOrCancel 的超时分支 reason 是
+  // name 为 TimeoutError 的 DOMException，调用方 abort 则是 AbortError 或
+  // 自定义 reason。不能只看 signal.aborted，否则外部取消会被报成 timed out。
+  const fail = (error: unknown): Error => {
+    if (signal.aborted) {
+      // 必须在失败当刻读 reason：入口处信号还没中止，提前缓存就永远是 false。
+      const timedOut = (signal.reason as { name?: string } | undefined)?.name === 'TimeoutError';
+      return new Error(
+        timedOut ? `${label} timed out after ${timeoutMs} ms.` : `${label} cancelled.`,
+      );
+    }
+    return new Error(
+      `${label} request failed: ${redactSecrets(formatErrorWithCause(error), secrets)}`,
+    );
+  };
 
   // 显式设置自己说了算，而且两个方向都算：`null` 意味着直连，
   // 且绝不能去查 http_proxy，所以这是一个严格的三路分支，而不是真值判断。
@@ -75,7 +87,7 @@ export async function requestText(
       throw fail(error);
     }
     try {
-      return { response, text: await response.text() };
+      return { response, text: await readBodyBounded(response, MAX_RESPONSE_BYTES, label) };
     } catch (error) {
       if (!response.ok && !signal.aborted) {
         return { response, text: '' };

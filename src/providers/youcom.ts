@@ -9,6 +9,7 @@ import { safeHostname } from '../util/host.ts';
 import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
 import { redactSecrets } from '../util/redact.ts';
+import { parseJsonOrThrow } from '../util/parseJson.ts';
 import type { EngineOutput, EngineRequest, SearchEngine } from './index.ts';
 
 const DEFAULT_MAX_RESULTS = 10;
@@ -64,7 +65,8 @@ export async function executeYoucomSearch(options: EngineRequest): Promise<Engin
     );
   }
 
-  const data = JSON.parse(text) as YoucomResponse;
+  // 200 的非 JSON 正文里可能回显凭据：解析错误先脱敏再抛。
+  const data = parseJsonOrThrow<YoucomResponse>('youcom', text, [options.settings.baseURL]);
 
   const items = asArray<YoucomWebResult>(data.results?.web).map((r) => {
     const item: {

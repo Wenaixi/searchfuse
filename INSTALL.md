@@ -23,7 +23,9 @@ The whole install is four steps:
 dsh already has a native `web_search` tool, wired to its own default search
 provider. A skill cannot replace that tool, so a searchfuse skill in dsh mostly
 goes unused. The plugin does replace it: it points `web_search` at the
-searchfuse engine chain. In dsh, install the
+searchfuse engine chain. It also registers a `web_fetch` provider, so dsh's
+page fetcher runs on SearchFuse's chain (cloud readers first, then the local
+`native` fetcher). In dsh, install the
 plugin and skip Steps 1 to 4. Do not also install the skill.
 
 You are in dsh if `echo $DSH_SHELL` prints `1`. dsh sets it in every shell call,
@@ -49,7 +51,7 @@ Then skip to the restart step after the commands.
 
 ```bash
 PROFILE="${DSH_PROFILE:-web}"   # or the profile the user named
-npx -y @deepseek-ai/dsh plugin --profile "$PROFILE" add @wenaixi/searchfuse@0.4.1
+npx -y @deepseek-ai/dsh plugin --profile "$PROFILE" add @wenaixi/searchfuse@0.4.2
 ```
 
 Keep the exact version. With `@latest`, pnpm's release-age filter can resolve
@@ -65,7 +67,7 @@ For either path, tell the user to quit and reopen dsh, then start a new
 conversation. The running session keeps its old tools until then. Search works keyless out of
 the box. To add engines or keys later, the user opens **Plugins** in the dsh
 sidebar and picks `@wenaixi/searchfuse`, or you run `config set` as in Step 3
-with `npx -y @wenaixi/searchfuse@0.4.1` in place of the launcher.
+with `npx -y @wenaixi/searchfuse@0.4.2` in place of the launcher.
 
 **If it fails:**
 - `declares no dsh.bundle` -> an older package was resolved. Re-run the `add`
@@ -177,9 +179,8 @@ searchfuse does one job, and nothing blocks on setup:
   engine is Firecrawl's keyless tier: 1,000 free credits/month, no account, no
   key. Keenable's keyless search (1,000 requests/hour per IP, no signup) backs
   it up, then AnySearch's anonymous tier (rate-limited per IP, a free key lifts
-  it), then You.com's keyless search (100 searches/day per IP, no signup), and
-  the bundled SearXNG instance needs no key at all. If the user wants nothing
-  more, skip to Step 4.
+  it), then You.com's keyless search (100 searches/day per IP, no signup). If
+  the user wants nothing more, skip to Step 4.
 - **More engines mean more quota and better failover.** Add them below when the
   user asked for one or handed you a key.
 
@@ -187,8 +188,8 @@ If the user gave you an engine key, jump to the keyed-engine block at the end of
 this step and configure it now.
 
 The best free upgrade is Antigravity CLI (`agy`): it writes synthesized,
-cited answers, needs no API key, and also reads pages. It requires a one-time
-browser sign-in that only the user can complete. Handle it in three idempotent
+cited answers and needs no API key. It requires a one-time
+browser sign-in that only the user can complete. Handle it in four idempotent
 steps, each safe to re-run.
 
 1. **Probe.** Is `agy` already installed?
@@ -226,8 +227,20 @@ steps, each safe to re-run.
    agy   # opens the browser for the user's one-time sign-in, then they exit
    ```
 
-If a browser sign-in is not possible, the keyless Firecrawl, Keenable, AnySearch, You.com, and
-bundled SearXNG defaults already keep the CLI fully usable. Add a key only when the user wants a personal
+4. **Turn it on.** `antigravity-cli` stays off by default even after sign-in (it
+   can take a minute per query), so a working `agy` does not join the search
+   chain by itself:
+
+   ```bash
+   bash ~/.claude/skills/searchfuse/scripts/run.sh config set engines.antigravity-cli.enabled true
+   ```
+
+   On dsh, run the same setting through the plugin instead:
+   `npx -y @wenaixi/searchfuse@0.4.2 config set engines.antigravity-cli.enabled true`,
+   or turn it on in the Plugins card.
+
+If a browser sign-in is not possible, the keyless Firecrawl, Keenable, AnySearch, and
+You.com defaults already keep the CLI fully usable. Add a key only when the user wants a personal
 quota on top. Tavily, Exa, and Firecrawl have a free tier and need no card. A free
 Keenable key (from https://app.keenable.ai) gives 100,000 requests a month. A free
 AnySearch key (from https://anysearch.com) lifts its anonymous rate limit. Run settings through
@@ -239,12 +252,16 @@ One engine may take multiple keys. Join them with commas, for example
 the next key. Network, 5xx, and response parsing failures move directly to the
 next engine instead.
 
+Run each one without a value: the CLI then prompts for the key with hidden input (or feed it
+from a pipe, e.g. `pbpaste | ... config set tavily.apiKey`), so the key never lands in argv,
+the process list, or your shell history.
+
 ```bash
-bash ~/.claude/skills/searchfuse/scripts/run.sh config set tavily.apiKey <key>       # 1,000 credits/month
-bash ~/.claude/skills/searchfuse/scripts/run.sh config set exa.apiKey <key>          # $10/month credit, ~1,400 searches
-bash ~/.claude/skills/searchfuse/scripts/run.sh config set firecrawl.apiKey <key>    # personal 1,000 credits/month on top of the keyless quota
-bash ~/.claude/skills/searchfuse/scripts/run.sh config set keenable.apiKey <key>     # 100,000 requests/month, no hourly cap
-bash ~/.claude/skills/searchfuse/scripts/run.sh config set anysearch.apiKey <key>    # lifts the anonymous per-IP rate limit
+bash ~/.claude/skills/searchfuse/scripts/run.sh config set tavily.apiKey       # 1,000 credits/month
+bash ~/.claude/skills/searchfuse/scripts/run.sh config set exa.apiKey          # $10/month credit, ~1,400 searches
+bash ~/.claude/skills/searchfuse/scripts/run.sh config set firecrawl.apiKey    # personal 1,000 credits/month on top of the keyless quota
+bash ~/.claude/skills/searchfuse/scripts/run.sh config set keenable.apiKey     # 100,000 requests/month, no hourly cap
+bash ~/.claude/skills/searchfuse/scripts/run.sh config set anysearch.apiKey    # lifts the anonymous per-IP rate limit
 ```
 
 **If it fails:**
@@ -256,8 +273,8 @@ bash ~/.claude/skills/searchfuse/scripts/run.sh config set anysearch.apiKey <key
 
 > **Windows:** the `curl | bash` installer is for macOS and Linux. On Windows,
 > agy is usable only if the tool ships a native Windows build on PATH
-> (see "Platform support" in the README). The HTTP engines (Tavily, Exa, Firecrawl,
-> Keenable, AnySearch, You.com, SearXNG) work the same on Windows.
+> (see the "平台支持" section in the skill's `references/cli.md`). The HTTP engines (Tavily, Exa, Firecrawl,
+> Keenable, AnySearch, You.com) work the same on Windows.
 
 ---
 
@@ -278,28 +295,44 @@ like this (trimmed):
 
 ```
 Node
-  version: 22.19.0
+  version: 26.14.0
+  minimum: 22.19.0
   status:  OK
 
 Aggregate
-  mode:     rrf (concurrent fanout, fused)
+  mode:     chain (sequential fallback)
   deadline: 8000 ms (whole run)
-  - tavily           FUSED    参与融合
+  - antigravity-cli  skip     关闭（enabled: false）
+  - tavily           skip     本机不可用（缺少密钥或命令）
+  - exa              skip     本机不可用（缺少密钥或命令）
   - firecrawl        FUSED    参与融合
   - keenable         FUSED    参与融合
   - anysearch        FUSED    参与融合
   - youcom           FUSED    参与融合
-  - searxng          FUSED    参与融合
+
+MCP
+  - context7         on       https://mcp.context7.com/mcp
+  - grep             on       https://mcp.grep.app
+  note: these are config facts only; live connection results appear in the plugin log
 
 search (search the web)
   resolved: firecrawl
-  - firecrawl        READY    keyless: works with no key and no signup (Firecrawl grants 1,000 free credits/month ...)
-  - keenable         READY    keyless: works with no key and no signup (1,000 requests/hour, shared by everyone on this IP) ...
+  - firecrawl        READY    keyless: works with no key and no signup (Firecrawl grants 1,000 free credits/month, metered per IP per day). Set a free key for your own quota.
+  - keenable         READY    keyless: works with no key and no signup (1,000 requests/hour, shared by everyone on this IP). Set a free key for 100,000 requests/month of your own.
   - anysearch        READY    built in, needs nothing installed
   - youcom           READY    keyless: works with no key and no signup (100 searches/day, shared by everyone on this IP).
-  - searxng          READY    built in, needs nothing installed
+  - antigravity-cli  disabled  binary "agy" not found on PATH (sign-in also required, once)
+  - tavily           not set  no API key (not in TAVILY_API_KEY or the config file)
+      fix: searchfuse config set tavily.apiKey <key>
+  - exa              not set  no API key (not in EXA_API_KEY or the config file)
+      fix: searchfuse config set exa.apiKey <key>
 
+fetch (fetch a web page)
   resolved: firecrawl
+  - firecrawl        READY    built in, needs nothing installed
+  - keenable         READY    keyless: works with no key and no signup (1,000 requests/hour, shared by everyone on this IP). Set a free key for 100,000 requests/month of your own.
+  - native           READY    built in, needs nothing installed
+
 ```
 
 How to read it:
@@ -307,10 +340,12 @@ How to read it:
 - **`Node status: OK`** means the runtime meets the floor (22.19+). If it says
   `TOO OLD`, upgrade Node and stop here, because nothing else will work.
 - **`search resolved: <engine>`** means a web engine is ready. Keyless Firecrawl,
-  Keenable, AnySearch, You.com, and the bundled SearXNG make this true on a bare install. agy or a configured key resolves ahead of
-  it when present. If it reads `(none available)`, the installation is
-  inconsistent: reinstall this exact release before adding credentials. Each
-  not-ready engine prints a `fix:` line when setup can help.
+  Keenable, AnySearch, and You.com make this true on a bare install. Only
+  `searchfuse config set engine <name>` changes which engine comes first: a
+  configured key or an enabled agy just makes that engine usable when its turn
+  comes, without changing the queue order. If it reads `(none available)`, the
+  installation is inconsistent: reinstall this exact release before adding
+  credentials. Each not-ready engine prints a `fix:` line when setup can help.
 
 Then run one real search to confirm the whole path end to end:
 
@@ -330,7 +365,7 @@ who answered and an `items` list with `url`s. That is a working install.
   as broken.
 - `Every engine for the web source failed` -> the engines themselves errored at
   runtime (no network, a timeout, or spent quotas), not a setup gap: keyless
-  Firecrawl, Keenable, and You.com mean a bare install always has a search engine. Read the per-engine
+  Firecrawl, Keenable, AnySearch, and You.com mean a bare install always has a search engine. Read the per-engine
   attempt lines for the actual cause.
 - A timeout -> retry once with `--timeout 300000`. agy runs take 10-30 seconds.
 - Any other message -> run `searchfuse doctor`. It reports Node version, each

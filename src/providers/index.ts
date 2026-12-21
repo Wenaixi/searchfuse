@@ -186,3 +186,14 @@ export function enginesForRole(role: Role): SearchEngine[] {
 export function listEngines(): string[] {
   return allEngines().map((engine) => engine.name);
 }
+
+/**
+ * 只列能承担 search 角色的引擎。
+ *
+ * 面向用户的「引擎清单」（`-e` 帮助、`config init` 提示、`config set engine`
+ * 的报错）必须用它，而不是 `listEngines()`：全表里有只能抓页的引擎（native），
+ * 用户照着帮助选了它，路由只会回一句 cannot search。
+ */
+export function listSearchEngines(): string[] {
+  return enginesForRole('search').map((engine) => engine.name);
+}

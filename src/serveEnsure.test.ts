@@ -4,8 +4,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ensureServeRunning, findRunningServe, readServeRuntimeFile } from './serveEnsure.ts';
+import { identityOf } from './serveIdentity.ts';
 import { isAlive } from './util/isAlive.ts';
-import { cleanupTempDirs, withTempHome } from './testing/helpers.ts';
+import { cleanupTempDirs, listenOnSafePort, withTempHome } from './testing/helpers.ts';
 
 const created: string[] = [];
 afterEach(() => {
@@ -23,15 +24,11 @@ function tempRuntime(contents: unknown): string {
 }
 
 /** 拿一个刚关闭的本机端口。返回时它必定没人监听。 */
-function closedPort(): Promise<number> {
-  return new Promise((resolve) => {
-    const server = http.createServer();
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address !== null ? address.port : 0;
-      server.close(() => resolve(port));
-    });
-  });
+async function closedPort(): Promise<number> {
+  const server = http.createServer();
+  const port = await listenOnSafePort(server);
+  await new Promise<void>((done) => server.close(() => done()));
+  return port;
 }
 
 /**
@@ -121,20 +118,48 @@ describe('ensureServeRunning', () => {
     }
   });
 
-  it('服务已在跑时立刻返回，不 spawn、不改写文件', async () => {
+  it('does not trust a runtime.json port whose /healthz answers without our fingerprint', async () => {
+    // runtime.json 会在服务被 kill 时残留，端口随后可能被别的 HTTP 程序接手。
+    // 只探 /healthz 200 就认，调用方接下来会把 Bearer token 发给那个程序。
     const { home, restore } = withTempHome();
     try {
-      // 起一个真服务替代品：只答 /healthz 200，其余一概不管。
-      const server = http.createServer((req, res) => {
+      const imposter = http.createServer((req, res) => {
+        // 冒充者：/healthz 有 200，/identity 不是我们。
         res.writeHead(req.url === '/healthz' ? 200 : 404, { 'content-type': 'text/plain' });
         res.end('OK');
       });
-      const port = await new Promise<number>((resolve) => {
-        server.listen(0, '127.0.0.1', () => {
-          const address = server.address();
-          resolve(typeof address === 'object' && address !== null ? address.port : 0);
-        });
+      const port = await listenOnSafePort(imposter);
+      try {
+        const file = path.join(home, '.searchfuse', 'runtime.json');
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify({ port, token: 'stolen' }), 'utf-8');
+        // cliPath 指向必然失败的位置：确认它没有被当成「已在跑」而早退。
+        const outcome = await ensureServeRunning({ cliPath: '/nonexistent/main.js', timeoutMs: 500 });
+        expect(outcome.started).toBe(false);
+        expect(outcome.port).not.toBe(port);
+      } finally {
+        await new Promise<void>((resolve) => imposter.close(() => resolve()));
+      }
+    } finally {
+      restore();
+    }
+  });
+
+  it('服务已在跑时立刻返回，不 spawn、不改写文件', async () => {
+    const { home, restore } = withTempHome();
+    try {
+      // 起一个真服务替代品：答 /identity 指纹与 /healthz 200，与真服务同形。
+      const identity = identityOf(home);
+      const server = http.createServer((req, res) => {
+        if (req.url === '/identity') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ fingerprint: identity.fingerprint }));
+          return;
+        }
+        res.writeHead(req.url === '/healthz' ? 200 : 404, { 'content-type': 'text/plain' });
+        res.end('OK');
       });
+      const port = await listenOnSafePort(server);
       try {
         const file = path.join(home, '.searchfuse', 'runtime.json');
         fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -162,6 +187,9 @@ describe('ensureServeRunning', () => {
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       const fakeCli = path.join(home, 'fake-cli.cjs');
+      // 真服务会自报指纹；假服务照做，否则它就只是「占着端口的别的程序」，
+      // 会被 intentionally 的指纹校验拒绝。
+      const fingerprint = identityOf(home).fingerprint;
       fs.writeFileSync(
         fakeCli,
         [
@@ -169,6 +197,11 @@ describe('ensureServeRunning', () => {
           "const fs = require('node:fs');",
           "const path = require('node:path');",
           'const server = http.createServer((req, res) => {',
+          "  if (req.url === '/identity') {",
+          "    res.writeHead(200, { 'content-type': 'application/json' });",
+          "    res.end(JSON.stringify({ fingerprint: process.env.SEARCHFUSE_TEST_FINGERPRINT }));",
+          '    return;',
+          '  }',
           "  res.writeHead(200, { 'content-type': 'text/plain' });",
           "  res.end('OK');",
           '});',
@@ -183,6 +216,7 @@ describe('ensureServeRunning', () => {
         ].join('\n'),
         'utf-8',
       );
+      process.env.SEARCHFUSE_TEST_FINGERPRINT = fingerprint;
       const outcome = await ensureServeRunning({
         nodeBinary: process.execPath,
         cliPath: fakeCli,
@@ -192,6 +226,7 @@ describe('ensureServeRunning', () => {
       expect(typeof outcome.port).toBe('number');
       expect(outcome.reason).toBeUndefined();
     } finally {
+      delete process.env.SEARCHFUSE_TEST_FINGERPRINT;
       // 假 CLI 是个常驻子进程，测试结束要收掉它，否则会留下孤儿。
       // ensureServeRunning 刻意不 kill 子进程，所以清理只能由调用方做。
       await killChildOnPort(file);
@@ -301,6 +336,8 @@ describe('跨进程锁的原子语义', () => {
     expect(isAlive(-1)).toBe(false);
     expect(isAlive(Number.NaN)).toBe(false);
   });
+});
+
 describe('runtime.json 的形状校验', () => {
   it('rejects a port outside 1..65535 instead of letting http.request throw', () => {
     // `Number.isInteger(70000)` 是真，而 `http.request` 对它同步抛
@@ -347,5 +384,4 @@ describe('runtime.json 的形状校验', () => {
       env.restore();
     }
   });
-});
 });

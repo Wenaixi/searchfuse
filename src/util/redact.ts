@@ -77,20 +77,54 @@ function rebuildMasked(url: URL, replacement: string): string {
 }
 
 /**
- * Mask userinfo in a URL while keeping it recognizable:
- * http://alice:s3cr3t@proxy:8080 -> http://***@proxy:8080/ (re-serialized in
- * normalized form). For display surfaces (config show) whose whole point is
- * being safe to paste into an issue. redactSecrets is the blunter net for
- * error text. A credential-free URL passes through untouched.
+ * 查询串的值一律换成 `[redacted]`，键名、顺序、空值与 `&` 保留；没有等号的
+ * 裸参数本来就没有值，原样保留。手工拼接避免 URL 序列化把 `[redacted]` 的
+ * 方括号百分号转义。
+ */
+function maskedSearch(search: string): string {
+  if (search === '') return '';
+  return (
+    '?' +
+    search
+      .slice(1)
+      .split('&')
+      .map((part) => {
+        const eq = part.indexOf('=');
+        return eq === -1 ? part : `${part.slice(0, eq)}=[redacted]`;
+      })
+      .join('&')
+  );
+}
+
+/**
+ * Mask userinfo and every query value in a URL while keeping it recognizable:
+ * http://alice:s3cr3t@proxy:8080/?api_key=hunter2 -> http://***@proxy:8080/?api_key=[redacted]
+ * (re-serialized in normalized form). For display surfaces (config show) whose
+ * whole point is being safe to paste into an issue. redactSecrets is the
+ * blunter net for error text. A URL with neither userinfo nor query passes
+ * through untouched.
  */
 export function maskUrlCredentials(url: string): string {
   const parsed = parseUrl(url);
   if (parsed) {
-    return parsed.username !== '' || parsed.password !== ''
-      ? rebuildMasked(parsed, '***')
-      : url;
+    const hasCreds = parsed.username !== '' || parsed.password !== '';
+    if (!hasCreds && parsed.search === '') return url;
+    const auth = hasCreds ? '***@' : '';
+    return `${parsed.protocol}//${auth}${parsed.host}${parsed.pathname}${maskedSearch(parsed.search)}${parsed.hash}`;
   }
   return url.replace(RAW_USERINFO, '$1***@');
+}
+
+/**
+ * 引擎名在错误文本里的展示形态：走一遍与其它错误文本相同的脱敏。
+ *
+ * 引擎名是用户输入，两种事故都真实发生过：普通的拼写错误（应当原样保留，
+ * 用户才知道自己写错了什么），以及把密钥误粘进引擎名（绝不能回显）。
+ * 默认的空秘密表下 TOKEN_SHAPES 仍能认出 sk- 这类密钥形状，而普通单词
+ * 不像凭据，会原样通过。
+ */
+export function shownEngineName(name: string): string {
+  return redactSecrets(name);
 }
 
 /**

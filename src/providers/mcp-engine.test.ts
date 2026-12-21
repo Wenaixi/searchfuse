@@ -192,6 +192,28 @@ describe('createMcpEngine', () => {
     expect((caught as Error).message).toContain('fake-mcp request failed');
   });
 
+  it('redacts echoed credentials in JSON-RPC errors', async () => {
+    mockFetch(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        error: {
+          code: -32602,
+          message: 'bad key mcp-secret-key-123 at https://user:pass@mcp.example.test/mcp',
+        },
+      }),
+    );
+
+    const caught = await run(createMcpEngine(fakeSpec()), searchRequest({ apiKey: 'mcp-secret-key-123' }))
+      .then(() => null)
+      .catch((error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain('tools/call failed');
+    expect((caught as Error).message).not.toContain('mcp-secret-key-123');
+    expect((caught as Error).message).not.toContain('user:pass');
+  });
+
   it('maps 401 to ApiKeyFailureError and 500 to a plain Error', async () => {
     mockFetch('{}', { ok: false, status: 401, statusText: 'Unauthorized' });
     const authError = await run(createMcpEngine(fakeSpec()), searchRequest({ apiKey: 'bad' }))

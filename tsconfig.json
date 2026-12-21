@@ -22,7 +22,8 @@
     "include": [
         "src/**/*",
         "vite.config.ts",
-        "omp/host-types.d.ts"
+        "omp/host-types.d.ts",
+        "test/client-manifest.test.ts"
     ],
     "exclude": [
         "node_modules",

@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ModsearchConfig } from './config.ts';
+import type { EngineSettings, ModsearchConfig } from './config.ts';
 import {
   buildCooldownController,
   cooldownStateKey,
@@ -530,6 +530,102 @@ describe('a run deadline holds over an in-process engine that overruns', () => {
   });
 });
 
+describe('caller cancellation reaches the engines', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('hands the chain engine request the caller signal', async () => {
+    // serve 的 HTTP 端点把「客户端断开」做成 AbortSignal；链式路径必须把它
+    // 放进 EngineRequest，否则引擎只能等自己的 timeout。
+    const firecrawl = findEngine('firecrawl') as Required<SearchEngine>;
+    const controller = new AbortController();
+    const seen: Array<AbortSignal | undefined> = [];
+    vi.spyOn(firecrawl, 'execute').mockImplementation(async (request) => {
+      seen.push(request.signal);
+      return {
+        result: { summary: 's', items: [], uncertainty: [] },
+        meta: { conversationId: null, durationSeconds: 0, usage: null },
+      };
+    });
+    await runSearch({
+      query: 'anything',
+      engine: 'firecrawl',
+      config: {},
+      env: BARE_ENV,
+      timeoutMs: 5_000,
+      signal: controller.signal,
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBe(controller.signal);
+  });
+
+  it('links the caller signal into the fused fanout', async () => {
+    // 融合路径的取消由 fanout 负责链接；runSearch 必须把调用方信号交给它，
+    // 否则客户端断开后六路引擎仍各自跑满预算。
+    const firecrawl = findEngine('firecrawl') as Required<SearchEngine>;
+    const controller = new AbortController();
+    const seen: Array<AbortSignal | undefined> = [];
+    vi.spyOn(firecrawl, 'execute').mockImplementation(async (request) => {
+      seen.push(request.signal);
+      return {
+        result: {
+          summary: 's',
+          items: [{ title: 't', url: 'https://e.example', snippet: 's' }],
+          uncertainty: [],
+        },
+        meta: { conversationId: null, durationSeconds: 0, usage: null },
+      };
+    });
+    await runSearch({
+      query: 'anything',
+      config: { aggregate: { mode: 'rrf' } },
+      env: BARE_ENV,
+      timeoutMs: 5_000,
+      signal: controller.signal,
+    });
+    expect(seen.length).toBeGreaterThan(0);
+    controller.abort();
+    expect(seen.every((signal) => signal?.aborted === true)).toBe(true);
+  });
+
+  it('reports an aborted chain as a cancellation, not as every engine failing', async () => {
+    // 引擎在 signal 中止后抛错。旧代码把它记进 attempts 与 failures，接着
+    // 试下一个引擎，最后报「Every engine ... failed」；取消必须原样报成
+    // 取消，而不是伪装成引擎全挂。
+    const firecrawl = findEngine('firecrawl') as Required<SearchEngine>;
+    const tavily = findEngine('tavily') as Required<SearchEngine>;
+    const controller = new AbortController();
+    const tried: string[] = [];
+    vi.spyOn(firecrawl, 'execute').mockImplementation(async () => {
+      tried.push('firecrawl');
+      controller.abort();
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    });
+    vi.spyOn(tavily, 'execute').mockImplementation(async () => {
+      tried.push('tavily');
+      return {
+        result: { summary: 's', items: [], uncertainty: [] },
+        meta: { conversationId: null, durationSeconds: 0, usage: null },
+      };
+    });
+    await expect(
+      runSearch({
+        query: 'anything',
+        config: {
+          aggregate: { mode: 'chain', engineOrder: ['firecrawl', 'tavily'] },
+          engines: { firecrawl: { apiKey: 'a' }, tavily: { apiKey: 'b' } },
+        },
+        env: BARE_ENV,
+        timeoutMs: 5_000,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    // 下一个引擎一次都不许被启动。
+    expect(tried).toEqual(['firecrawl']);
+  });
+});
+
 describeSpawn('quota cooldown records, clears, and can be switched off', () => {
   afterEach(() => cleanupTempDirs());
   const now = new Date('2026-08-06T00:00:00.000Z');
@@ -656,13 +752,317 @@ describe('fused mode records cooldown (cross-platform)', () => {
       runSearch({ query: 'q', config, env: BARE_ENV, timeoutMs: 20_000, cooldown: controller }),
     ).rejects.toThrow(/Every engine|failed/);
     vi.unstubAllGlobals();
-    // 融合路径现在按 keyIndex 0 记录（见 recordFusedCooldowns 的注释），
-    // 所以键是 `firecrawl::key:0` 而不是引擎级的 `firecrawl`。后者只作为
-    // 旧 state.json 的兼容回退保留。
-    const recorded = loadCooldownState(p).engineCooldowns['firecrawl::key:0'];
+    // 无密钥引擎（这里是免注册的 firecrawl）记在**引擎级**键上：它没有
+    // key 可轮换，链式路径同样写引擎级键，读取方（coolingEngineEntry 的
+    // keyCount === 0 分支）也只看那一份。固定写 `::key:0` 会让冷却永远
+    // 不被读取，配额耗尽后每轮都重撞同一堵墙。
+    const recorded = loadCooldownState(p).engineCooldowns.firecrawl;
     expect(recorded).toBeDefined();
     expect(recorded.until).toBeTruthy();
+    expect(loadCooldownState(p).engineCooldowns['firecrawl::key:0']).toBeUndefined();
   }, 30_000);
+});
+
+// 融合路径的冷却键必须落在「实际被使用的那把 key」上，且无密钥引擎要落在
+// 引擎级键上。两条都用一个函数（recordFusedCooldowns）实现，所以用进程内的
+// firecrawl 测，Windows 与 POSIX 都跑。
+describe('fused mode keys its cooldown records (cross-platform)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    cleanupTempDirs();
+  });
+
+  const now = new Date('2026-08-06T00:00:00.000Z');
+
+  /** 只留 firecrawl 参与融合，其余引擎全部关掉以免联网。 */
+  function onlyFirecrawl(engineSettings: EngineSettings): ModsearchConfig {
+    return {
+      aggregate: { mode: 'rrf' },
+      engines: {
+        firecrawl: engineSettings,
+        exa: { enabled: false },
+        keenable: { enabled: false },
+        anysearch: { enabled: false },
+        youcom: { enabled: false },
+        'antigravity-cli': { enabled: false },
+      },
+    };
+  }
+
+  it('records a fused failure on the key that actually ran, not key 0', async () => {
+    const p = path.join(tempDir('modsearch-fused-key-'), 'state.json');
+    // key0 已冷却：重排会把 key1 放到首位，失败必须记在 key1 上。
+    recordQuotaCooldown(
+      emptyCooldownState(),
+      'firecrawl',
+      new Error('out of credits'),
+      now,
+      p,
+      undefined,
+      0,
+    );
+    const seeded = loadCooldownState(p).engineCooldowns[cooldownStateKey('firecrawl', 0)];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 402,
+        statusText: 'Payment Required',
+        json: async () => ({}),
+        text: async () => '{"reason":"credits"}',
+      })),
+    );
+
+    await expect(
+      runSearch({
+        query: 'q',
+        config: onlyFirecrawl({ apiKey: 'key-0,key-1' }),
+        env: BARE_ENV,
+        timeoutMs: 20_000,
+        cooldown: buildCooldownController({}, { now, statePath: p }),
+      }),
+    ).rejects.toThrow(/Every engine/);
+
+    const state = loadCooldownState(p);
+    expect(state.engineCooldowns[cooldownStateKey('firecrawl', 1)]).toBeDefined();
+    // key0 的冷却原样保留，既没被 key1 的失败覆盖，也没被清掉。
+    expect(state.engineCooldowns[cooldownStateKey('firecrawl', 0)]).toEqual(seeded);
+  }, 30_000);
+
+  it('clears the fused key that succeeded, leaving key 0 cooling', async () => {
+    const p = path.join(tempDir('modsearch-fused-clear-'), 'state.json');
+    recordQuotaCooldown(
+      emptyCooldownState(),
+      'firecrawl',
+      new Error('out of credits'),
+      now,
+      p,
+      undefined,
+      0,
+    );
+    const seeded = loadCooldownState(p).engineCooldowns[cooldownStateKey('firecrawl', 0)];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({ results: [] }),
+        text: async () => '{}',
+      })),
+    );
+
+    await runSearch({
+      query: 'q',
+      config: onlyFirecrawl({ apiKey: 'key-0,key-1' }),
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+      cooldown: buildCooldownController({}, { now, statePath: p }),
+    });
+
+    const state = loadCooldownState(p);
+    // 成功的是重排后的 key1：只清 key1，不能连坐 key0。
+    expect(state.engineCooldowns[cooldownStateKey('firecrawl', 1)]).toBeUndefined();
+    expect(state.engineCooldowns[cooldownStateKey('firecrawl', 0)]).toEqual(seeded);
+  }, 30_000);
+
+  it('records a keyless fused engine at engine level so the next fused run skips it', async () => {
+    const p = path.join(tempDir('modsearch-fused-keyless-'), 'state.json');
+    const firecrawlCalls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: unknown) => {
+        if (String(url).includes('firecrawl')) {
+          firecrawlCalls.push(String(url));
+          return {
+            ok: false,
+            status: 402,
+            statusText: 'Payment Required',
+            json: async () => ({}),
+            text: async () => '{"reason":"credits"}',
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({ results: [] }),
+          text: async () => '{}',
+        };
+      }),
+    );
+    const config: ModsearchConfig = {
+      aggregate: { mode: 'rrf' },
+      engines: {
+        firecrawl: {},
+        // 第二个健康引擎让第二轮仍是一次融合（否则只剩冷却引擎时会退回链式，
+        // 看不见 skipped）。
+        exa: { apiKey: 'exa-key' },
+        keenable: { enabled: false },
+        anysearch: { enabled: false },
+        youcom: { enabled: false },
+        'antigravity-cli': { enabled: false },
+      },
+    };
+    const controller = buildCooldownController({}, { now, statePath: p });
+
+    const first = await runSearch({
+      query: 'q',
+      config,
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+      cooldown: controller,
+    });
+    expect(first.results[0].uncertainty).toEqual([]);
+    expect((first.results[0].warnings as string[]).join(' ')).not.toMatch(/firecrawl.*冷却/);
+    const saved = loadCooldownState(p);
+    expect(saved.engineCooldowns.firecrawl).toBeDefined();
+    expect(saved.engineCooldowns['firecrawl::key:0']).toBeUndefined();
+
+    const second = await runSearch({
+      query: 'q',
+      config,
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+      cooldown: controller,
+    });
+    // 冷却真的可见：第二轮把它当「未参与」跳过，而不是再撞一次墙。
+    expect(second.results[0].uncertainty).toEqual([]);
+    expect((second.results[0].warnings as string[]).join(' ')).toMatch(/firecrawl.*冷却/);
+    expect(second.results[0].status).toBe('ok');
+    const secondAttempts = second.results[0].attempts as EngineAttempt[];
+    expect(secondAttempts).toHaveLength(1);
+    expect(secondAttempts[0]).toMatchObject({ engine: 'exa', ok: true });
+    expect(secondAttempts[0].keyIndex).toBeUndefined();
+    expect(firecrawlCalls).toHaveLength(1);
+  }, 30_000);
+});
+
+describe('fused mode honours the run parameters', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  /** 只留 firecrawl 参与融合，其余引擎全部关掉以免联网。 */
+  const onlyFirecrawl: ModsearchConfig = {
+    aggregate: { mode: 'rrf' },
+    engines: {
+      firecrawl: {},
+      exa: { enabled: false },
+      keenable: { enabled: false },
+      anysearch: { enabled: false },
+      youcom: { enabled: false },
+      'antigravity-cli': { enabled: false },
+    },
+  };
+
+  it('caps the fused fanout at the run deadline instead of the aggregate default', async () => {
+    const firecrawl = findEngine('firecrawl') as Required<SearchEngine>;
+    // 一个无视信号、永不结算的引擎：只有 fanout 的总预算能结束等待。
+    vi.spyOn(firecrawl, 'execute').mockImplementation(() => new Promise(() => {}));
+    const startedAt = Date.now();
+    await expect(
+      runSearch({
+        query: 'q',
+        config: onlyFirecrawl,
+        env: BARE_ENV,
+        timeoutMs: 20_000,
+        // 配置里的融合预算是 8 秒，这次运行只肯等 150 毫秒。
+        deadlineMs: 150,
+      }),
+    ).rejects.toThrow(/Every engine/);
+    // 旧行为会跑满 8 秒；松上限只为不把慢机器判成失败。
+    expect(Date.now() - startedAt).toBeLessThan(4_000);
+  }, 20_000);
+
+  it('hands model, extra prompt and workdir to every fused engine', async () => {
+    const firecrawl = findEngine('firecrawl') as Required<SearchEngine>;
+    const seen: Array<{ model?: string; extraPrompt?: string; workdir?: string }> = [];
+    vi.spyOn(firecrawl, 'execute').mockImplementation(async (request) => {
+      seen.push({
+        model: request.model,
+        extraPrompt: request.extraPrompt,
+        workdir: request.workdir,
+      });
+      return {
+        result: { summary: 's', items: [], uncertainty: [] },
+        meta: { conversationId: null, durationSeconds: 0, usage: null },
+      };
+    });
+
+    await runSearch({
+      query: 'q',
+      model: 'run-model',
+      prompt: 'be strict',
+      workdir: '/tmp/work',
+      config: onlyFirecrawl,
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+    });
+
+    expect(seen).toEqual([
+      { model: 'run-model', extraPrompt: 'be strict', workdir: '/tmp/work' },
+    ]);
+  }, 20_000);
+
+  it('floors a fractional aggregate deadline instead of throwing RangeError', async () => {
+    const firecrawl = findEngine('firecrawl') as Required<SearchEngine>;
+    vi.spyOn(firecrawl, 'execute').mockImplementation(() => new Promise(() => {}));
+    const startedAt = Date.now();
+    await expect(
+      runSearch({
+        query: 'q',
+        config: { ...onlyFirecrawl, aggregate: { mode: 'rrf', deadlineMs: 50.5 } },
+        env: BARE_ENV,
+        timeoutMs: 20_000,
+      }),
+    ).rejects.toThrow(/Every engine/);
+    // 旧实现把 50.5 原样交给 AbortSignal.timeout，立刻抛 RangeError。
+    expect(Date.now() - startedAt).toBeLessThan(4_000);
+  }, 20_000);
+
+  it('truncates the fused union to maxResults', async () => {
+    // rrf 把并集交回来：两个引擎各给 2 条，不截断就是 4 条，
+    // --max-results 2 形同虚设，还直接撑大模型上下文。
+    const firecrawl = findEngine('firecrawl') as Required<SearchEngine>;
+    const keenable = findEngine('keenable') as Required<SearchEngine>;
+    const answers = (prefix: string) => async () => ({
+      result: {
+        summary: '',
+        items: [1, 2].map((n) => ({
+          title: `${prefix}${n}`,
+          url: `https://${prefix}.example/${n}`,
+          snippet: '',
+        })),
+        uncertainty: [],
+      },
+      meta: { conversationId: null, durationSeconds: 0, usage: null },
+    });
+    vi.spyOn(firecrawl, 'execute').mockImplementation(answers('fc'));
+    vi.spyOn(keenable, 'execute').mockImplementation(answers('kn'));
+
+    const result = await runSearch({
+      query: 'q',
+      maxResults: 2,
+      config: {
+        aggregate: { mode: 'rrf' },
+        engines: {
+          firecrawl: {},
+          keenable: {},
+          exa: { enabled: false },
+          anysearch: { enabled: false },
+          youcom: { enabled: false },
+          'antigravity-cli': { enabled: false },
+        },
+      },
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+    });
+
+    expect(result.results[0].items).toHaveLength(2);
+  }, 20_000);
 });
 
 describe('engine spend surfaces on the attempt', () => {
@@ -707,6 +1107,26 @@ describe('engine spend surfaces on the attempt', () => {
     expect(attempt.credits).toBeUndefined();
   });
 
+  it('normalizes a missing model to an empty string instead of dropping the key', async () => {
+    // output-schema 承诺「没有模型时是空字符串」。exa 没有 defaultModel，
+    // 之前直接把 undefined 放进返回对象，JSON 序列化后这个键整个消失，
+    // 按契约判 model === '' 的消费者拿到的是 undefined。
+    stubFetchJson({
+      results: [{ title: 'A', url: 'https://a.example.com/p', highlights: ['h'] }],
+      costDollars: { total: 0.001 },
+    });
+    const result = await runSearch({
+      query: 'q',
+      engine: 'exa',
+      config: { engines: { exa: { apiKey: 'k' } } },
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+    });
+    expect(result.results[0].model).toBe('');
+    // 真正的差别在序列化之后：undefined 会被 JSON 丢掉，'' 不会。
+    expect(JSON.parse(JSON.stringify(result.results[0]))).toHaveProperty('model', '');
+  });
+
   it('carries firecrawl credits onto the attempt, and no cost', async () => {
     stubFetchJson({
       success: true,
@@ -746,5 +1166,371 @@ describeSpawn('routing facts cannot be faked by an engine', () => {
     expect(result.results[0].engine).toBe('antigravity-cli');
     expect(result.results[0].model).toBe('gemini-3.8-flash-low');
     expect(result.results[0].durationSeconds).toBeLessThan(100);
+  }, 30_000);
+});
+
+// 进程内等价用例：Windows 上假 CLI 不可执行，但链式契约不能因此失去覆盖。
+describe('chain contracts hold over in-process engines (cross-platform)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    cleanupTempDirs();
+  });
+
+  it('a forced --engine never silently falls back to another engine', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: unknown) => {
+        calls.push(String(url));
+        if (String(url).includes('exa')) {
+          return new Response('upstream exploded', {
+            status: 500,
+            headers: { 'content-type': 'text/plain' },
+          });
+        }
+        return new Response(JSON.stringify({ success: true, data: { web: [] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+    const error = await runSearch({
+      query: 'q',
+      engine: 'exa',
+      config: { engines: { exa: { apiKey: 'exa-key' }, firecrawl: {} } },
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+    }).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('exa');
+    expect(String((error as Error).message)).toMatch(/exa/);
+  });
+
+  it('a whole-run deadline skips engines after it is used up and caps the next engine budget', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: unknown, init: RequestInit) => {
+        calls.push(String(url));
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener(
+            'abort',
+            () =>
+              // 稍晚一点才拒绝：让剩余预算确定归零，后一个引擎被确定性跳过。
+              setTimeout(
+                () => reject(new DOMException('The operation was aborted.', 'AbortError')),
+                25,
+              ),
+            { once: true },
+          );
+        });
+      }),
+    );
+    const startedAt = Date.now();
+    const error = await runSearch({
+      query: 'q',
+      config: {
+        aggregate: { mode: 'chain', engineOrder: ['exa', 'firecrawl'] },
+        engines: {
+          exa: { apiKey: 'exa-key' },
+          firecrawl: {},
+          keenable: { enabled: false },
+          anysearch: { enabled: false },
+          youcom: { enabled: false },
+          'antigravity-cli': { enabled: false },
+          tavily: { enabled: false },
+        },
+      },
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+      deadlineMs: 120,
+    }).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(Date.now() - startedAt).toBeLessThan(4_000);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('exa');
+    const attempts = (error as { attempts?: EngineAttempt[] }).attempts ?? [];
+    const exa = attempts.find((attempt) => attempt.engine === 'exa');
+    const firecrawl = attempts.find((attempt) => attempt.engine === 'firecrawl');
+    expect(exa).toMatchObject({ ok: false });
+    expect(exa?.error).toMatch(/timed out/i);
+    expect(firecrawl).toMatchObject({ ok: false, durationSeconds: null });
+    expect(firecrawl?.error).toMatch(/deadline of 120 ms was used up/i);
+  });
+
+  it('chain quota cooldown records, clears on success, and can be switched off (cross-platform)', async () => {
+    const p = path.join(tempDir('modsearch-chain-cooldown-'), 'state.json');
+    const now = new Date('2026-08-06T00:00:00.000Z');
+    const controller = buildCooldownController({}, { now, statePath: p });
+    const config: ModsearchConfig = { engines: { exa: { apiKey: 'exa-key' } } };
+    const quotaResponse = () =>
+      new Response(JSON.stringify({ error: 'out of credits', reason: 'credits' }), {
+        status: 402,
+        headers: { 'content-type': 'application/json' },
+      });
+    vi.stubGlobal('fetch', vi.fn(async () => quotaResponse()));
+    await expect(
+      runSearch({
+        query: 'q',
+        engine: 'exa',
+        config,
+        env: BARE_ENV,
+        timeoutMs: 20_000,
+        cooldown: controller,
+      }),
+    ).rejects.toThrow(/Every engine|exa/i);
+    expect(
+      Object.keys(loadCooldownState(p).engineCooldowns).some((key) => key.startsWith('exa')),
+    ).toBe(true);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              results: [{ title: 'A', url: 'https://a.example.com/p', highlights: ['h'] }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      ),
+    );
+    const ok = await runSearch({
+      query: 'q',
+      engine: 'exa',
+      config,
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+      cooldown: controller,
+    });
+    expect(ok.results[0].status).toBe('ok');
+    expect(
+      Object.keys(loadCooldownState(p).engineCooldowns).some((key) => key.startsWith('exa')),
+    ).toBe(false);
+
+    const offPath = path.join(tempDir('modsearch-chain-cooldown-off-'), 'state.json');
+    vi.stubGlobal('fetch', vi.fn(async () => quotaResponse()));
+    await expect(
+      runSearch({
+        query: 'q',
+        engine: 'exa',
+        config: { ...config, cooldown: 'off' },
+        env: BARE_ENV,
+        timeoutMs: 20_000,
+        cooldown: undefined,
+      }),
+    ).rejects.toThrow();
+    expect(fs.existsSync(offPath)).toBe(false);
+  });
+
+  it('routing facts cannot be spoofed by an in-process engine', async () => {
+    const exa = findEngine('exa') as Required<SearchEngine>;
+    vi.spyOn(exa, 'execute').mockResolvedValue({
+      result: {
+        summary: 's',
+        items: [],
+        uncertainty: [],
+        source: 'x',
+        engine: 'spoofed',
+        model: 'spoof-model',
+        durationSeconds: 999,
+      },
+      meta: { conversationId: null, durationSeconds: 0, usage: null },
+    } as never);
+    const result = await runSearch({
+      query: 'q',
+      engine: 'exa',
+      config: { engines: { exa: { apiKey: 'exa-key' } } },
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+    });
+    expect(result.results[0].source).toBe('web');
+    expect(result.results[0].engine).toBe('exa');
+    expect(result.results[0].model).not.toBe('spoof-model');
+    expect(result.results[0].durationSeconds).toBeLessThan(100);
+  });
+});
+
+describe('fused attempts, spend and routing warnings (cross-platform)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    cleanupTempDirs();
+  });
+
+  const now = new Date('2026-08-06T00:00:00.000Z');
+
+  function fusedFetch() {
+    return vi.fn(async (url: unknown) => {
+      if (String(url).includes('firecrawl')) {
+        return new Response(JSON.stringify({ error: 'out of credits', reason: 'credits' }), {
+          status: 402,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          results: [{ title: 'A', url: 'https://a.example.com/p', highlights: ['h'] }],
+          costDollars: { total: 0.007 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+  }
+
+  function disabledOthers(): ModsearchConfig['engines'] {
+    return {
+      keenable: { enabled: false },
+      anysearch: { enabled: false },
+      youcom: { enabled: false },
+      'antigravity-cli': { enabled: false },
+      tavily: { enabled: false },
+    };
+  }
+
+  it('reports fused attempts, spend and routing warnings consistently', async () => {
+    const p = path.join(tempDir('modsearch-fused-contract-'), 'state.json');
+    const controller = buildCooldownController({}, { now, statePath: p });
+    vi.stubGlobal('fetch', fusedFetch());
+    const config: ModsearchConfig = {
+      engine: 'exa-typo',
+      aggregate: { mode: 'rrf' },
+      engines: { ...disabledOthers(), exa: { apiKey: 'exa-key' }, firecrawl: {} },
+    };
+    const result = await runSearch({
+      query: 'q',
+      config,
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+      cooldown: controller,
+    });
+    const entry = result.results[0];
+    expect(entry.status).toBe('degraded');
+    expect(entry.engine).toBe('exa');
+    const attempts = entry.attempts as EngineAttempt[];
+    expect(attempts).toHaveLength(2);
+    const ok = attempts.find((attempt) => attempt.engine === 'exa');
+    expect(ok).toMatchObject({ engine: 'exa', ok: true, cost: 0.007 });
+    expect(ok?.credits).toBeUndefined();
+    expect(typeof ok?.durationSeconds).toBe('number');
+    expect(ok?.keyIndex).toBeUndefined();
+    const failed = attempts.find((attempt) => attempt.engine === 'firecrawl');
+    expect(failed).toMatchObject({ engine: 'firecrawl', ok: false });
+    expect(failed?.error).toMatch(/credits|out of credits/i);
+    expect(failed?.cost).toBeUndefined();
+    expect(failed?.credits).toBeUndefined();
+    expect(typeof failed?.durationSeconds).toBe('number');
+    expect(JSON.stringify(entry)).toContain('0.007');
+    const warnings = (entry.warnings as string[]).join(' ');
+    expect(warnings).toMatch(/firecrawl/);
+    expect(warnings).toMatch(/cooling until/);
+    expect(warnings).toMatch(/Unknown engine "exa-typo"/);
+    expect(entry.uncertainty).toEqual([]);
+  }, 30_000);
+
+  it('tags fused multi-key attempts with the original key index they actually used', async () => {
+    const p = path.join(tempDir('modsearch-fused-contract-keys-'), 'state.json');
+    recordQuotaCooldown(
+      emptyCooldownState(),
+      'firecrawl',
+      new Error('out of credits'),
+      now,
+      p,
+      undefined,
+      0,
+    );
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: unknown, init?: RequestInit) => {
+        calls.push(String(url));
+        if (String(url).includes('firecrawl')) {
+          return new Response(JSON.stringify({ reason: 'credits' }), {
+            status: 402,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            results: [{ title: 'A', url: 'https://a.example.com/p', highlights: ['h'] }],
+            costDollars: { total: 0.003 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }),
+    );
+    const config: ModsearchConfig = {
+      aggregate: { mode: 'rrf' },
+      engines: {
+        ...disabledOthers(),
+        exa: { apiKey: 'exa-key' },
+        firecrawl: { apiKey: 'key-0,key-1' },
+      },
+    };
+    const result = await runSearch({
+      query: 'q',
+      config,
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+      cooldown: buildCooldownController({}, { now, statePath: p }),
+    });
+    const entry = result.results[0];
+    expect(entry.uncertainty).toEqual([]);
+    const attempts = entry.attempts as EngineAttempt[];
+    const failed = attempts.find((attempt) => attempt.engine === 'firecrawl');
+    const ok = attempts.find((attempt) => attempt.engine === 'exa');
+    expect(failed).toMatchObject({ engine: 'firecrawl', ok: false, keyIndex: 1 });
+    expect(failed?.error).toMatch(/credits/i);
+    expect(ok).toMatchObject({ engine: 'exa', ok: true, cost: 0.003 });
+    expect(ok?.keyIndex).toBeUndefined();
+    // 实际参与尝试的只有 exa 与 firecrawl 各一次。
+    expect(calls).toHaveLength(2);
+  }, 30_000);
+
+  it('rrf failure text from anysearch never carries the API key', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: unknown) => {
+        if (String(url).includes('anysearch')) {
+          return new Response('abcd1234<html>x-api-key header</html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            results: [{ title: 'A', url: 'https://a.example.com/p', highlights: ['h'] }],
+            costDollars: { total: 0.007 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }),
+    );
+    const config: ModsearchConfig = {
+      aggregate: { mode: 'rrf' },
+      engines: {
+        ...disabledOthers(),
+        exa: { apiKey: 'exa-key' },
+        firecrawl: { enabled: false },
+        anysearch: { apiKey: 'abcd1234' },
+      },
+    };
+    const result = await runSearch({
+      query: 'evidence query',
+      config,
+      env: BARE_ENV,
+      timeoutMs: 20_000,
+    });
+    const text = JSON.stringify(result.results[0]);
+    expect(text).toContain('not valid JSON');
+    expect(text).not.toContain('abcd1234');
   }, 30_000);
 });

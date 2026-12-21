@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { allEngines, enginesForRole } from './index.ts';
+import { allEngines, enginesForRole, findEngine, listEngines, listSearchEngines } from './index.ts';
 
 // 本文件守护引擎能力模型的基线：能力声明与实现必须一致。
 // Task 3 落地了 native；Task 4 给 firecrawl/keenable 补了抓页。
@@ -31,5 +31,17 @@ describe('引擎能力模型基线', () => {
 
   it('native 出现在抓页引擎里', () => {
     expect(enginesForRole('fetch').map((engine) => engine.name)).toContain('native');
+  });
+
+  it('listSearchEngines 只列能搜索的引擎，面向用户的清单用它', () => {
+    // 它必须与角色过滤同源，不能是另一份手写清单。
+    expect(listSearchEngines()).toEqual(enginesForRole('search').map((engine) => engine.name));
+    expect(listSearchEngines()).toContain('anysearch');
+    expect(listSearchEngines()).not.toContain('native');
+    // 全表确实多出 native：这条差异是 -e 帮助过去误导用户的来源。
+    expect(listEngines()).toContain('native');
+    for (const name of listSearchEngines()) {
+      expect(findEngine(name)?.roles).toContain('search');
+    }
   });
 });

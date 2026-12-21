@@ -51,6 +51,22 @@ export interface FetchChainResult {
 /** 单次抓取的预算，与 firecrawl 云端抓页的默认超时对齐。 */
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+/**
+ * 抓页引擎的尝试顺序。
+ *
+ * 配置文件是手写的：`fetchEngines` 完全可能是字符串、数字或含非字符串项的
+ * 数组。直接对它调 `.map` / `.some` 会在 `hasFetchEngine` 里抛 TypeError，
+ * 而那个函数正是宿主 `WebFetchProvider.available()` 的入口——一次坏配置会
+ * 让整个 provider 解析失败。非数组一律回落到角色默认，数组里的非字符串项
+ * 逐个忽略，与本文件其它顺序读取的宽容度一致。
+ */
+function orderOf(config: FetchChainConfig): string[] {
+  if (!Array.isArray(config.fetchEngines)) {
+    return ROLE_PREFERENCE.fetch;
+  }
+  return config.fetchEngines.filter((name) => typeof name === 'string');
+}
+
 export async function runFetchChain(
   config: FetchChainConfig,
   env: NodeJS.ProcessEnv,
@@ -65,7 +81,7 @@ export async function runFetchChain(
     throw new Error('抓取已取消。');
   }
 
-  const order = config.fetchEngines ?? ROLE_PREFERENCE.fetch;
+  const order = orderOf(config);
   const candidates = order
     .map((name) => findEngine(name))
     .filter((engine): engine is SearchEngine => engine !== undefined)
@@ -161,7 +177,7 @@ export async function runFetchChain(
  * 执行时却没有引擎」是这类插件最常见的静默失效：两处各写一套判定就会分叉。
  */
 export function hasFetchEngine(config: FetchChainConfig, env: NodeJS.ProcessEnv): boolean {
-  const order = config.fetchEngines ?? ROLE_PREFERENCE.fetch;
+  const order = orderOf(config);
   return order.some((name) => {
     const engine = findEngine(name);
     return engine !== undefined && engineCanFetch(engine, config, env);

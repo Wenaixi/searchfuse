@@ -256,6 +256,20 @@ describe('firecrawl error classification', () => {
     ).rejects.toThrow(/config set firecrawl\.apiKey/);
   });
 
+  it('redacts a key echoed by a 200 non-JSON body before throwing', async () => {
+    const key = 'abcd1234';
+    // V8 只引用正文前 10 个字符：密钥放在开头，旧实现才真的会泄出它。
+    mockFetchJson({}, { text: `${key}<html>authorization header</html>` });
+    const error = await executeFirecrawl({
+      mode: 'search',
+      query: 'q',
+      timeoutMs: 30_000,
+      settings: { apiKey: key },
+    }).catch((caught: unknown) => caught);
+    expect((error as Error).message).toMatch(/not valid JSON/);
+    expect((error as Error).message).not.toContain(key);
+  });
+
   it('explains a keyless 401 without claiming an API key was rejected', async () => {
     mockFetchJson({ error: 'unauthorized' }, { ok: false, status: 401, text: 'unauthorized' });
     const request = executeFirecrawl({
@@ -295,6 +309,40 @@ describe('timeout clamping', () => {
     });
     const sent = JSON.parse(calls[0].init.body as string);
     expect(sent.timeout).toBe(1000);
+  });
+
+  it('does not raise the local cancel budget to the request-body floor when fetching', async () => {
+    // 请求体 timeout 受 Firecrawl 契约约束（最低 1000），但本地中止必须按真实
+    // 剩余预算走，否则抓页链的最后一个引擎会越过整条链的截止时间。
+    const engine = resolveEngine('firecrawl');
+    const startedAt = Date.now();
+    let abortedAt = 0;
+    let sent: Record<string, unknown> | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init: RequestInit) => {
+        sent = JSON.parse(init.body as string);
+        await new Promise<never>((_resolve, reject) => {
+          init.signal?.addEventListener(
+            'abort',
+            () => {
+              abortedAt = Date.now();
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            },
+            { once: true },
+          );
+        });
+      }),
+    );
+
+    const error = await engine
+      .fetch!('https://example.com/article', { settings: {}, timeoutMs: 50 })
+      .catch((caught: unknown) => caught);
+
+    expect((error as Error).message).toMatch(/timed out/);
+    expect(sent?.timeout).toBe(1000);
+    // 旧实现把本地信号也抬到 1000ms。
+    expect(abortedAt - startedAt).toBeLessThan(800);
   });
 });
 
@@ -376,29 +424,69 @@ describe('firecrawl 抓页', () => {
     expect((error as Error).message).toMatch(/private|私有|reserved/i);
   });
 
-  it('放行后私有网段才真的发请求', async () => {
-    const calls = mockFetchJson({ success: true, data: { markdown: 'sent' } });
+  it('allowPrivateNetwork 打开也绝不放行：私有网段永不发给云端', async () => {
+    const calls = mockFetchJson({ success: true, data: { markdown: 'never sent' } });
 
-    await engine.fetch!('http://127.0.0.1:8080/internal', options({ allowPrivateNetwork: true }));
+    const error = await engine
+      .fetch!('http://127.0.0.1:8080/internal', options({ allowPrivateNetwork: true }))
+      .catch((caught: unknown) => caught);
 
-    expect(calls).toHaveLength(1);
+    // 这个开关只影响本地抓取器；内网地址发给云端只有泄露，没有收益。
+    expect(calls).toHaveLength(0);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/private|私有|reserved/i);
+  });
+
+  it('尾点元数据主机名不会发给云端', async () => {
+    const calls = mockFetchJson({ success: true, data: { markdown: 'never sent' } });
+
+    const error = await engine
+      .fetch!('http://metadata.google.internal./', options({ allowPrivateNetwork: true }))
+      .catch((caught: unknown) => caught);
+
+    expect(calls).toHaveLength(0);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/受限|元数据|metadata|私有|blocked|拒绝/i);
+  });
+
+  it('域名解析到私有段时不发请求：只在内网解析的主机名也不交给云端', async () => {
+    const calls = mockFetchJson({ success: true, data: { markdown: 'never sent' } });
+    lookupMock.mockResolvedValueOnce([{ address: '10.0.0.5', family: 4 }]);
+
+    const error = await engine
+      .fetch!('https://wiki.corp.example/article', options())
+      .catch((caught: unknown) => caught);
+
+    expect(calls).toHaveLength(0);
+    expect((error as Error).message).toMatch(/私有|private|reserved/i);
   });
 
   it('响应 options.signal 的取消', async () => {
     vi.stubGlobal(
       'fetch',
-      (_url: string, init: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
+      (_url: string, init: RequestInit) => {
+        // 真实 fetch 对已中止的信号立即拒绝；桩必须复现这一点：DNS 预检
+        // 在请求之前还有一次 await，abort 可能恰好落在那段里。
+        if (init.signal?.aborted) {
+          return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+        }
+        return new Promise<Response>((_resolve, reject) => {
           init.signal?.addEventListener('abort', () =>
             reject(new DOMException('The operation was aborted.', 'AbortError')),
           );
-        }),
+        });
+      },
     );
 
     const controller = new AbortController();
     const pending = engine.fetch!(page, options({ signal: controller.signal }));
     controller.abort();
 
-    await expect(pending).rejects.toThrow(/firecrawl timed out/);
+    const error = await pending.then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect((error as Error).message).toMatch(/firecrawl cancelled\./);
+    expect((error as Error).message).not.toMatch(/timed out/);
   });
 });

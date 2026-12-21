@@ -6,6 +6,7 @@
         "lib": ["ES2022", "DOM"],
         "types": ["node"],
         "strict": true,
+        "noUnusedLocals": true,
         "skipLibCheck": true,
         "forceConsistentCasingInFileNames": true,
         "allowImportingTsExtensions": false,

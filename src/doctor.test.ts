@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ROLES } from './config.ts';
+import { ROLES, setConfigValue } from './config.ts';
 import { formatDoctorReport, MIN_NODE, runDoctor } from './doctor.ts';
 import {
   BARE_ENV,
@@ -198,6 +198,25 @@ describe('doctor: config file', () => {
   });
 });
 
+describe('doctor: private network switch', () => {
+  afterEach(() => cleanupTempDirs());
+
+  it('reports it blocked by default when the file never set it', () => {
+    // 它决定本地抓取器能不能连内网，是排查抓页目标被判定的第一入口。
+    const report = runDoctor({ config: {}, env: BARE_ENV, statePath: tempConfigPath() });
+    expect(report.privateNetwork).toEqual({ allowed: false, source: 'default' });
+    expect(formatDoctorReport(report)).toContain('private network: blocked (default)');
+  });
+
+  it('reports an explicit true from the config file with its source', () => {
+    const p = tempConfigPath();
+    setConfigValue('allowPrivateNetwork', 'true', p);
+    const report = runDoctor({ env: BARE_ENV, configPath: p, statePath: tempConfigPath() });
+    expect(report.privateNetwork).toEqual({ allowed: true, source: 'file' });
+    expect(formatDoctorReport(report)).toContain('private network: allowed (from config file)');
+  });
+});
+
 describe('doctor: rendering', () => {
   afterEach(() => cleanupTempDirs());
 
@@ -329,6 +348,49 @@ describe('doctor: aggregate and MCP sections', () => {
     expect(text).toContain('MCP');
     // 报告是静态的，不能让人误以为它验证过连接。
     expect(text).toContain('live connection results appear in the plugin log');
+  });
+
+  it('masks credentials embedded in MCP server URLs in both output formats', () => {
+    // 报告被设计成可安全粘进 issue：user:pass 不能出现在 --json 或文本里。
+    const report = runDoctor({
+      config: {
+        mcp: { secret: { transport: 'streamable-http', url: 'https://user:hunter2-secret@example.com/mcp' } },
+      },
+      env: BARE_ENV,
+    });
+    expect(report.mcp.servers.find((s) => s.key === 'secret')?.url).toBe(
+      'https://***@example.com/mcp',
+    );
+    expect(JSON.stringify(report)).not.toContain('hunter2-secret');
+    expect(formatDoctorReport(report)).not.toContain('hunter2-secret');
+  });
+
+  it('masks query-string credentials in MCP URLs in both output formats', () => {
+    for (const [url, secrets] of [
+      ['https://mcp.example.test/mcp?api_key=hunter2-secret', ['hunter2-secret']],
+      ['https://mcp.example.test/mcp?access_token=supersecretvalue123', ['supersecretvalue123']],
+      ['https://mcp.example.test/mcp?api_key=abc123', ['abc123']],
+      ['https://mcp.example.test/mcp?foo=customsecretvalue123', ['customsecretvalue123']],
+      [
+        'https://user:p@ss@mcp.example.test/mcp?api_key=hunter2-secret&foo=customsecretvalue123#frag',
+        ['hunter2-secret', 'customsecretvalue123', 'user:p', 'p@ss'],
+      ],
+    ] as const) {
+      const report = runDoctor({
+        config: { mcp: { q: { transport: 'streamable-http', url } } },
+        env: BARE_ENV,
+      });
+      const shown = report.mcp.servers.find((s) => s.key === 'q')?.url;
+      expect(shown, url).toContain('[redacted]');
+      if (url.includes('user:p')) {
+        expect(shown).toContain('***@');
+      }
+      for (const secret of secrets) {
+        expect(shown, url).not.toContain(secret);
+        expect(JSON.stringify(report), url).not.toContain(secret);
+        expect(formatDoctorReport(report), url).not.toContain(secret);
+      }
+    }
   });
 
   it('falls back to the default MCP set when the user configured none', () => {

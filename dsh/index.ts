@@ -8,8 +8,9 @@
 // ../dist/main.js 拉起：不走 PATH 查找，不用 npx，插件与它的引擎版本
 // 锁定在一起。
 //
-// 2026-11-29：抓页与 X 搜索两条产品线已移除，`x_search` / `read_page`
-// 不再注册；现在只有 `web_search` 与各引擎的独立工具。
+// 2026-11-29：X 搜索已移除，`x_search` 不再注册。抓页已于 0.4.0 恢复，
+// 现由下方的 registerFetchProvider 注册为宿主的 web_fetch provider；搜索侧
+// 只剩 `web_search` 与各引擎的独立工具。
 //
 // 通过 cordis.patch.yml 的条目加载（见 package.json 的 `dsh.bundle` manifest）：
 // 一条条目挂载本插件，另一条把 `web` seam 的 `searchProvider` 指向它。引擎、
@@ -59,8 +60,9 @@ const OWN_TOOL_BACKSTOP_MS = OWN_TOOL_DEADLINE_MS + 20_000;
 // HTTP 请求的墙钟上限。服务端自己有整轮 deadline（默认 180 秒），这里比它
 // 多留一点余量，免得客户端先放弃、把一个仍在正常工作的轮次掐断。
 // 该值现在是三宿主共用的单一来源，见 `serveLinkModule()`。
-// provider 路径运行在 tool-web 的预算之下（随包发布的搜索路由是 60 秒）：
-// 单个引擎给 40 秒，就能在 55 秒的一整轮里给一次快速回退留出余地。
+// provider 路径运行在 tool-web 的预算之下（随包发布的搜索路由默认 60 秒）：
+// DSH 下最终 deadline 会被截到 55 秒，好给一次快速回退留余地；CLI 路径不受
+// 影响，配置文件里的值完整生效（见 src/config.ts 的 aggregateDeadlineMs）。
 /**
  * 插件多久重新检查一次配置文件的 mtime。文件很小，stat 也很便宜；几秒钟
  * 足够短，用户刚保存完一个服务器，下一轮就期望看到它的工具。
@@ -81,6 +83,13 @@ const MCP_RETRY_DELAY_MS = 30_000;
 
 const PROVIDER_TIMEOUT_MS = 40_000;
 const PROVIDER_DEADLINE_MS = 55_000;
+/**
+ * 宿主 `web_search` 的默认协作式预算（bundle 里 tool-web 的
+ * `searchTimeoutMs`）。插件读不到宿主解析后的预算，只能按官方默认值保守对齐。
+ */
+const HOST_SEARCH_BUDGET_MS = 60_000;
+/** 预留给宿主收尾与结果渲染的余量。 */
+const HOST_BUDGET_MARGIN_MS = 5_000;
 
 /**
  * 宽松的对象类型别名。
@@ -161,6 +170,24 @@ function caughtCode(error: unknown): string {
     if (typeof code === 'string') return code;
   }
   return '';
+}
+
+/**
+ * 沿 cause 链收集错误文本。
+ *
+ * 模块加载失败时，外层错误往往只是一句笼统的包装（例如测试框架说
+ * 「mock 出错」），真正的原因在 `cause` 里。只取最外层 message 会把
+ * 「为什么加载不了」弄丢，用户和日志都无从下手。
+ */
+function errorChainMessage(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth += 1) {
+    const text = current instanceof Error ? current.message : String(current);
+    if (text !== '' && !parts.includes(text)) parts.push(text);
+    current = current instanceof Error ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return parts.join(' <- ') || 'unknown reason';
 }
 
 export const name = 'modsearch';
@@ -287,8 +314,8 @@ function hostStatuses(config: Bag): Bag {
     // dsh 宿主本身不需要落地文件：它就是当前这个进程，接没接上由「这个
     // 插件有没有被加载」自己说明，不必再查一遍磁盘。
     enabled: {
-      claudeCode: config.hosts?.claudeCode?.enabled !== false,
-      omp: config.hosts?.omp?.enabled !== false,
+      claudeCode: coerceBoolean(config.hosts?.claudeCode?.enabled) ?? true,
+      omp: coerceBoolean(config.hosts?.omp?.enabled) ?? true,
     },
   };
 }
@@ -299,7 +326,9 @@ export function apply(ctx: any, config: Bag = {}): void {
   // 路由与工具仍是 Web 用户要用的。配置变化后由下面的监视器重新评估。
   const hostProvidersEnabled = (): boolean => {
     try {
-      return readModsearchConfig().hosts?.dsh?.enabled !== false;
+      // 与 hosts sync 同一判据：手写的 "false" 字符串也算关闭，而不是被
+      // `!== false` 当成开启。
+      return coerceBoolean(readModsearchConfig().hosts?.dsh?.enabled) ?? true;
     } catch {
       // 读不到就当开启：装这个插件就是为了接管搜索，读配置失败不该整体失效。
       return true;
@@ -326,7 +355,7 @@ export function apply(ctx: any, config: Bag = {}): void {
   // 两条热重载入口。它们登记在下面唯一的那套监视器上：插件自己拥有
   // ~/.searchfuse/config.json，宿主的 profile 重载信号永远不会为它触发，所以
   // 只能自己定时看一看。
-  const reloaders: Array<() => void> = [];
+  const reloaders: Array<() => void | Promise<void>> = [];
   // MCP 服务器，在 ~/.searchfuse/config.json 的 `mcp` 下配置。协议实现作为
   // 独立的构建模块发布，因为本文件是手写的 JavaScript，无法导入 TypeScript
   // 源码。
@@ -349,7 +378,12 @@ export function apply(ctx: any, config: Bag = {}): void {
       syncHostProviders();
       for (const reload of reloaders) {
         try {
-          reload();
+          const pending = reload();
+          if (pending !== undefined && typeof pending.then === 'function') {
+            pending.catch((error) => {
+              console.error(`[searchfuse] config reload failed: ${caughtMessage(error)}`);
+            });
+          }
         } catch (error) {
           console.error(`[searchfuse] config reload failed: ${caughtMessage(error)}`);
         }
@@ -373,7 +407,22 @@ export function apply(ctx: any, config: Bag = {}): void {
   // 两处读写（GET 的 doctor 分支、POST 保存后的清空）共用，而那条路由
   // 住在作用域 ctx 里。归零比搬家改动小，且语义正确——卸载即失效。
   if (typeof ctx.effect === 'function') {
+    // 本实例的就绪探测取消器。disposer 用闭包捕获的这一份，绝不读模块级槽位：
+    // 宿主原地重载时旧实例的 disposer 可能在新实例 apply 之后才执行，读槽位
+    // 会误杀新实例正在跑的探测。
+    const readinessAbort = new AbortController();
+    readinessAbortSlot = readinessAbort;
     ctx.effect(() => () => {
+      // 代次号：探测是 async 的，卸载不会取消在飞的那一次；它回来时必须
+      // 发现自己已过期，不能把上一代的结果写回模块级缓存（宿主原地重载
+      // 插件但不重新求值模块，缓存会活过自己的 fiber，下一代在 TTL 内
+      // 直接复用上一代的结果）。
+      //
+      // abort：代次号只丢弃结果，不终止子进程。把 signal 交给 run 的 spawn
+      // 才能真正杀掉 doctor 子进程，不让它在卸载后活到自然结束。
+      readinessAbort.abort();
+      if (readinessAbortSlot === readinessAbort) readinessAbortSlot = null;
+      readinessEpoch += 1;
       readinessCache = null;
     }, 'modsearch: readiness cache');
   }
@@ -385,34 +434,8 @@ export function apply(ctx: any, config: Bag = {}): void {
         console.error(`[searchfuse] settings card route skipped: ${error}`);
       }
     });
-    // 从 rc.7 到 0.1.6-alpha.1，设置页是按已服务的 settings 命名空间来分发插件
-    // 卡片的：只有当卡片的槽位键匹配上宿主应答过的命名空间，卡片才会被渲染。
-    // 这里注册的命名空间是个空的透传，因为它的全部职责就是让卡片可被分发。
-    // 值仍然留在上面那条路由背后的配置文件里。schema 按这个 seam 实际会对它
-    // 调用的东西做了鸭子类型：可调用，加上 toJSON，于是本插件不需要导入任何
-    // dsh 包就能描述「什么都没有」。
-    //
-    // 0.1.6-alpha.2 把卡片挪到了 Plugins 页，按包名索引；0.1.7 又移除了注册表：
-    // 它的 settings 服务只列出 `.volatile()` 的 Config 字段，而本插件一个都没
-    // 有。没有 register 的宿主在这里没什么可服务的，于是这个命名空间被静默
-    // 跳过。
-    ctx.inject(['settings'], (scope: any) => {
-      if (typeof scope.settings.register !== 'function') {
-        return;
-      }
-      try {
-        const passThrough: Bag & { toJSON?: () => unknown } = (value: unknown) => ({
-          ...((value ?? {}) as Bag),
-        });
-        passThrough.toJSON = () => ({
-          uid: 0,
-          refs: { 0: { type: 'object', meta: { default: {} }, dict: {} } },
-        });
-        scope.settings.register('modsearch', passThrough, { base: {} });
-      } catch (error) {
-        console.error(`[searchfuse] settings namespace skipped: ${error}`);
-      }
-    });
+    // 0.3 线 SettingsForms 没有 register：卡片走 plugins.bundle.config，
+    // 配置值留在上面那条路由背后的配置文件里。
   }
 }
 
@@ -430,6 +453,10 @@ export function apply(ctx: any, config: Bag = {}): void {
  * `aggregate.deadlineMs`——这样用户在文件里设一个数，命令行和面向模型的工具
  * 就都用它，而不是出现两个互相打架的数。内置默认值是三者中最宽的：在 web
  * seam 之下，调用方是一个正在等模型回答的人，比终端能容忍更长的等待。
+ *
+ * 最终值还会夹在宿主 `web_search` 的默认预算之下（60 秒减去 5 秒余量）。
+ * 这个函数只服务 DSH provider 路径；CLI 路径读的是 src/config.ts 的
+ * `aggregateDeadlineMs`，保留配置文件里的完整值。
  */
 function providerBudgets(config: Bag): Bag {
   const fromPlugin = {
@@ -442,7 +469,7 @@ function providerBudgets(config: Bag): Bag {
         ? config.providerDeadlineMs
         : undefined,
   };
-  let fromFile;
+  let fromFile: number | undefined;
   try {
     const parsed = readModsearchConfig();
     const configured = isPlainObject(parsed.aggregate) ? parsed.aggregate.deadlineMs : undefined;
@@ -452,43 +479,31 @@ function providerBudgets(config: Bag): Bag {
   } catch {
     // 配置文件读不出来，并不构成让一次搜索失败的理由；下面的默认值照样能用。
   }
-  const deadlineMs = fromPlugin.deadlineMs ?? fromFile ?? PROVIDER_DEADLINE_MS;
+  const rawDeadlineMs = fromPlugin.deadlineMs ?? fromFile ?? PROVIDER_DEADLINE_MS;
+  // AbortSignal.timeout 与 kernel 的 --deadline 都只收 1..4294967295 的整数。
+  // 配置文件是手写的，8000.5 或 5e9 会一路变成抛 RangeError 的信号值，或被
+  // kernel 当成参数错误拒绝。与 src/config.ts 的 aggregateDeadlineMs 同口径。
+  // 最后再夹到宿主 web_search 的默认预算之下：插件读不到宿主解析后的值，
+  // 只能保守对齐；CLI 路径不走这里，文件里的值完整保留。
+  const deadlineMs = Math.min(
+    Math.min(Math.max(1, Math.floor(rawDeadlineMs)), 4_294_967_295),
+    HOST_SEARCH_BUDGET_MS - HOST_BUDGET_MARGIN_MS,
+  );
   // 单引擎预算必须给最慢的引擎在整轮预算里留出余地，所以它跟着 deadline 走，
-  // 而不是变成第二个需要手动同步的数字。
-  const timeoutMs = fromPlugin.timeoutMs ?? Math.min(PROVIDER_TIMEOUT_MS, deadlineMs);
+  // 而不是变成第二个需要手动同步的数字；插件显式给的值也不能超过整轮预算。
+  const timeoutMs = Math.min(fromPlugin.timeoutMs ?? PROVIDER_TIMEOUT_MS, deadlineMs);
   return { timeoutMs, deadlineMs };
 }
 
-function registerSearchProvider(ctx: any, config: Bag): (() => void) | undefined {
-  // 必须用 ctx.get('web') 而不是 `ctx.web`：cordis 4.2 的 ctx 是 Proxy，
-  // 读一个没写进 inject 的服务属性会直接抛 `cannot get property "web"
-  // without inject`——连 `ctx.web?.` 一起抛，因为取值发生在问号之前。
-  // 实测：fiber 里 inject=['tools'] 且宿主无 web 时，`ctx.web` 与
-  // `ctx.web?.x` 都抛，只有 `ctx.get('web')` 安静返回 undefined。
-  // 而 `web` 又不能写回 inject（那会让 headless 宿主整段不激活），
-  // 所以「可选依赖」在这个版本里的唯一安全读法就是 get。
-  const web = typeof ctx.get === 'function' ? ctx.get('web') : ctx.web;
-  if (typeof web?.registerSearchProvider !== 'function') {
-    // 这条分支在 `web` 从 inject 里移出之后才真正可达：headless 宿主只提供
-    // tools，fiber 不再被 INACTIVE 挡住，于是这里就是「没有 web 接缝」的
-    // 那类宿主落地的地方。降级成「只有工具」的插件，但要在 harness 日志里
-    // 说出来，而不是无声消失。
-    console.error('[searchfuse] web seam has no registerSearchProvider; search provider skipped');
-    return;
-  }
+/** 一次搜索 provider 的定义；注册在哪个作用域上都用它。 */
+function searchProviderDefinition(config: Bag): Bag {
   const { timeoutMs, deadlineMs } = providerBudgets(config);
-  // 宿主把注册挂在 WebRuntime 服务自己的 ctx 上，所以返回的 disposer 是插件
-  // 唯一的注销通道。丢掉它，Plugins 页不重启地关掉再打开本 bundle 时，第二次
-  // apply 会撞上同 id 已注册，`dsh-web` 直接抛 `a web provider with id
-  // "modsearch" is already registered`。同一个文件里 registerConfigRoute
-  // 就是用 ctx.effect 持有 disposer 的，这里照同一范式。
-  return ctx.effect(() => web.registerSearchProvider({
+  return {
     id: 'modsearch',
     available: () => true,
     async search(request: Bag, signal?: AbortSignal): Promise<Bag> {
       const args = [
-        '-q',
-        request.query,
+        '-q=' + request.query,
         '--timeout',
         String(timeoutMs),
         '--deadline',
@@ -510,7 +525,45 @@ function registerSearchProvider(ctx: any, config: Bag): (() => void) | undefined
         truncated: false,
       };
     },
-  }), 'modsearch: search provider');
+  };
+}
+
+function registerSearchProvider(ctx: any, config: Bag): (() => void) | undefined {
+  // 在某个作用域上注册：作用域自带 web 服务与 effect。
+  const registerOn = (scope: any): (() => void) | undefined => {
+    if (typeof scope?.web?.registerSearchProvider !== 'function') {
+      console.error('[searchfuse] web seam has no registerSearchProvider; search provider skipped');
+      return;
+    }
+    // 宿主把注册挂在 WebRuntime 服务自己的 ctx 上，返回的 disposer 是插件
+    // 唯一的注销通道。丢掉它，Plugins 页不重启地关掉再打开本 bundle 时，
+    // 第二次 apply 会撞上同 id 已注册，`dsh-web` 直接抛 `a web provider
+    // with id "modsearch" is already registered`。
+    return scope.effect(
+      () => scope.web.registerSearchProvider(searchProviderDefinition(config)),
+      'modsearch: search provider',
+    );
+  };
+  // 老宿主没有 scoped inject：退回一次性读取（行为与从前一致）。
+  if (typeof ctx.inject !== 'function') {
+    const web = typeof ctx.get === 'function' ? ctx.get('web') : ctx.web;
+    return registerOn({ web, effect: ctx.effect });
+  }
+  // 用 ctx.inject 而不是一次性 ctx.get('web')：注册挂在 web 服务的子作用域上，
+  // 服务重建时旧注册随旧作用域撤销、回调在新作用域重跑。子作用域也保证
+  // headless 宿主（无 web）不会阻塞主 fiber。
+  let dispose: (() => void) | undefined;
+  // inject 每次调用都新建一个子 fiber。只撤 provider 注册是不够的：子 fiber
+  // 和它的闭包会一直留着，hosts.dsh.enabled 反复关开就累积一串，web 重建时
+  // 每个旧回调都会对同一个 id 再注册一次。Fiber.dispose 是幂等的，可以单独撤销。
+  const fiber = ctx.inject(['web'], (scope: any) => {
+    dispose = registerOn(scope);
+  });
+  return () => {
+    dispose?.();
+    dispose = undefined;
+    void fiber?.dispose?.();
+  };
 }
 
 /**
@@ -521,63 +574,109 @@ function registerSearchProvider(ctx: any, config: Bag): (() => void) | undefined
  * （宿主对同 id 重复注册直接抛错，Plugins 页不重启地关开本 bundle 会撞名）。
  *
  * 适配器是 TypeScript，只有构建产物 dist/web-fetch-provider.js 能被这个手写
- * 插件文件够到，所以走动态 import，并在注册时立刻预热一次：宿主的
- * `available()` 是同步方法，得让它在第一条 web_fetch 到来前就拿到真身。
- * 加载失败只让抓页缺席（`available()` 恒为 false，宿主不会选中空壳），
- * 不连带影响搜索与工具。
+ * 插件文件够到，所以走动态 import，并在注册时立刻预热一次。
+ *
+ * 注册之后 `available()` 恒为 true：provider 已经注册，调用必然会被尝试。
+ * 不要指望「不可用就回退 http」——cordis.patch.yml 钉死了 `fetchProvider:
+ * searchfuse`，而宿主对「已配置但 available() 为 false」的 provider 直接抛
+ * `WEB_PROVIDER_CONFIGURED_UNAVAILABLE`，不会退回其它 provider。所以适配器
+ * 没就绪时，正确的做法是在 `fetch()` 里抛出带真实原因的失败，而不是谎报
+ * 不可用、让宿主把整条 web_fetch 判死。
+ *
+ * 加载失败只让抓页的每次调用失败并说明原因，不连带影响搜索与工具。
  */
 function registerFetchProvider(ctx: any, config: Bag): (() => void) | undefined {
-  const web = typeof ctx.get === 'function' ? ctx.get('web') : ctx.web;
-  if (typeof web?.registerFetchProvider !== 'function') {
-    console.error('[searchfuse] web seam has no registerFetchProvider; fetch provider skipped');
-    return;
-  }
   let mod: Bag | undefined;
-  const load = (): void => {
-    if (mod !== undefined) return;
-    void (async () => {
+  /** 最近一次加载/构造失败的原因，拼进 fetch 的错误消息里。 */
+  let loadError: string | undefined;
+  /**
+   * 共享的加载 Promise。
+   *
+   * 注册时预热一次，每次 fetch 再 await 它：并发调用只会触发一次 import，
+   * 后到者等的是同一个 Promise，而不是各自再 import 一遍。
+   */
+  let loading: Promise<void> | undefined;
+  const load = (): Promise<void> => {
+    if (mod !== undefined) return Promise.resolve();
+    loading ??= (async () => {
       try {
         // 这是构建产物，随包发布而不在本仓库的编译范围里；它没有 .d.ts，
         // 所以显式忽略缺失的声明。
         // @ts-expect-error -- 生成的 JS 模块没有类型声明
         mod = await import('../dist/web-fetch-provider.js');
       } catch (error) {
-        console.error(`[searchfuse] fetch provider unavailable: ${caughtMessage(error)}`);
+        loadError = errorChainMessage(error);
+        console.error(`[searchfuse] fetch provider unavailable: ${loadError}`);
+        // 失败即清空缓存：留着这个已兑现的 Promise，后续每次 fetch 都会复用
+        // 同一个「没加载出模块」的结果，于是补跑构建后也必须重启宿主才恢复。
+        // serveLink() 在 1140 行附近是同一条策略，两处语义保持一致。
+        loading = undefined;
       }
     })();
+    return loading;
   };
   // 适配器按当前配置现造：配置文件是 CLI、卡片与插件共用的唯一真相，改了
-  // 引擎顺序不必重启插件。`available()` 与 `fetch()` 都走这一个工厂，于是
-  // 「界面说可用」与「执行时的判定」不可能分叉。
+  // 引擎顺序不必重启插件。`fetch()` 走这一个工厂，于是加载失败、构造失败
+  // 与执行判定共用同一份失败原因。
   const providerFor = (): Bag | undefined => {
     if (mod === undefined) return undefined;
     try {
       return mod.toWebFetchProvider(mod.runFetchChain, readModsearchConfig() as never, process.env);
     } catch (error) {
-      console.error(`[searchfuse] fetch provider build failed: ${caughtMessage(error)}`);
+      loadError = caughtMessage(error);
+      console.error(`[searchfuse] fetch provider build failed: ${loadError}`);
       return undefined;
     }
   };
-  load();
-  return ctx.effect(() => web.registerFetchProvider({
-    id: 'searchfuse',
-    title: 'searchfuse',
-    description: {
-      en: 'Free by default: a cloud reader first, then the local fetcher as a fallback. Does not support pages behind a sign-in that the engines cannot reach.',
-      zh: '默认免费：先云端阅读器，失败再落到本地抓取。引擎够不到的登录墙之后的内容不受支持。',
-    },
-    // 惰性到适配器就位为止。它在注册时就开始加载，第一条 web_fetch 到来时
-    // 通常已经就绪；未就绪时如实回答 false，而不是假装可用。
-    available: () => providerFor()?.available() === true,
-    async fetch(request: Bag, signal?: AbortSignal): Promise<Bag> {
-      load();
-      const provider = providerFor();
-      if (provider === undefined) {
-        throw new Error('searchfuse 的抓页适配器未能加载，web_fetch 无法执行。');
-      }
-      return provider.fetch(request, signal);
-    },
-  }), 'searchfuse: fetch provider');
+  // 在某个作用域上注册：作用域自带 web 服务与 effect。
+  const registerOn = (scope: any): (() => void) | undefined => {
+    if (typeof scope?.web?.registerFetchProvider !== 'function') {
+      console.error('[searchfuse] web seam has no registerFetchProvider; fetch provider skipped');
+      return;
+    }
+    const dispose = scope.effect(
+      () => scope.web.registerFetchProvider({
+        id: 'searchfuse',
+        title: 'searchfuse',
+        description: {
+          en: 'Free by default: a cloud reader first, then the local fetcher as a fallback. Does not support pages behind a sign-in that the engines cannot reach.',
+          zh: '默认免费：先云端阅读器，失败再落到本地抓取。引擎够不到的登录墙之后的内容不受支持。',
+        },
+        // 注册成功即如实回答可用：宿主对已配置但不可用的 provider 直接报错，
+        // 不会回退；真正的失败原因由 fetch() 在调用时给出。
+        available: () => true,
+        async fetch(request: Bag, signal?: AbortSignal): Promise<Bag> {
+          await load();
+          const provider = providerFor();
+          if (provider === undefined) {
+            throw new Error(`searchfuse 的抓页适配器未能加载：${loadError ?? 'unknown reason'}`);
+          }
+          return provider.fetch(request, signal);
+        },
+      }),
+      'searchfuse: fetch provider',
+    );
+    // 预热：第一条 web_fetch 到来时通常已经就绪。
+    void load();
+    return dispose;
+  };
+  // 老宿主没有 scoped inject：退回一次性读取（行为与从前一致）。
+  if (typeof ctx.inject !== 'function') {
+    const web = typeof ctx.get === 'function' ? ctx.get('web') : ctx.web;
+    return registerOn({ web, effect: ctx.effect });
+  }
+  // 与 registerSearchProvider 同理：注册挂在 web 服务的子作用域上，服务重建
+  // 时旧注册随旧作用域撤销、回调在新作用域重跑，headless 宿主不因此阻塞。
+  let dispose: (() => void) | undefined;
+  // 子 fiber 也必须随 disposer 一起撤销，否则开关反复切换会累积回调。
+  const fiber = ctx.inject(['web'], (scope: any) => {
+    dispose = registerOn(scope);
+  });
+  return () => {
+    dispose?.();
+    dispose = undefined;
+    void fiber?.dispose?.();
+  };
 }
 
 /** 给插件自有工具用的 CLI 预算参数。 */
@@ -769,18 +868,16 @@ async function startServe(
     join(PACKAGE_ROOT, 'dist', 'main.js'),
   signal?: AbortSignal,
 ): Promise<{ started: boolean; port?: number; reason?: string }> {
-  // 服务已经在跑：不 spawn，直接确认。这条与 `src/serveEnsure.ts` 的
-  // 第 1、2 步必须一致——否则服务在跑时点「拉起」会白起一个子进程。
-  // 这里要探健康（与 tryServe 的判据不同）：拉起动作的「已在跑」必须以
-  // 真的能应答为准，文件写着端口但服务已死时必须重新拉起。
-  const already = readServeRuntime();
-  if (already !== undefined && (await healthOnce(already.port))) {
-    return { started: false, port: already.port };
-  }
-  // 文件不在时，靠目录指纹把还活着的服务认回来（同 tryServe 的第二级）。
-  const discovered = already === undefined ? await discoverServeRuntime() : undefined;
-  if (discovered !== undefined && (await healthOnce(discovered.port))) {
-    return { started: false, port: discovered.port };
+  // 服务已经在跑：不 spawn，直接确认。
+  //
+  // 判据必须是 locateServeRuntime（文件 + 指纹校验 + 候选发现），不能只看
+  // runtime.json 加 /healthz：文件可能指向另一个 HOME 的实例、或残留文件配
+  // 一个恰好占着端口的别的 HTTP 程序，那会让卡片谎报运行中、点「拉起」得到
+  // 假成功和错误端口；文件指向死端口而服务活在候选端口时，这里又会白等一轮。
+  // 健康探测仍要做：文件写着端口但服务已死时必须重新拉起。
+  const located = await locateServeRuntime();
+  if (located !== undefined && (await healthOnce(located.port))) {
+    return { started: false, port: located.port };
   }
 
   // 只有 npm 包才带 dist/：从 GitHub 源码安装（DSH 的添加对话框接受仓库 URL）
@@ -846,7 +943,9 @@ async function startServe(
         if (exitedEarly !== undefined && exitedEarly !== 0) {
           throw new StartServeFailure(`serve --ensure exited ${exitedEarly}`);
         }
-        const probe = readServeRuntime();
+        // 与早退段同一判据：文件 + 指纹 + 候选发现，再探健康。只读文件会把
+        // 「文件指向别处、服务其实在候选端口」判成没起来，白等到超时。
+        const probe = await locateServeRuntime();
         if (probe === undefined || !(await healthOnce(probe.port))) return false;
         healthyPort = probe.port;
         return true;
@@ -873,10 +972,12 @@ async function startServe(
  * 只报状态，不报诊断原文：卡片要的是一个答案。
  */
 async function serveStatus(): Promise<{ running: boolean; port?: number }> {
-  const existing = readServeRuntime();
-  if (existing === undefined) return { running: false };
-  return (await healthOnce(existing.port))
-    ? { running: true, port: existing.port }
+  // 与 startServe 同一判据：文件可能撒谎（别的实例、残留文件），必须经
+  // 指纹校验与候选发现，再探健康。
+  const located = await locateServeRuntime();
+  if (located === undefined) return { running: false };
+  return (await healthOnce(located.port))
+    ? { running: true, port: located.port }
     : { running: false };
 }
 
@@ -892,13 +993,13 @@ async function serveStatus(): Promise<{ running: boolean; port?: number }> {
  */
 function readServeRuntime(): { port: number; token: string } | undefined {
   const file = join(homedir(), '.searchfuse', 'runtime.json');
-  let raw;
+  let raw: string;
   try {
     raw = readFileSync(file, 'utf8');
   } catch {
     return undefined;
   }
-  let parsed;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
@@ -953,16 +1054,57 @@ async function locateServeRuntime(): Promise<{ port: number; token: string } | u
  * 用户仍然能搜。只走一条就等于把可用性押在另一件事上。
  */
 /**
+ * 一个词是不是选项本身（而不是它的值）。
+ *
+ * 与 `src/kernel.ts` 的 `looksLikeOption` 同语义：长选项以 `--` 开头，
+ * 短选项是单破折号加一个字母（`-q`、`-e` 等）。`dsh/` 不能 import `src/`，
+ * 所以这份是逐字同义的副本；两边判据必须一致，否则同一条命令行在 CLI
+ * 与插件入口会得到两种解释。
+ */
+function looksLikeOption(word: string): boolean {
+  if (word.startsWith('--')) {
+    return true;
+  }
+  return /^-[A-Za-z]$/.test(word);
+}
+
+/**
  * 把一份 CLI 风格的参数表翻译成服务端路由。
  *
  * 短式（`-q`/`-e`）与长式（`--query`/`--engine`）都认：插件自有工具用的是
  * 短式，而 provider seam 走的是长式；按位置下标取参数则会读到 flag 本身。
+ *
+ * 导出只为自己被测试：它是纯函数，而整条 HTTP 路径的测试只能观察到它
+ * 最终拼出的 URL。
  */
-function toServeRequest(args: string[]): Bag | undefined {
+export function toServeRequest(args: string[]): Bag | undefined {
+  /**
+   * 取一个选项的值，语义与 `src/kernel.ts` 的 `takeOption` 相同：
+   *
+   * - `--name value` 与 `--name=value` 等价（等号形式是表达「值本身以
+   *   破折号开头」的唯一写法）；
+   * - 下一个词若本身像选项（`looksLikeOption`），视为这个选项缺值。
+   *
+   * 早先这里是 `args.indexOf(name)` 再取下一项。`-q --timeout` 里查询词
+   * 本身也是 argv 的一项，于是它被当成预算参数写进 URL，服务端的
+   * positiveInt 直接 400。顺序扫描才分得清「选项名」与「取值位置」。
+   */
   const flag = (...names: string[]): string | undefined => {
-    for (const name of names) {
-      const index = args.indexOf(name);
-      if (index !== -1) return args[index + 1];
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i]!;
+      for (const name of names) {
+        if (arg === name) {
+          const value = args[i + 1];
+          if (value === undefined || looksLikeOption(value)) {
+            return undefined;
+          }
+          return value;
+        }
+        // `--name=value` / `-n=value`：值里可以再含 `=`，只切第一个。
+        if (arg.startsWith(`${name}=`)) {
+          return arg.slice(name.length + 1);
+        }
+      }
     }
     return undefined;
   };
@@ -1106,10 +1248,11 @@ async function fetchOrSpawn(args: string[], signal?: AbortSignal): Promise<strin
 }
 
 /**
- * 一次真正打到服务的搜索请求。成功带回正文；连不上或非业务响应回 undefined。
+ * 一次真正打到服务的搜索请求。成功带回正文；连不上或空正文的非 2xx 回 undefined。
  *
- * 服务端 5xx 的正文里带着逐引擎的尝试轨迹（谁没登录、谁超时），原样抛出去，
- * 宿主的错误信息才说得出实际试过什么。
+ * 非 2xx 只要有正文就是服务的业务回答（4xx 与 5xx 一样）：正文里带着逐引擎
+ * 的尝试轨迹或具体错误（谁没登录、谁超时、token 过期），原样抛出去，
+ * 宿主的错误信息才说得出实际发生了什么。
  */
 async function tryServeEndpoint(
   payload: { query: string; engine?: string; maxResults?: number; timeoutMs: number; deadlineMs?: number },
@@ -1122,9 +1265,14 @@ async function tryServeEndpoint(
   // 查询串原样转发：调用方（provider 与 per-engine 工具）给的预算必须一路
   // 带到服务端。少带一个 `timeout` 就等于让服务端按它自己的默认值跑。
   const search = new URLSearchParams(params);
-  // 一次聚合可能要几十秒，所以给足时间；但必须有上限，否则服务卡住时
-  // 这次工具调用会永久挂起，只能靠宿主信号兜底。
-  const timeout = AbortSignal.timeout(payload.timeoutMs);
+  // 客户端的墙钟上限必须盖过服务端整轮的 deadline，而不是只看单引擎的
+  // timeout：两者分开时客户端会先放弃，而服务端仍按自己的 deadline 在跑。
+  // 超时随后被下面的 catch 吞成 undefined，上层 locateAndRequest 便会走
+  // wake → 再发一次，同一个查询在服务端跑出第二份搜索，配额翻倍。
+  // 多出的 5 秒是给最后一次引擎收尾与响应写回的余量。
+  const budget = payload.deadlineMs ?? payload.timeoutMs;
+  const wallClockMs = Math.min(budget + 5_000, 4_294_967_295);
+  const timeout = AbortSignal.timeout(wallClockMs);
   const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
   try {
     const url = `http://127.0.0.1:${runtime.port}/v1/search?${search.toString()}`;
@@ -1134,7 +1282,10 @@ async function tryServeEndpoint(
     });
     const body = await response.text();
     if (response.ok) return { ok: true, text: body };
-    if (response.status >= 500 && body.trim() !== '') {
+    // 4xx 也是服务的业务回答（401 旧 token、400 参数错误），正文里就是真实
+    // 原因。旧实现只上抛 5xx，4xx 一律 ok:false，上层于是走 wake 再请求一次，
+    // 最后报「服务不可达」——服务其实活着，真实原因被完全吞掉，还多打一发。
+    if (body.trim() !== '') {
       throw new Error(describeServeFailure(response.status, body));
     }
   } catch (error) {
@@ -1144,7 +1295,15 @@ async function tryServeEndpoint(
     // 是 AbortError。若和「连接被拒」一样吞成 undefined，上层会继续走唤醒 → 最终
     // 抛「service is not reachable」，把用户主动取消伪装成基础设施问题。
     if (link.isAbortLike(error, signal) === true) throw error;
-    // 连接被拒或超时：交给上层决定下一步。
+    // 我们自己那次超时：它不是「连不上」，绝不能返回 undefined 让上层重试。
+    // 宿主信号没 abort 才是我们超时；宿主 abort 已由上一行处理。
+    if (timeout.aborted && signal?.aborted !== true) {
+      throw new Error(
+        `searchfuse service did not finish within ${wallClockMs} ms; ` +
+          'the request was abandoned instead of being retried',
+      );
+    }
+    // 连接被拒：交给上层决定下一步。
   }
   return { ok: false };
 }
@@ -1168,22 +1327,22 @@ function describeServeFailure(status: number | string, body: string): string {
 
 async function runCli(args: string[], signal?: AbortSignal): Promise<Bag> {
   const stdout = await fetchOrSpawn(args, signal);
-  let parsed;
+  let parsed: Bag;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    throw new Error(`modsearch produced no JSON: ${stdout.trim().slice(0, 300)}`);
+    throw new Error(`searchfuse produced no JSON: ${stdout.trim().slice(0, 300)}`);
   }
   const entry = Array.isArray(parsed.results) ? parsed.results[0] : undefined;
   if (!entry || typeof entry.summary !== 'string') {
-    throw new Error('modsearch returned an envelope without a usable source entry');
+    throw new Error('searchfuse returned an envelope without a usable source entry');
   }
   if (entry.status === 'unavailable') {
     const attempts = (Array.isArray(entry.attempts) ? entry.attempts : [])
       .map((attempt: Bag) => `${attempt.engine}: ${attempt.error ?? 'skipped'}`)
       .join('; ');
     throw new Error(
-      `modsearch could not reach the requested source${attempts ? ` (${attempts})` : ''}. ` +
+      `searchfuse could not reach the requested source${attempts ? ` (${attempts})` : ''}. ` +
         'Run `npx @wenaixi/searchfuse doctor` in a terminal to check the engine setup.',
     );
   }
@@ -1259,9 +1418,9 @@ function renderSearchEvidence(value: Bag): string {
 
 /** 配置提升为独立工具的每个引擎，按它们注册时的名字。每次新鲜读取，使保存的
  * 改动在下一次加载时生效。 */
-function engineToolNames() {
+async function engineToolNames(): Promise<string[]> {
   try {
-    const config = readModsearchConfig();
+    const config = await migratedConfigView(readModsearchConfig());
     // **判据必须与 registerEngineTools 逐字一致。**
     //
     // 早先这里遍历的是原始文件条目，按该条目自身的 `expose.tool` 与
@@ -1271,11 +1430,15 @@ function engineToolNames() {
     // 在这边却只算出 `exa_search`——于是保留名单里没有真实工具名，
     // MCP 服务器可以抢注 `kagi_search`。
     const names: string[] = [];
+    const pin = canonicalEngine(config.engine);
     for (const engine of CARD_ENGINES) {
       const rawSettings = fileSettingsFor(engine, config);
       const expose = isPlainObject(rawSettings.expose) ? (rawSettings.expose as Bag) : {};
-      if (expose.tool !== true) continue;
-      if (!engineEnabled(engine, rawSettings)) continue;
+      // 与卡片（client.ts 的 exposeState）和 src/config.ts 的 exposeOf 同一判据：
+      // 手写的 "true" / "false" 字符串也要归一。只认严格 true 时，卡片显示
+      // 「独立工具已开」而这里根本不建工具，热重载签名也认为没变。
+      if (coerceBoolean(expose.tool) !== true) continue;
+      if (!engineEnabled(engine, rawSettings, pin)) continue;
       names.push(
         typeof rawSettings.toolName === 'string' && rawSettings.toolName.trim() !== ''
           ? rawSettings.toolName.trim()
@@ -1288,15 +1451,19 @@ function engineToolNames() {
   }
 }
 
-/** 卡片提供的引擎，顺序就是文档介绍它们的顺序。 */
+/**
+ * 卡片提供的引擎，顺序与浏览器半边的 ENGINES 及路由基准顺序
+ * （src/providers/index.ts 的 ROLE_PREFERENCE.search）一致。
+ * dshPlugin.test.ts 有一道 lockstep 门禁守着两份清单逐项相等。
+ */
 const CARD_ENGINES = [
-  'antigravity-cli',
-  'tavily',
-  'exa',
   'firecrawl',
   'keenable',
   'anysearch',
   'youcom',
+  'antigravity-cli',
+  'tavily',
+  'exa',
 ];
 /** 需要 API 密钥的引擎。 */
 const KEYED_ENGINES = ['tavily', 'exa', 'firecrawl', 'keenable', 'anysearch'];
@@ -1307,8 +1474,8 @@ const KEYED_ENGINES = ['tavily', 'exa', 'firecrawl', 'keenable', 'anysearch'];
 const ENDPOINT_ENGINES = [...KEYED_ENGINES];
 /**
  * 一次运行真的会读取其 `model` 设置的引擎。其余引擎不显示这个字段，而不是
- * 显示一个背后什么都没有的输入框：HTTP 引擎忽略它，而 grok-cli 跟随的
- * 是 Grok Build 当前登录的账号。
+ * 显示一个背后什么都没有的输入框：HTTP 引擎（tavily、exa、firecrawl、
+ * keenable、anysearch）、youcom 与只做抓页的 native 都不读它。
  */
 const MODEL_ENGINES = ['antigravity-cli'];
 /**
@@ -1387,10 +1554,16 @@ function coerceBoolean(value: unknown): boolean | undefined {
  * 压过默认。宿主半边必须自己判一遍，因为它不能 import TypeScript 源码，而
  * 判错一次就是「卡片上打开的引擎其实从来没被用过」。
  */
-function engineEnabled(name: string, settings: Bag = {}): boolean {
+function engineEnabled(name: string, settings: Bag = {}, pin = ''): boolean {
   const explicit = coerceBoolean(settings.enabled);
   if (explicit !== undefined) {
     return explicit;
+  }
+  // 钉住首选引擎本身就是一种表态，与 src/config.ts 的 engineSettings() 同源：
+  // 被 chosenEngine 钉住的引擎即使默认关闭，路由也真的会用它。卡片若仍显示
+  // 关闭，就会出现「路由在用、开关却关着、独立工具也不注册」的三方矛盾。
+  if (pin !== '' && name === pin) {
+    return true;
   }
   return !DEFAULT_OFF_ENGINES.includes(name);
 }
@@ -1415,6 +1588,17 @@ function modsearchConfigPath() {
 }
 
 /**
+ * 改名前的配置位置，只用于只读回退。
+ *
+ * 新路径不存在而旧路径还在，说明用户还没跑过会迁移的 CLI/kernel；
+ * 卡片此时若只认新路径，会把用户已保存的引擎与密钥显示成「什么都没有」。
+ * 回退只读：保存永远写新路径，旧文件不被触碰。
+ */
+function legacyModsearchConfigPath() {
+  return join(homedir(), '.modsearch', 'config.json');
+}
+
+/**
  * 共享配置，原样读出。只有文件不存在才当作空：一个存在却解析不了的文件
  * 是某人的配置，一张把它当作空的卡片会在下次保存时覆盖掉它。
  *
@@ -1423,25 +1607,66 @@ function modsearchConfigPath() {
  */
 function readModsearchConfig() {
   const file = modsearchConfigPath();
-  let raw;
+  let source = file;
+  let raw: string;
   try {
     raw = readFileSync(file, 'utf8');
   } catch (error) {
-    if (caughtCode(error) === 'ENOENT') {
-      return {};
+    if (caughtCode(error) !== 'ENOENT') {
+      throw new Error(`cannot read ${file}: ${caughtMessage(error)}`);
     }
-    throw new Error(`cannot read ${file}: ${caughtMessage(error)}`);
+    // 新路径还没有：只读回退到旧目录，别让改名前的配置在卡片上凭空消失。
+    source = legacyModsearchConfigPath();
+    try {
+      raw = readFileSync(source, 'utf8');
+    } catch (legacyError) {
+      if (caughtCode(legacyError) === 'ENOENT') {
+        return {};
+      }
+      throw new Error(`cannot read ${source}: ${caughtMessage(legacyError)}`);
+    }
   }
-  let parsed;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (error) {
-    throw new Error(`${file} is not valid JSON: ${caughtMessage(error)}`);
+  } catch {
+    // 不拼 JSON.parse 的原始消息：V8 会引用输入片段（前后各 10 个字符），
+    // 配置里粘着密钥时那正是它的一部分。dsh 侧不能 import src/ 的脱敏规则，
+    // 复制一份又会漂移，所以只说文件坏了，原文让用户自己打开文件看。
+    throw new Error(`${source} is not valid JSON. Fix or delete the file.`);
   }
   if (!isPlainObject(parsed)) {
-    throw new Error(`${file} does not hold a JSON object`);
+    throw new Error(`${source} does not hold a JSON object`);
   }
   return parsed;
+}
+
+/**
+ * 旧形状配置的只读视图。
+ *
+ * 与运行时 loadConfigFile 是同一个迁移函数（src/config.ts 的
+ * migrateLegacyConfig），通过它的构建产物 dist/config-view.js 在运行期加载：
+ * dsh 侧不能 import src/，复制一份判据又会漂移。
+ *
+ * 只在深拷贝上跑。卡片拥有的只是「显示」，绝不把迁移结果写回文件：
+ * 用户没要求处理的旧结构，不该因为打开一次卡片或保存一次别的字段就被改写成
+ * 新形状。
+ */
+async function migratedConfigView(config: Bag): Promise<Bag> {
+  if (!isPlainObject(config)) {
+    return {};
+  }
+  const copy = JSON.parse(JSON.stringify(config)) as Bag;
+  try {
+    // @ts-expect-error -- 生成的 JS 模块没有类型声明
+    const mod = (await import('../dist/config-view.js')) as {
+      migrateLegacyConfig: (raw: Bag) => Bag;
+    };
+    return mod.migrateLegacyConfig(copy) as Bag;
+  } catch {
+    // 产物缺失（未构建的开发树）时退回原样：卡片显示旧形状，总比整张渲染失败好。
+    return config;
+  }
 }
 
 /** 持有某个引擎设置的文件条目键：它自己的，加上别名。 */
@@ -1465,6 +1690,18 @@ function fileSettingsFor(engine: string, config: Bag): Bag {
   return settings;
 }
 
+/**
+ * 原始配置的旧 `providers` 段里是否有这个引擎的对象条目。
+ * 旧段会被迁移折叠进 `engines`；要覆盖它显式写下的 `enabled:false`，保存时
+ * 必须在新段写显式 `enabled:true`，不能只删覆盖键。别名按 canonicalEngine 对齐。
+ */
+function legacyProvidersHave(engine: string, config: Bag): boolean {
+  const providers = isPlainObject(config.providers) ? (config.providers as Bag) : {};
+  return Object.keys(providers).some(
+    (key) => canonicalEngine(key) === engine && isPlainObject(providers[key]),
+  );
+}
+
 /** 某个引擎的环境设置，按字段，与 engineSettings 应用它们的方式一致。 */
 function envSettingsFor(engine: string, env: NodeJS.ProcessEnv = process.env): Bag {
   const settings: Bag = {};
@@ -1482,6 +1719,48 @@ function envSettingsFor(engine: string, env: NodeJS.ProcessEnv = process.env): B
 }
 
 /**
+ * 默认 MCP 集合。与 `src/config.ts` 的 `DEFAULT_MCP` 是同一份事实。
+ *
+ * dsh 侧不能 import src（tsconfig.dsh.json 只编译两个入口），所以两边各存
+ * 一份；`src/mcpDefaults.parity.test.ts` 对同一组 fixture 断言两个实现输出
+ * 相等，防再次漂移。
+ */
+const DEFAULT_MCP_SERVERS: Bag = {
+  context7: { transport: 'streamable-http', url: 'https://mcp.context7.com/mcp' },
+  grep: { transport: 'streamable-http', url: 'https://mcp.grep.app' },
+};
+
+/**
+ * 默认 MCP 与用户配置的合并，规则与 `src/config.ts` 的 `effectiveMcp` 完全一致：
+ *
+ * - 用户没写 → 用默认（端点升级时自动跟随）
+ * - 用户写了同名 → 用户值整体胜出（可以换端点，也可以只写一部分字段）
+ * - 用户写 `{ enabled: false }` → 关掉它，从结果里剔除
+ * - 用户自己加的 server 也带上，同样剔除 `enabled: false` 的
+ *
+ * 注册与卡片都必须走这一份判据：两处各判一次正是「卡片说已注册、registry
+ * 拿 undefined url 去握手」的来源。
+ */
+function mergeMcpServers(config: Bag): Bag {
+  const configured: Bag = isPlainObject(config.mcp) ? config.mcp : {};
+  const merged: Bag = {};
+  for (const [name, defaults] of Object.entries(DEFAULT_MCP_SERVERS)) {
+    const override = configured[name];
+    if (isPlainObject(override) && override.enabled === false) {
+      continue;
+    }
+    merged[name] = isPlainObject(override) ? { ...defaults, ...override } : { ...defaults };
+  }
+  for (const [name, value] of Object.entries(configured)) {
+    if (Object.hasOwn(merged, name)) continue;
+    if (!isPlainObject(value)) continue;
+    if (value.enabled === false) continue;
+    merged[name] = value;
+  }
+  return merged;
+}
+
+/**
  * 卡片被允许知道的内容：每个引擎的端点和模型，外加是否存过密钥以及它来自
  * 哪里，且永远不包括密钥本身。读不到秘密的浏览器泄漏不了秘密，也写不回一个
  * 空白值把它盖掉。
@@ -1492,26 +1771,34 @@ async function engineSummary(
   config: Bag = readModsearchConfig(),
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<Bag> {
+  // 卡片与运行时必须对同一份旧配置给出同一解释：运行时读取会迁移旧形状，
+  // 卡片若直接读原文件，会显示「自动、无密钥」而搜索却钉住旧引擎并带密钥。
+  // 只迁移这里的副本，保存路径（applyCardSettings）仍读原始文件。
+  config = await migratedConfigView(config);
   const engines: Bag = {};
+  // 钉住的首选引擎：与 engineSettings() 的同一条例外共用。
+  const pin = canonicalEngine(config.engine);
   for (const name of CARD_ENGINES) {
     const fromFile = fileSettingsFor(name, config);
     const fromEnv = envSettingsFor(name, env);
     const fileKey = hasApiKeys(fromFile.apiKey);
     const envKey = hasApiKeys(fromEnv.apiKey);
     engines[name] = {
-      baseURL: fromEnv.baseURL ?? (typeof fromFile.baseURL === 'string' ? fromFile.baseURL : ''),
+      // 端点与代理都可能带 userinfo（`http://user:pass@host`），而这份摘要
+      // 会进浏览器 DOM 与截图。只下发掩码后的形态：客户端拿它做比较与展示
+      // 都足够，凭据一个字都不该离开宿主进程。
+      baseURL: maskUrlCredentials(
+        fromEnv.baseURL ?? (typeof fromFile.baseURL === 'string' ? fromFile.baseURL : ''),
+      ),
       model: typeof fromFile.model === 'string' ? fromFile.model : '',
       hasKey: envKey || fileKey,
       // 生效值：「文件里写没写」与「此刻开没开」是两回事，默认关闭的引擎
       // 在文件里往往一个字都没有。卡片要的是后者。
-      enabled: engineEnabled(name, fromFile),
-      // 标出「关闭来自默认而不是用户亲手关的」：卡片据此说明打开它需要先存
-      // 一份显式设置。
-      defaultOff: DEFAULT_OFF_ENGINES.includes(name) && coerceBoolean(fromFile.enabled) === undefined,
+      enabled: engineEnabled(name, fromFile, pin),
       // 曝光矩阵以及随之而来的两个字段。只报告引擎自己的值：代理为空意味着
       // 文件里没有，这就是卡片显示的内容。
       expose: isPlainObject(fromFile.expose) ? fromFile.expose : {},
-      proxy: typeof fromFile.proxy === 'string' ? fromFile.proxy : '',
+      proxy: maskUrlCredentials(typeof fromFile.proxy === 'string' ? fromFile.proxy : ''),
       toolName: typeof fromFile.toolName === 'string' ? fromFile.toolName : '',
       // 环境变量里的密钥在运行时压过文件里的密钥，所以一张报告文件密钥的
       // 卡片，会在一次看起来什么也没改的保存之后解释错误的原因。
@@ -1521,29 +1808,31 @@ async function engineSummary(
   // MCP server：卡片要能单独给每一个配代理。默认集合（context7/grep）
   // 即使文件里没写也要列出来——用户正是要给它们配代理才需要这张表。
   const mcp: Bag = {};
-  var configuredMcp = isPlainObject(config.mcp) ? config.mcp : {};
-  var defaultMcp = {
-    context7: { transport: 'streamable-http', url: 'https://mcp.context7.com/mcp' },
-    grep: { transport: 'streamable-http', url: 'https://mcp.grep.app' },
-  };
-  var mcpNames = Object.keys(defaultMcp);
-  for (var extra of Object.keys(configuredMcp)) {
+  const configuredMcp = isPlainObject(config.mcp) ? config.mcp : {};
+  const defaultMcp = DEFAULT_MCP_SERVERS;
+  const mcpNames = Object.keys(defaultMcp);
+  for (const extra of Object.keys(configuredMcp)) {
     if (!mcpNames.includes(extra)) mcpNames.push(extra);
   }
-  for (var name of mcpNames) {
-    var fromFile = isPlainObject(configuredMcp[name]) ? configuredMcp[name] : {};
-    var fromDefault = (defaultMcp as Bag)[name] || {};
-    var enabled = fromFile.enabled !== false;
+  for (const name of mcpNames) {
+    const fromFile = isPlainObject(configuredMcp[name]) ? configuredMcp[name] : {};
+    const fromDefault = defaultMcp[name] || {};
+    const enabled = fromFile.enabled !== false;
     mcp[name] = {
-      url: typeof fromFile.url === 'string' && fromFile.url !== '' ? fromFile.url : fromDefault.url || '',
+      // 同引擎端点：MCP 的 url 也可能内嵌凭据，浏览器只需要可读的主机部分。
+      url: maskUrlCredentials(
+        typeof fromFile.url === 'string' && fromFile.url !== '' ? fromFile.url : fromDefault.url || '',
+      ),
       transport: typeof fromFile.transport === 'string' ? fromFile.transport : 'streamable-http',
       // 三态代理：'' = 跟随环境变量，'direct' = 直连，URL = 用该代理。
       // 空串与「没配」必须区分，所以文件里的 null 报成 'direct'。
+      // URL 形态同样先打码：代理可能带 userinfo 凭据，而客户端会把它渲染
+      // 进 placeholder，与 url 字段是同一条脱敏承诺。
       proxy:
         fromFile.proxy === null
           ? 'direct'
           : typeof fromFile.proxy === 'string'
-            ? fromFile.proxy
+            ? maskUrlCredentials(fromFile.proxy)
             : '',
       enabled,
       // 文件里没写这一项：卡片要标「默认」，并知道保存时是新建还是改已有的。
@@ -1568,8 +1857,15 @@ async function engineSummary(
     engineOrder: Array.isArray(config.aggregate?.engineOrder)
       ? config.aggregate.engineOrder.filter((name: unknown) => typeof name === 'string')
       : [],
-    // 未写 mode 等于串行，与 src/config.ts 的 aggregateMode() 同一判据。
-    aggregateMode: config.aggregate?.mode === 'rrf' ? 'rrf' : 'chain',
+    // 与 src/config.ts 的 aggregateMode() 同一判据：大小写与空白都容忍。
+    // 早先这里是 `config.aggregate?.mode === 'rrf'`，文件写 'RRF' 或 ' rrf '
+    // 时后端按融合跑、卡片却显示退避模式——判据漂移是本仓的复发缺陷。
+    // dsh 侧不能 import src（tsconfig.dsh.json 只编译两个入口），所以复制语义。
+    aggregateMode:
+      typeof config.aggregate?.mode === 'string' &&
+      config.aggregate.mode.trim().toLowerCase() === 'rrf'
+        ? 'rrf'
+        : 'chain',
     // 宿主接入状态：卡片要显示「omp / Claude Code 现在接上了没」，
     // 而这件事只能靠看文件回答，没有任何宿主提供查询接口。
     //
@@ -1601,6 +1897,15 @@ function applyCardSettings(patch: Bag): void {
       // 空串是 CLI 自己表示「自动」的拼法，不是一个缺失的值。
       config.engine = '';
     } else {
+      // 与 src/config.ts 的 engine 分支同判据：只有抓页角色的引擎不能被钉成
+      // 搜索首选。dsh 侧不能 import TS 源码，所以这是一份跨端小副本；native
+      // 是本包唯一的纯抓页引擎。
+      const FETCH_ONLY_ENGINES = ['native'];
+      if (FETCH_ONLY_ENGINES.includes(pin.trim().toLowerCase())) {
+        throw new Error(
+          `${pin.trim()} cannot search: it only fetches pages. Pick a search engine.`,
+        );
+      }
       const engine = canonicalEngine(pin);
       if (!CARD_ENGINES.includes(engine)) {
         throw new Error(`unknown engine: ${patch.engine}`);
@@ -1711,9 +2016,10 @@ function applyCardSettings(patch: Bag): void {
         // CLI 应用的也是同一条规则，理由也一样：这个主机会收到该引擎的 API
         // 密钥。
         throw new Error(
-          `invalid base URL: ${baseURL}. Use a full http(s) URL, e.g. https://api.example.com`,
+          `invalid base URL: ${maskUrlCredentials(baseURL)}. Use a full http(s) URL, e.g. https://api.example.com`,
         );
       } else {
+        assertNotMaskedUrl(baseURL, 'base URL');
         settings.baseURL = baseURL;
       }
     }
@@ -1736,9 +2042,10 @@ function applyCardSettings(patch: Bag): void {
       const proxy = patch.proxy.trim();
       if (!isValidProxyValue(proxy)) {
         throw new Error(
-          `invalid proxy: ${proxy}. Use "direct", "none", or a full http(s) URL such as http://127.0.0.1:7890`,
+          `invalid proxy: ${maskUrlCredentials(proxy)}. Use "direct", "none", or a full http(s) URL such as http://127.0.0.1:7890`,
         );
       }
+      assertNotMaskedUrl(proxy, 'proxy');
       settings.proxy = proxy;
     }
     // 曝光矩阵。缺失意味着这次保存没有碰它。
@@ -1780,7 +2087,26 @@ function applyCardSettings(patch: Bag): void {
         continue;
       }
       const holders = fileKeysFor(engine, config);
+      // 默认关闭的引擎，或旧 providers 段已有同名条目的引擎：启用（true）时
+      // 必须写显式 enabled:true，否则旧段的 enabled:false 在迁移折叠后仍生效。
+      const needsExplicitTrue =
+        DEFAULT_OFF_ENGINES.includes(engine) || legacyProvidersHave(engine, config);
       if (enabled) {
+        // **没有任何文件条目时，默认关闭的引擎要新建一条显式 true。**
+        //
+        // holders 为空时下面的循环一次都不执行；而客户端打开开关只发
+        // `enabled[name]`，不带 target。DEFAULT_OFF_ENGINES 的引擎在空配置下
+        // 被勾选开启，就会「保存成功、摘要仍 enabled:false、开关弹回」。
+        // 下面那段只覆盖条目已存在的情形。
+        if (holders.length === 0 && needsExplicitTrue) {
+          if (config.engines[engine] !== undefined && !isPlainObject(config.engines[engine])) {
+            throw new Error(`the "engines.${engine}" entry of the config file is not an object`);
+          }
+          config.engines[engine] = {
+            ...(isPlainObject(config.engines[engine]) ? config.engines[engine] : {}),
+            enabled: true,
+          };
+        }
         // 移除每一个别名上的覆盖。只删最后一个，可能暴露出更早的
         // `enabled: false`，而合并后的配置会把它读进去。
         for (const holder of holders) {
@@ -1795,7 +2121,7 @@ function applyCardSettings(patch: Bag): void {
           // `!DEFAULT_OFF_ENGINES.includes(name)`，对 antigravity-cli 就是
           // false。只删覆盖项的话，用户打开开关、保存、开关立刻弹回关闭，
           // 反复点也打不开——Web 用户没有终端去手写 `enabled: true`。
-          if (DEFAULT_OFF_ENGINES.includes(engine)) {
+          if (needsExplicitTrue) {
             settings.enabled = true;
           }
           if (Object.keys(settings).length === 0) {
@@ -1817,7 +2143,7 @@ function applyCardSettings(patch: Bag): void {
   // MCP server 的编辑：一个 patch 只碰一个 server，由 `mcpTarget` 点名。
   // 与引擎一样，缺失意味着这次保存没碰 MCP。
   if (patch?.mcpTarget !== undefined) {
-    var mcpName = typeof patch.mcpTarget === 'string' ? patch.mcpTarget.trim() : '';
+    const mcpName = typeof patch.mcpTarget === 'string' ? patch.mcpTarget.trim() : '';
     if (mcpName === '') {
       throw new Error('mcpTarget must be a non-empty server name');
     }
@@ -1830,12 +2156,12 @@ function applyCardSettings(patch: Bag): void {
     }
     const existing = isPlainObject(config.mcp) && isPlainObject(config.mcp[mcpName]) ? config.mcp[mcpName] : {};
 
-    var next = { ...existing };
+    const next = { ...existing };
 
     if (patch.mcpUrl !== undefined) {
-      var url = typeof patch.mcpUrl === 'string' ? patch.mcpUrl.trim() : '';
+      const url = typeof patch.mcpUrl === 'string' ? patch.mcpUrl.trim() : '';
       if (url !== '') {
-        let parsed;
+        let parsed: URL;
         try {
           parsed = new URL(url);
         } catch {
@@ -1844,6 +2170,7 @@ function applyCardSettings(patch: Bag): void {
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
           throw new Error(`invalid MCP url: ${url} (use http or https)`);
         }
+        assertNotMaskedUrl(url, 'MCP url');
       }
       if (url === '') {
         // 空串：如果这是默认项且原本没有文件条目，就不必写一个空 url。
@@ -1854,7 +2181,7 @@ function applyCardSettings(patch: Bag): void {
     }
 
     if (patch.mcpTransport !== undefined) {
-      var transport = typeof patch.mcpTransport === 'string' ? patch.mcpTransport.trim() : '';
+      const transport = typeof patch.mcpTransport === 'string' ? patch.mcpTransport.trim() : '';
       if (transport !== '' && transport !== 'streamable-http') {
         throw new Error(`unsupported MCP transport: ${transport} (only streamable-http)`);
       }
@@ -1867,13 +2194,13 @@ function applyCardSettings(patch: Bag): void {
     //   'direct' → 存 null（显式直连）
     //   其它     → 必须是合法 http(s) URL
     if (patch.mcpProxy !== undefined) {
-      var rawProxy = typeof patch.mcpProxy === 'string' ? patch.mcpProxy.trim() : '';
+      const rawProxy = typeof patch.mcpProxy === 'string' ? patch.mcpProxy.trim() : '';
       if (rawProxy === '') {
         Reflect.deleteProperty(next, 'proxy');
       } else if (rawProxy === 'direct' || rawProxy === 'none') {
         next.proxy = null;
       } else {
-        let parsedProxy;
+        let parsedProxy: URL;
         try {
           parsedProxy = new URL(rawProxy);
         } catch {
@@ -1882,6 +2209,7 @@ function applyCardSettings(patch: Bag): void {
         if (parsedProxy.protocol !== 'http:' && parsedProxy.protocol !== 'https:') {
           throw new Error(`invalid MCP proxy: ${rawProxy} (use http or https)`);
         }
+        assertNotMaskedUrl(rawProxy, 'MCP proxy');
         next.proxy = rawProxy;
       }
     }
@@ -1963,9 +2291,23 @@ const READINESS_TIMEOUT_MS = 20_000;
 /** 只做搜索。 */
 const READINESS_ROLES = ['search'];
 let readinessCache: { cli: string; at: number; value: Bag } | null = null;
+/**
+ * 缓存代次。每次卸载插件实例时 +1；在飞探测在入口记录代次，写回缓存前
+ * 必须仍然是同一代，否则说明它属于一个已经不存在的实例，直接丢弃。
+ */
+let readinessEpoch = 0;
+/**
+ * 最新一代就绪探测的取消器。engineReadiness 把它的 signal 并进超时信号，
+ * 卸载时由 disposer abort 它。
+ *
+ * 槽位只是「最新一代」的登记：disposer 自己持有闭包里的那一个，从不读这里，
+ * 所以旧实例的 disposer 不会误杀新实例的探测。
+ */
+let readinessAbortSlot: AbortController | null = null;
 
 async function engineReadiness() {
   const cli = process.env.MODSEARCH_DSH_CLI || DOCTOR_CLI_PATH;
+  const epoch = readinessEpoch;
   if (readinessCache !== null && readinessCache.cli === cli) {
     if (Date.now() - readinessCache.at < READINESS_TTL_MS) {
       return readinessCache.value;
@@ -1973,11 +2315,16 @@ async function engineReadiness() {
   }
   try {
     // 有界且可中止：卡住的探测会把卡片的展开也卡住，而卡片没有这一区照样
-    // 能活。
+    // 能活。signal 两路合并：20 秒超时，加上插件卸载（abort 会通过 spawn 的
+    // signal 真正终止子进程，而不是只让这次等待提前返回）。
+    const unload = readinessAbortSlot;
     const { stdout, code } = await run(
       process.execPath,
       [cli, 'doctor', '--json'],
-      AbortSignal.timeout(READINESS_TIMEOUT_MS),
+      AbortSignal.any([
+        AbortSignal.timeout(READINESS_TIMEOUT_MS),
+        ...(unload === null ? [] : [unload.signal]),
+      ]),
       childEnv(),
     );
     if (code !== 0) {
@@ -1988,9 +2335,12 @@ async function engineReadiness() {
       return null;
     }
     const found = new Map();
-    const ordered = [...roles].sort(
-      (a, b) => READINESS_ROLES.indexOf(a?.role) - READINESS_ROLES.indexOf(b?.role),
-    );
+    // 先筛掉非目标角色（如 fetch），再按目标角色优先级排序。否则
+    // indexOf('fetch') === -1 会把 fetch 排到 search 前面，卡片就会拿
+    // fetch 口径的 ready/keySource 覆盖同一引擎的搜索口径。
+    const ordered = [...roles]
+      .filter((role) => READINESS_ROLES.includes(role?.role))
+      .sort((a, b) => READINESS_ROLES.indexOf(a?.role) - READINESS_ROLES.indexOf(b?.role));
     for (const role of ordered) {
       for (const candidate of Array.isArray(role?.candidates) ? role.candidates : []) {
         const engine = canonicalEngine(candidate?.engine);
@@ -2004,12 +2354,18 @@ async function engineReadiness() {
           role: typeof role.role === 'string' ? role.role : '',
           ready: candidate.ready === true,
           reason: typeof candidate.reason === 'string' ? candidate.reason : '',
+          // doctor 的候选带修法提示（如「searchfuse config set ...」）。
+          // 卡片会把 reason 与 fix 一起摆出来；这里丢掉它，卡片就只能显示
+          // 原因、永远没有可执行的下一步。
+          fix: typeof candidate.fix === 'string' ? candidate.fix : undefined,
           keySource: candidate.keySource ?? null,
         });
       }
     }
     const value = CARD_ENGINES.filter((name) => found.has(name)).map((name) => found.get(name));
-    readinessCache = { cli, at: Date.now(), value };
+    if (epoch === readinessEpoch) {
+      readinessCache = { cli, at: Date.now(), value };
+    }
     return value;
   } catch {
     return null;
@@ -2017,9 +2373,13 @@ async function engineReadiness() {
 }
 
 /**
- * GET /searchfuse/config：上面那份摘要。POST：一次卡片提交。部署层的鉴权必须
- * 覆盖这条路由。裸的 webServer 注册表不继承 dsh 的 Connection 鉴权，而本插件
- * 自己也不施加任何 Host、Origin 或 Fetch Metadata 策略。
+ * GET /searchfuse/config：上面那份摘要。POST：一次卡片提交。路由显式声明
+ * `auth: 'required'`：Host/Origin/Fetch-Metadata 策略与鉴权由宿主 webserver +
+ * Connection 的 isTrustedApiRequest 负责（Host 必填且为 loopback/trustedHosts/
+ * bind；拒绝 sec-fetch-site: cross-site；Origin 出现须与 Host 同 host:port，
+ * scheme 不要求与监听协议一致），随后再鉴权。无 authorize 监听的裸 webServer
+ * 下 required 默认 deny 503（fail-closed）。插件不再自持弱平行规则，只保留
+ * content-type 415、64 KiB 413、JSON/业务校验 400。
  *
  * 注册表会返回一个 disposer，但不把它绑定到任何人的生命周期上，而服务器的
  * 寿命比本插件长：Plugins 页面会不重启地关掉再打开一个 bundle。用 effect 持有
@@ -2043,6 +2403,75 @@ function isValidProxyValue(value: string): boolean {
     return parsed.hostname !== '';
   } catch {
     return false;
+  }
+}
+
+/**
+ * 掩掉 URL 里的 userinfo 与所有查询串参数值，保留可读的主机、路径与参数名。
+ *
+ * 真源是 `src/util/redact.ts` 的 `maskUrlCredentials`；这里是逐语义副本，
+ * 因为 `dsh/*.ts` 不能 import `src/`（见 CLAUDE.md「dsh 两个入口现在走 tsc」
+ * 一节，跨过去会让整个 src 依赖树被拉进这次编译）。改这里时同步改真源。
+ *
+ * 判据与真源一致：URL 能解析时，userinfo 重建为 `<scheme>://***@<host>...`，
+ * 查询串参数值一律换成 `[redacted]`（无 userinfo 且无查询串时原样返回）；
+ * 解析不了时只按 `scheme://...@` 的形态做正则兜底。
+ */
+function maskedSearch(search: string): string {
+  if (search === '') return '';
+  return (
+    '?' +
+    search
+      .slice(1)
+      .split('&')
+      .map((part) => {
+        const eq = part.indexOf('=');
+        return eq === -1 ? part : `${part.slice(0, eq)}=[redacted]`;
+      })
+      .join('&')
+  );
+}
+
+function maskUrlCredentials(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const hasCreds = parsed.username !== '' || parsed.password !== '';
+    if (!hasCreds && parsed.search === '') return url;
+    // 手工重建而不是改 username/password：URL 序列化会把 [redacted] 这类
+    // 字符百分号转义，反而看不懂。
+    const auth = hasCreds ? '***@' : '';
+    return `${parsed.protocol}//${auth}${parsed.host}${parsed.pathname}${maskedSearch(parsed.search)}${parsed.hash}`;
+  } catch {
+    // 两个分隔符起步，与真源的 RAW_USERINFO 一致：无斜杠的写法都能解析，
+    // 走到这里的只可能是解析不了的形态。
+    return url.replace(/^([a-z][a-z0-9+.-]*:[\\/]{2,4})[^\s/?#]*@/i, '$1***@');
+  }
+}
+
+/**
+ * 拒绝把脱敏后的端点原样写回配置。
+ *
+ * 卡片下发的 baseURL / proxy / MCP url / MCP proxy 是 maskUrlCredentials
+ * 之后的形态（userinfo 为 `***@`，查询串值为 `[redacted]`），而客户端把它
+ * 当作输入框的初值。用户在它上面改一个字符再保存，字面掩码就会被写进配置，
+ * 把真实凭据永久盖掉。后端是最后一道闸：这里拒绝，并提示重填完整 URL 或
+ * 保持字段不动。
+ *
+ * 解析不了的值不在这里判：各字段自己已有前缀 / 协议校验，它们会给出更准确
+ * 的错误。
+ */
+function assertNotMaskedUrl(value: string, label: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return;
+  }
+  const hasMaskedQuery = Array.from(parsed.searchParams.values()).includes('[redacted]');
+  if (parsed.username === '***' || parsed.password === '***' || hasMaskedQuery) {
+    throw new Error(
+      `${label} still contains the masked credentials (*** or [redacted]) from the settings card. Re-enter the full URL with the real credentials, or leave the field unchanged.`,
+    );
   }
 }
 
@@ -2113,13 +2542,41 @@ function watchModsearchConfigFile(ctx: any, onChange: () => void): () => void {
  * 注册是异步的，而 `apply` 是同步的。工作启动后，等它落定工具才出现；在一台
  * 服务器慢或不可达的机器上，搜索立刻可用，而不是等一个来回之后才可用。
  */
-function registerMcpTools(ctx: any): () => void {
+function registerMcpTools(ctx: any): () => Promise<void> {
   let result: Bag | undefined;
   let disposed = false;
   let lastSignature = '';
   let inFlight = false;
+  /**
+   * 在飞期间又来了一次重载请求。
+   *
+   * 监视器在 onChange 之前就更新了 lastFingerprint，同一次保存不会再触发
+   * 第二遍；没有这个标记，握手期间（最长数十秒）到达的配置变更就被静默
+   * 丢弃，工具永远停在旧配置上。
+   */
+  let dirty = false;
+  /** 下一次过签名闸时强制重建（失败重试用：它必须绕开签名比对）。 */
+  let force = false;
   /** 失败后的自动重试定时器；null 表示没有排队的重试。 */
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /**
+   * 连接参数指纹。这些字段不决定「哪些工具存在」，却决定「连不连得上、
+   * 连到哪、用谁的身份」：只改 headers 或 proxy 也必须重建会话，否则轮换
+   * 凭据后旧会话继续跑，故障只表现为 401 或连接错误。
+   *
+   * headers 的键顺序不影响语义，排序后再序列化；proxy 的三态必须区分
+   * （undefined = 跟随环境变量，null = 直连，字符串 = 指定代理）。
+   */
+  const connectionShape = (server: Bag) => [
+    typeof server.transport === 'string' ? server.transport : null,
+    typeof server.url === 'string' ? server.url : null,
+    typeof server.timeoutMs === 'number' ? server.timeoutMs : null,
+    server.proxy === undefined ? '<env>' : server.proxy === null ? '<direct>' : String(server.proxy),
+    isPlainObject(server.headers)
+      ? Object.entries(server.headers as Bag).sort(([a], [b]) => a.localeCompare(b))
+      : null,
+  ];
 
   /** 配置里决定「哪些工具存在」的那一部分。 */
   const signatureOf = (servers: Bag) => {
@@ -2132,15 +2589,37 @@ function registerMcpTools(ctx: any): () => void {
           server.enabled !== false,
           Array.isArray(server.allowTools) ? [...(server.allowTools as unknown[])].sort() : null,
           isPlainObject(server.toolNames) ? Object.entries(server.toolNames as Bag).sort() : null,
-          typeof server.url === 'string' ? server.url : null,
+          connectionShape(server),
         ];
       })
       .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
     return JSON.stringify(shape);
   };
 
+  /**
+   * 一轮注册结束的统一收口：先归零在途计数，再决定要不要补跑一轮。
+   *
+   * 每一处提前 return 与收尾都必须走它。单独写 `inFlight = false` 的路径
+   * 正是「在飞期间的配置变更被静默丢弃」的来源：监视器已经更新了指纹，
+   * 同一次保存不会再触发，不在这里补跑就永远丢了。
+   */
+  const release = () => {
+    inFlight = false;
+    if (!dirty || disposed) {
+      return;
+    }
+    dirty = false;
+    queueMicrotask(() => {
+      settle().catch((error) => {
+        console.error(`[searchfuse] mcp reload failed: ${caughtMessage(error)}`);
+      });
+    });
+  };
+
   const settle = async () => {
     if (inFlight) {
+      // 记下这次请求，本轮结束后补跑；绝不能静默丢掉。
+      dirty = true;
       return;
     }
     inFlight = true;
@@ -2149,20 +2628,27 @@ function registerMcpTools(ctx: any): () => void {
       config = readModsearchConfig();
     } catch (error) {
       console.error(`[searchfuse] mcp skipped: ${caughtMessage(error)}`);
-      inFlight = false;
+      release();
       return;
     }
-    const servers = (isPlainObject(config.mcp) ? config.mcp : {}) as Bag;
+    // 与 doctor / CLI 同一个合并点（src/config.ts 的 effectiveMcp）：默认集合
+    // 必须在这里补齐。只读 config.mcp 时，默认项在文件里没有条目，用户关一次
+    // 再开只会写进 enabled，registry 最终拿 undefined url 去握手。
+    const servers = mergeMcpServers(config) as Bag;
     const enabled = Object.entries(servers).filter(
       ([, rawServer]) => isPlainObject(rawServer) && (rawServer as Bag).enabled !== false,
     );
     const signature = signatureOf(servers);
     // 自上一趟以来没有任何变化：已注册的工具正是对这一份配置的应答，替换它们
     // 只会毫无理由地把活着的工具定义删掉再重建。
-    if (signature === lastSignature && result !== undefined) {
-      inFlight = false;
+    //
+    // force 是失败重试的通行证：重试期间可能有一轮在飞、且恰好把 lastSignature
+    // 写成了新值，只比签名会让这次重试被吞掉。
+    if (!force && signature === lastSignature && result !== undefined) {
+      release();
       return;
     }
+    force = false;
 
     // 旧的一代先走。旧工具仍被占用时注册新工具，会在同名上冲突，让整趟注册
     // 失败。
@@ -2174,7 +2660,7 @@ function registerMcpTools(ctx: any): () => void {
     lastSignature = signature;
 
     if (enabled.length === 0) {
-      inFlight = false;
+      release();
       return;
     }
     // 注册表自己产出它要的东西；宿主接受裸 JSON-Schema 定义，所以本插件仍然
@@ -2187,11 +2673,11 @@ function registerMcpTools(ctx: any): () => void {
       mod = await import('../dist/mcp-registry.js');
     } catch (error) {
       console.error(`[searchfuse] mcp client unavailable: ${caughtMessage(error)}`);
-      inFlight = false;
+      release();
       return;
     }
     if (disposed) {
-      inFlight = false;
+      release();
       return;
     }
     try {
@@ -2201,15 +2687,15 @@ function registerMcpTools(ctx: any): () => void {
         toolNames: collectMcpToolNames(servers),
         // 用户提升为工具的任何引擎：这些名字已经在屏幕上了，一个服务器
         // 悄悄占用其中一个，等于把一个能用的工具换成别人的。
-        reservedNames: engineToolNames(),
+        reservedNames: await engineToolNames(),
       });
       result = registered;
     } catch (error) {
       console.error(`[searchfuse] mcp registration failed: ${caughtMessage(error)}`);
-      inFlight = false;
+      release();
       return;
     }
-    inFlight = false;
+    release();
     // 从这一行起，`result` 就是这一代注册的会话；上面的 try/catch 已保证失败
     // 路径提前返回，所以这里用一个局部常量把「可能未定义」收窄掉。
     const session = result as Bag;
@@ -2236,6 +2722,12 @@ function registerMcpTools(ctx: any): () => void {
     // 才会触发下一轮。这里补上自动重试，并给一个足够长的间隔：立刻重试只会
     // 撞上同一个故障，而太长的等待又让恢复显得像卡住了。
     const failed = session.reports.filter((r: Bag) => r.error !== undefined);
+    // 这一轮全部连上了：排队中的失败重试已经失去理由。不清它，30 秒后
+    // 回调仍会 force 重连，把已经健康的 MCP 会话全量 disposeTools + closeAll。
+    if (failed.length === 0 && retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (failed.length > 0 && !disposed && retryTimer === null) {
       retryTimer = setTimeout(() => {
         retryTimer = null;
@@ -2246,6 +2738,10 @@ function registerMcpTools(ctx: any): () => void {
         // 要借此获得第二次机会，而已经连上的会因为同名冲突预先被 disposeTools
         // 拆掉再重建——代价是它们也要重新握手一次，但这是唯一能让两者同时
         // 成立的路径，且只在有失败时才发生。
+        //
+        // force 额外兜一层：重试被触发时可能还有一轮在飞，那一轮结束时会把
+        // lastSignature 写成新值；只靠空签名会被它覆盖，这次重试就白排了。
+        force = true;
         lastSignature = '';
         settle().catch((error) => {
           console.error(`[searchfuse] mcp retry failed: ${caughtMessage(error)}`);
@@ -2318,7 +2814,7 @@ function collectMcpToolNames(servers: Bag): Bag {
  * 注册是同步的，而且直接读配置文件，所以配置问题会在加载时暴露，并点名是哪
  * 个文件，而不是变成一个莫名其妙什么都不做的工具。
  */
-function registerEngineTools(ctx: any): () => void {
+function registerEngineTools(ctx: any): () => Promise<void> {
   /** 上一轮注册的撤销句柄，以及那一轮对应的配置签名。 */
   const registered: Array<() => void> = [];
   let lastSignature: string | undefined;
@@ -2340,13 +2836,14 @@ function registerEngineTools(ctx: any): () => void {
     //   - 开关一律走 engineEnabled：默认关闭的引擎（OFF_UNLESS_ENABLED）
     //     在配置文件里没有 enabled 条目时算关。写成 `coerceBoolean(...) !==
     //     false` 会把「没写」算成开，于是「从关到开」这一步签名不变。
+    const pin = canonicalEngine(config.engine);
     const shape = CARD_ENGINES.map((name) => {
       const settings = fileSettingsFor(name, config);
       const expose = isPlainObject(settings.expose) ? settings.expose : {};
       return [
         name,
-        expose.tool === true,
-        engineEnabled(name, settings),
+        coerceBoolean(expose.tool) === true,
+        engineEnabled(name, settings, pin),
         typeof settings.toolName === 'string' ? settings.toolName.trim() : '',
       ];
     });
@@ -2364,23 +2861,25 @@ function registerEngineTools(ctx: any): () => void {
     registered.length = 0;
   };
 
-  const reload = () => {
-    let config;
+  const reload = async (): Promise<void> => {
+    let raw: Bag;
     try {
-      config = readModsearchConfig();
+      raw = readModsearchConfig();
     } catch (error) {
       // 配置文件坏了：保留现有工具，而不是先把它们撤掉再发现没东西可注册。
       // 一份写着半截 JSON 的文件不该让模型手里的工具突然消失。
       console.error(`[searchfuse] engine tools reload skipped: ${caughtMessage(error)}`);
       return;
     }
+    // 与摘要共用同一个迁移投影：旧 providers 段（含别名、显式 enabled、
+    // expose/toolName）注册成工具，与卡片显示的形态一致。
+    const config = await migratedConfigView(raw);
     const signature = signatureOf(config);
     if (signature === lastSignature) {
       return;
     }
     // 旧的一代先走：新工具与旧工具同名的场合，同时存在会让整趟注册失败。
     disposeAll();
-    lastSignature = signature;
 
     const claimed = new Set<string>();
     // 遍历全部已知引擎，而不是只遍历配置文件里那些条目。
@@ -2392,17 +2891,18 @@ function registerEngineTools(ctx: any): () => void {
     //
     // 配置里可能用别名写同一个引擎（`exa` / `Exa`），`fileSettingsFor` 会按
     // 别名聚合，所以这里按键查也不会漏。
+    const pin = canonicalEngine(config.engine);
     for (const engine of CARD_ENGINES) {
       const rawSettings = fileSettingsFor(engine, config);
       const expose = isPlainObject(rawSettings.expose) ? rawSettings.expose : {};
-      if (expose.tool !== true) {
+      if (coerceBoolean(expose.tool) !== true) {
         continue;
       }
       // `enabled: false` 是彻底的总开关，不只是「不参与融合」。用户关掉的引擎
       // 不能再以工具的身份出现：否则这个开关的含义就跟它说的不一样了。
       // 用 engineEnabled 而不是直接查 enabled：默认关闭的引擎从没在文件里
       // 写过 enabled，只查文件等于让它们绕过了这道闸。
-      if (!engineEnabled(engine, rawSettings)) {
+      if (!engineEnabled(engine, rawSettings, pin)) {
         continue;
       }
       const name =
@@ -2413,6 +2913,21 @@ function registerEngineTools(ctx: any): () => void {
         console.error(`[searchfuse] engine tool skipped: "${name}" is already taken`);
         continue;
       }
+      // 宿主里可能已经有同名工具（别的插件先注册了同一个名字）。真宿主的
+      // register 对重名会抛（entries.ts 的重复检查），而 apply 对初始 reload
+      // 没有 try/catch：一个重名就让整个插件加载失败，连搜索 provider 都
+      // 一起没了。这里的预检与 src/mcp/registry.ts 对同一风险的防护同判据。
+      let hostHas = false;
+      try {
+        hostHas = typeof ctx.tools?.get === 'function' && ctx.tools.get(name) !== undefined;
+      } catch {
+        // 宿主的 get 自己出错时按「没有」处理：宁可让下面的 register 决定，
+        // 也不该因为一次探测失败而吞掉这个工具。
+      }
+      if (hostHas) {
+        console.error(`[searchfuse] engine tool skipped: "${name}" is already registered by the host`);
+        continue;
+      }
       claimed.add(name);
       const undo = ctx.tools.register(
         engineToolDefinition({ name, engine, describe: engineDescription(engine) }),
@@ -2421,9 +2936,15 @@ function registerEngineTools(ctx: any): () => void {
         registered.push(undo);
       }
     }
+    // 签名只在整轮注册成功之后提交。中途抛错（重名、宿主拒绝）时下一轮
+    // 必须看到旧签名、disposeAll 后重试；提前写死会让失败那轮的签名被当成
+    // 已完成，下一轮同签名直接早退，剩余引擎的工具永久消失。
+    lastSignature = signature;
   };
 
-  reload();
+  void reload().catch((error) => {
+    console.error(`[searchfuse] engine tools setup failed: ${caughtMessage(error)}`);
+  });
   return reload;
 }
 
@@ -2432,6 +2953,10 @@ function engineToolDefinition({ name, engine, describe }: { name: string; engine
   return {
     name,
     description: describe,
+    // 这个工具不接受执行目标机器，在任何宿主选择下都应可运行。省略 host
+    // 等于只允许本地宿主，远程调用会在策略判定之前报 HOST_UNSUPPORTED；
+    // 官方的 web_search / web_fetch 同样声明 independent。
+    host: 'independent',
     parameters: {
       type: 'object',
       properties: {
@@ -2467,8 +2992,7 @@ function engineToolDefinition({ name, engine, describe }: { name: string; engine
         throw new Error(`${name} needs a non-empty string "query".`);
       }
       const cliArgs = [
-        '-q',
-        args.query,
+        '-q=' + args.query,
         '--engine',
         engine,
         ...ownToolBudget(),
@@ -2497,42 +3021,17 @@ function engineDescription(engine: string): string {
 }
 
 function registerConfigRoute(ctx: any): void {
+  // 宿主 WebRoute 的契约只有 kind/path/handler/auth（auth 缺省即 required），
+  // 没有 name：路由按 kind+path 匹配，多写的字段会被静默忽略。
   const route = {
-    name: 'modsearch-config',
     kind: 'exact',
     path: '/searchfuse/config',
+    auth: 'required',
     handler: async (req: Bag, res: Bag) => {
       const send = (status: number, body: Bag): void => {
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(body));
       };
-      // 同源守卫。裸的 webServer 注册表不继承 dsh 的 Connection 鉴权，宿主侧
-      // 也不施加任何 Host/Origin 策略，所以这条路由必须自己守：
-      //  - Host 必须指向本机回环，挡掉 DNS rebinding。
-      //  - Origin 若存在必须同源，挡掉跨站读取响应。
-      //  - POST 必须是 application/json：浏览器对非 JSON 的跨站 POST 可走
-      //    “简单请求”绕开 CORS 预检，强制 JSON 会让它在预检阶段就被拒。
-      const sameOrigin = (value: unknown): boolean => {
-        if (typeof value !== 'string' || value === '') return true; // 非浏览器客户端没有 Origin
-        try {
-          const origin = new URL(value)
-          return origin.hostname === '127.0.0.1'
-            || origin.hostname === 'localhost'
-            || origin.hostname === '[::1]'
-        } catch {
-          return false
-        }
-      }
-      const hostIsLoopback = (() => {
-        const raw = req.headers?.host
-        if (typeof raw !== 'string' || raw === '') return true // 无 Host 头：非浏览器直连
-        const hostname = raw.startsWith('[') ? raw.slice(0, raw.indexOf(']') + 1) : raw.split(':')[0]
-        return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]'
-      })()
-      if (!hostIsLoopback || !sameOrigin(req.headers?.origin)) {
-        send(403, { error: 'request must come from the local host' })
-        return
-      }
       if (req.method === 'GET') {
         try {
           const summary = (await engineSummary()) as Bag;
@@ -2600,7 +3099,13 @@ function registerConfigRoute(ctx: any): void {
 // 设置卡片的另一半，住在 socket 的这一侧，可以像 client.js 暴露 `__card` 那样
 // 从测试套件里够到。它读写真实的文件和真实的环境变量，所以它是针对这两者被
 // 测试的，而不是只通过 HTTP 路由测。
-export const __config = { engineSummary, applyCardSettings, modsearchConfigPath };
+export const __config = {
+  engineSummary,
+  applyCardSettings,
+  modsearchConfigPath,
+  mergeMcpServers,
+  providerBudgets,
+};
 
 interface RunResult {
   stdout: string;

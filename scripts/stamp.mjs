@@ -111,11 +111,20 @@ export function dshInstallTargets(root, pkgName) {
     pattern: new RegExp(`npx -y ${escaped}@(\\d+\\.\\d+\\.\\d+)\` in place of the launcher`),
     format: (version) => `npx -y ${pkgName}@${version}\` in place of the launcher`,
   };
+  // INSTALL.md 里还有一处 `npx -y <pkg>@<ver> config set ...`（教学 dsh 用户
+  // 改引擎开关）。它不属于上面两种形态，漏掉就会在同一份文档里留下两个版本号。
+  const configSetTarget = {
+    name: 'INSTALL.md config set',
+    file: join(root, 'INSTALL.md'),
+    pattern: new RegExp(`npx -y ${escaped}@(\\d+\\.\\d+\\.\\d+) config set`),
+    format: (version) => `npx -y ${pkgName}@${version} config set`,
+  };
   // README 的命令同时带 `<profile>` 占位符和版本号：占位符保证通用，版本号保证
   // 复制粘贴出去装到的就是本仓库发布的这一版。两处各自戳。
   return [
     target('INSTALL.md dsh install', 'INSTALL.md', '"$PROFILE"'),
     installConfigTarget,
+    configSetTarget,
     target('README.md dsh install', 'README.md', '<profile>'),
     target('README.zh-CN.md dsh install', 'README.zh-CN.md', '<profile>'),
   ];

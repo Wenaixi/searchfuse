@@ -12,6 +12,10 @@
       "scripts/**/*.js",
       "evals/**/*.mjs",
       "dsh/**/*.js",
+      "dsh/**/*.ts",
+      "claude/**/*.ts",
+      "omp/**/*.ts",
+      "test/**/*.ts",
       "vite.config.ts"
     ]
   },
@@ -45,6 +49,9 @@
       "includes": ["src/**/*.test.ts"],
       "linter": {
         "rules": {
+          "correctness": {
+            "noComponentHookFactories": "off"
+          },
           "suspicious": {
             "noDuplicateTestHooks": "off"
           }

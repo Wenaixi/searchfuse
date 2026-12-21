@@ -131,13 +131,15 @@ function laterEntry(existing: CooldownEntry | undefined, incoming: CooldownEntry
 }
 
 /**
- * Read-modify-write the state file under an atomic rename. Two processes writing
- * at once used to clobber each other, because each wrote its whole in-memory
- * snapshot over the file, so the second write dropped whatever the first had
- * recorded. We re-read the latest on-disk state, apply the caller's change to
- * that (set or replace one engine, or delete one), and write the union, so a
- * cooldown another process recorded meanwhile survives. Still a temp file plus
- * rename, so a crash mid-write cannot leave a partial file behind.
+ * Read-modify-write the state file under an atomic rename.
+ *
+ * 这是无锁的读-改-写，两个进程同时写时后 rename 的会整体覆盖先写的。我们能
+ * 缩小窗口但不能消灭它。做法是写盘前再读一次最新盘面，并把同一个 mutate
+ * 重放到它上面（mutate 只是幂等的 set/delete）：
+ * - 对方在本次首读之后、这次重读之前落盘 → 它的记录被保住；
+ * - 对方在重读之后、rename 之前落盘 → 仍会被覆盖。
+ * 状态是纯缓存，丢一条冷却只会多试一次，不值得为此加跨进程锁。
+ * 写盘仍是临时文件加 rename，崩溃不会留下半截文件。
  */
 function updateStateOnDisk(
   statePath: string,
@@ -151,6 +153,9 @@ function updateStateOnDisk(
     // the write entirely: the success path stays free of disk writes.
     return merged;
   }
+  // 写盘前重读：并发写入若已落盘，在这里被接住而不是被 rename 覆盖。
+  const latest = loadCooldownState(statePath);
+  mutate(latest);
   // Same directory as the config file, which holds key material: created 0700.
   // An existing directory keeps its mode (a deliberate user choice), and the
   // files inside carry their own 0600.
@@ -165,14 +170,26 @@ function updateStateOnDisk(
   }
   const unique = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
   const tmp = path.join(dir, `.state.${unique}.tmp`);
-  fs.writeFileSync(tmp, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, statePath);
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(latest, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, statePath);
+  } catch (error) {
+    // rename 失败（Windows 上目标被占用时是 EPERM）不能留下临时文件：
+    // 每失败一次就残留一个，而同仓其它原子写（config.ts、hosts.ts）都会
+    // 清理自己的临时文件。清理本身失败就算了，原始错误更重要。
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // 临时文件可能根本没建出来，或已经被移走。
+    }
+    throw error;
+  }
   try {
     fs.chmodSync(statePath, 0o600);
   } catch {
     // best effort on platforms without chmod
   }
-  return merged;
+  return latest;
 }
 
 /** The active cooldown entry for an engine, or undefined if it is not cooling now. */
@@ -288,7 +305,11 @@ export function classifyQuota(error: unknown, now: Date): Date | null {
   const looksRateLimited = /rate.?limit|too many requests|\b429\b/i.test(message);
   // Tavily's monthly plan cap (432) and PAYGO cap (433) are a spent monthly
   // budget carried in the status code, not a per-second blip.
-  const monthlyStatus = /\bhttp 43[23]\b/i.test(message);
+  //
+  // 必须带语境：裸 `\b43[23]\b` 会命中任何独立出现的数字，最典型的是
+  // `engine timed out after 432 ms`——一次瞬时超时因此被记 45 分钟（甚至
+  // 一天）冷却，把健康引擎挂起。只认紧跟在状态码词汇后面的 432/433。
+  const monthlyStatus = /\b(?:http|status|code|error|returned)\D{0,4}43[23]\b/i.test(message);
   // 402 Payment Required 也是花光的预算，而且它是**大多数** provider 表达
   // 「额度用尽」的方式：anysearch/keenable 写 `(HTTP 402)`，firecrawl/exa
   // 写 "out of credits"。早先只有 432/433 走月度 TTL，于是这些月度额度被
@@ -319,10 +340,6 @@ export function classifyQuota(error: unknown, now: Date): Date | null {
     monthlyStatus ||
     paymentRequired ||
     creditReason ||
-    // 裸状态码也算：`tavily returned 432` 这类消息没有「quota」字样，
-    // 但它就是月度额度耗尽。早先它在这个判据上被直接丢弃，等于该次失败
-    // 完全不记冷却、下次照旧撞墙。
-    /\b43[23]\b/i.test(message) ||
     /quota|out of credit|insufficient (?:balance|credit)|credits? (?:exhausted|used up)|balance|Resets? in/i.test(
       message,
     );

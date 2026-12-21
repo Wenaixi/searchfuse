@@ -22,8 +22,9 @@ const root = dirname(fileURLToPath(import.meta.url)) + '/..';
  * 从 engines.dsh 推导徽章文本。
  *
  * 三种形态，按优先级：
- *   1. 闭区间上限 `<=X`：X 就是「支持的最高版本」，原样显示。这是首选写法——
- *      它把「实测到哪一版为止」说得最清楚，而开区间上限只看主次版本。
+ *   1. 闭区间上限 `<=X`：X 一般是「支持的最高版本」，原样显示。但 `<=X.Y.99`
+ *      是「本系列最高到 99」的哨兵写法，归约成 `X.Y.x`，与开区间上限同一口径
+ *      （同一份 engines.dsh 在六个仓的徽章上必须是同一种读法）。
  *   2. 开区间上限 `<X.Y.Z`：归约成该系列。注意这里**不能减一**：
  *      `<0.3.0` 在 includePrerelease 判定下放行的是整条 0.3.0 预发布线
  *      （0.3.0-alpha.1、0.3.0-rc.1 都通过），所以徽章是 `0.3.x`。
@@ -33,9 +34,15 @@ const root = dirname(fileURLToPath(import.meta.url)) + '/..';
  */
 export function badgeText(enginesDsh) {
   if (typeof enginesDsh !== 'string' || enginesDsh.trim() === '') return null;
-  // 1. `<=0.2.3-alpha.4` 这类闭区间：直接就是最能说明问题的那个版本号
+  // 1. 闭区间：`<=X.Y.99` 是哨兵（本系列最高到 99），归约成 `X.Y.x`；
+  //    其余闭区间（如 `<=0.2.3-alpha.4`）原样显示，它就是最能说明问题的版本号。
   const inclusive = enginesDsh.match(/<=\s*(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
-  if (inclusive) return inclusive[1];
+  if (inclusive) {
+    const version = inclusive[1];
+    const sentinel = version.match(/^(\d+)\.(\d+)\.99$/);
+    if (sentinel) return `${Number(sentinel[1])}.${Number(sentinel[2])}.x`;
+    return version;
+  }
   // 2. 取排他上限的系列：`<0.3.0` -> `0.3.x`。
   //    `<0.3.0-0` 是旧写法，它的语义是「0.2 系列」，单独识别以保持历史可读性。
   const zeroPre = enginesDsh.match(/<\s*(\d+)\.(\d+)\.\d+-0\b/);
@@ -72,6 +79,16 @@ export function rewriteReadme(text, label) {
   return text.replace(BADGE_RE, badge).replace(BADGE_HTML_RE, badgeHtml);
 }
 
+/**
+ * 数一份 README 里有多少条 DSH 徽章（Markdown 与 HTML 两种形态合计）。
+ *
+ * rewriteReadme 只能替换「已经存在的」徽章；一个徽章都没有时它原样返回，
+ * 于是 --check 会把缺失当成一致。这里单独计数，让缺失也计入 drift。
+ */
+export function countBadges(text) {
+  return (text.match(BADGE_RE) ?? []).length + (text.match(BADGE_HTML_RE) ?? []).length;
+}
+
 function main() {
   const check = process.argv.includes('--check');
   const selfCheck = process.argv.includes('--self-check');
@@ -82,6 +99,8 @@ function main() {
       ['>=0.2.2-rc.1 <0.3.0', '0.3.x'],
       ['>=0.2.2-rc.1 <0.3.0-0', '0.2.x'],
       ['>=0.2.2-rc.1 <=0.2.3-alpha.4', '0.2.3-alpha.4'],
+      // `<=X.Y.99` 是哨兵上界：徽章显示 X.Y.x，而不是一个并不存在的 X.Y.99。
+      ['>=0.3.0-0 <=0.3.99', '0.3.x'],
       ['>=0.2.2-rc.1', '0.2.2-rc.1+'],
       ['>=1.0.0 <1.1.0', '1.1.x'],
     ];
@@ -111,6 +130,13 @@ function main() {
   for (const file of readmes) {
     const path = join(root, file);
     const before = readFileSync(path, 'utf8');
+    const found = countBadges(before);
+    if (found === 0) {
+      // 没有徽章可替换：rewriteReadme 会原样返回，不单独计数就会被当成一致。
+      drift += 1;
+      console.error(`[badges] ${file} 没有 DSH 徽章（应在徽章块里有一条显示 "${label}" 的徽章）`);
+      continue;
+    }
     const after = rewriteReadme(before, label);
     if (before === after) {
       console.log(`[badges] ${file} 已是最新`);

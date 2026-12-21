@@ -139,25 +139,41 @@ describe('fetch() 的失败语义', () => {
     await expect(provider.fetch({ url: PAGE_URL })).rejects.toThrow(/boom/);
   });
 
-  it('抛出的错误带机器可路由的 code 与 cause，宿主据此归类失败', async () => {
+  it('普通失败带本地诊断 code 与 cause，但 code 不是宿主的归类依据', async () => {
     const cause = new Error('原样保留的内层失败');
     const failing = vi.fn(async () => {
       throw cause;
     }) as unknown as typeof runFetchChain;
     const provider = toWebFetchProvider(failing, {}, {});
     await expect(provider.fetch({ url: PAGE_URL })).rejects.toMatchObject({
+      // 普通 Error 上的 code 只给本地日志与测试看：宿主只从 HarnessError
+      // 取 info.code，这个字段不会参与它的失败归类。
+      name: 'Error',
       code: 'WEB_PROVIDER_ERROR',
       cause,
     });
   });
 
-  it('调用方取消时透出取消语义，而不是当成引擎失败', async () => {
-    const failing = vi.fn(async (_c, _e, _u, options: { signal?: AbortSignal }) => {
-      throw new Error(options.signal?.aborted ? '抓取已取消。' : '无关失败');
-    }) as unknown as typeof runFetchChain;
-    const provider = toWebFetchProvider(failing, {}, {});
+  it('进入时已取消：不调用链，抛宿主认得的 AbortError', async () => {
+    const { run } = stubRunChain(page('ok'));
+    const provider = toWebFetchProvider(run, {}, {});
     const controller = new AbortController();
     controller.abort();
-    await expect(provider.fetch({ url: PAGE_URL }, controller.signal)).rejects.toThrow(/取消/);
+    await expect(
+      provider.fetch({ url: PAGE_URL }, controller.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('链执行期间取消：抛 AbortError，而不是被当成引擎失败', async () => {
+    const controller = new AbortController();
+    const failing = vi.fn(async () => {
+      controller.abort();
+      throw new Error('抓取已取消。');
+    }) as unknown as typeof runFetchChain;
+    const provider = toWebFetchProvider(failing, {}, {});
+    await expect(
+      provider.fetch({ url: PAGE_URL }, controller.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

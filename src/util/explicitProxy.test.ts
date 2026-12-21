@@ -49,4 +49,20 @@ describe('resolveExplicitProxy', () => {
     expect(() => resolveExplicitProxy('127.0.0.1:7890')).toThrow(/proxy/i);
     expect(() => resolveExplicitProxy('http://')).toThrow(/proxy/i);
   });
+
+  it('never echoes credentials embedded in a rejected proxy value', () => {
+    // 错误消息会进终端历史、日志与模型上下文：user:secret 必须被掩掉，
+    // 只留可读的主机部分。
+    const cases = ['ftp://user:secret@proxy', 'https://user:secret@'];
+    for (const value of cases) {
+      let message = '';
+      try {
+        resolveExplicitProxy(value);
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message, value).toMatch(/proxy/i);
+      expect(message, value).not.toContain('secret');
+    }
+  });
 });

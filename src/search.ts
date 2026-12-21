@@ -12,7 +12,7 @@ import {
   coolingEntry,
   type CooldownController,
 } from './cooldown.ts';
-import { fanout, type FanoutTarget } from './aggregate/fanout.ts';
+import { fanout, type FanoutOutcome, type FanoutTarget } from './aggregate/fanout.ts';
 import { rrfFuse } from './aggregate/rrf.ts';
 import {
   allEngines,
@@ -60,6 +60,14 @@ export interface RunSearchOptions {
    * 根本不使用它），路由行为与冷却机制出现之前完全一致。
    */
   cooldown?: CooldownController;
+  /**
+   * 调用方的取消信号（HTTP 客户端断开、宿主中止）。
+   *
+   * 引擎侧早就把「自己的超时」与「调用方取消」分开对待（`timeoutOrCancel`、
+   * fanout 的 linked signal），缺的只是这条链：没有它，常驻 serve 进程里
+   * 一个已经断开的请求仍会跑满整轮预算，白占引擎额度与并发。
+   */
+  signal?: AbortSignal;
 }
 
 /** 这一条目对请求的来源服务得如何。 */
@@ -216,7 +224,8 @@ export async function runSearch(options: RunSearchOptions): Promise<RunSearchRes
   let fusedWeb: SourceResult | undefined;
   let chainPlans = plans;
   if (mode === 'search' && aggregateMode(config) === 'rrf') {
-    fusedWeb = await runFused(config, env, query, timeoutMs, options);
+    const webPlanNotes = plans.find((plan) => plan.source === 'web')?.notes ?? [];
+    fusedWeb = await runFused(config, env, query, timeoutMs, options, deadline, webPlanNotes);
     if (fusedWeb !== undefined) {
       chainPlans = plans.filter((plan) => plan.source !== 'web');
     }
@@ -277,6 +286,8 @@ async function runFused(
   query: string | undefined,
   timeoutMs: number,
   options: RunSearchOptions,
+  deadline: RunDeadline | undefined,
+  planNotes: string[] = [],
 ): Promise<SourceResult | undefined> {
   // `--engine` 硬指定时这一整套融合不参与：调用方要的是某个具体引擎，
   // 不是一次聚合。链式路径会处理那次点名。
@@ -287,6 +298,12 @@ async function runFused(
   const controller = options.cooldown;
   const targets: FanoutTarget[] = [];
   const skipped: string[] = [];
+  // 每个引擎本次实际会用到的那把 key 的原始下标（无密钥引擎为 undefined）。
+  // 冷却记录必须落在真正被使用的那把 key 上，见下面重排处与
+  // recordFusedCooldowns 的注释。
+  const usedKeyIndices = new Map<string, number | undefined>();
+  // 多密钥引擎只有在配置了不止一把 key 时，attempt 才带 keyIndex。
+  const keyCounts = new Map<string, number>();
 
   for (const engine of allEngines()) {
     if (!engine.roles.includes('search') || engine.execute === undefined) {
@@ -316,8 +333,19 @@ async function runFused(
     // 轮换只发生在链式路径。于是链式把 key0 记成冷却后，下一次融合运行仍会
     // 拿 key0 去打同一堵墙。这里只重排顺序、不改 provider。
     //
-    // 单密钥引擎不受影响（keyCount<=1 时没必要动）。
+    // 重排的同时记下**实际使用的原始下标**：之后的失败/成功都要记在它头上。
+    // 早先无论怎么重排都固定按 0 记/清，于是 key0 冷却、key1 健康时，key1 的
+    // 失败记到 key0 上、成功又把 key0 的冷却清掉，key1 永不冷却，多密钥轮换
+    // 在融合模式下等于失效。
+    //
+    // 无密钥引擎（keyCount === 0）记 undefined：链式路径的 keyRunsFor 也是
+    // 这么给的，冷却键于是落在引擎级（`<engine>`），而读取方
+    // `coolingEngineEntry` 在 keyCount === 0 时只查引擎级键。固定写
+    // `::key:0` 会让这份冷却永远没人看得见，免密钥配额耗尽后每轮都重撞。
+    //
+    // 单密钥引擎不受影响（keyCount<=1 时没必要动），下标就是 0。
     let effective = settings;
+    let usedKeyIndex: number | undefined = keyCount === 0 ? undefined : 0;
     if (controller && keyCount > 1) {
       const keys = splitApiKeys(settings.apiKey);
       const healthy = keys.findIndex(
@@ -326,8 +354,11 @@ async function runFused(
       if (healthy > 0) {
         const reordered = [keys[healthy]!, ...keys.filter((_, index) => index !== healthy)];
         effective = { ...settings, apiKey: reordered.join(',') };
+        usedKeyIndex = healthy;
       }
     }
+    usedKeyIndices.set(engine.name, usedKeyIndex);
+    keyCounts.set(engine.name, keyCount);
     targets.push({ engine, settings: effective });
   }
 
@@ -342,49 +373,106 @@ async function runFused(
   const request = {
     mode: 'search' as const,
     query,
+    // 这三个是整轮运行的参数，与链式路径 callEngine 收到的是同一份。
+    // 早先融合只传 mode/query/maxResults/timeoutMs/settings，于是 rrf 模式下
+    // `--model` / `--prompt` / `--workdir` 被静默忽略（antigravity 真实消费
+    // 它们）。每引擎 settings.model 的优先权在 fanout 里合并，见那里。
+    model: options.model,
     maxResults: options.maxResults,
+    extraPrompt: options.prompt,
+    workdir: options.workdir,
     timeoutMs,
+    // 调用方取消要一路传到引擎：fanout 会把它与自己的截止时间链接起来
+    // 覆盖这个字段，这里写进去是为了让 request 的形状与链式路径一致。
+    signal: options.signal,
     settings: {},
   };
-  const budgetMs = aggregateDeadlineMs(config);
+  // 本次运行自己的截止时间也要算进融合预算：`--deadline` 是对整轮运行的
+  // 承诺，融合不能拿配置里的总预算把它盖过去。剩余量取整毫秒，因为
+  // `AbortSignal.timeout` 拒绝小数延迟（CLI 的起点是 performance.timeOrigin，
+  // 带小数）。预算已经用完时落回链式：链式会把每个引擎记成「skipped」，
+  // 比在这里发一批必然超时的请求更有用。
+  const remainingDeadlineMs =
+    deadline === undefined ? Number.POSITIVE_INFINITY : Math.max(0, deadline.at - Date.now());
+  const budgetMs = Math.min(aggregateDeadlineMs(config), Math.floor(remainingDeadlineMs));
+  if (budgetMs <= 0) {
+    return undefined;
+  }
   // 不再有融合结果缓存：曾有一份短期磁盘缓存，把重复查询变成一次磁盘读取，
   // 省下免密钥引擎的额度。它的代价是「同一个问题问两次，第二次可能拿到旧的
   // 答案，而你无从知道」——这在检索场景里是危险的，因为用户要的往往正是
   // 最新的那条。额度问题交给引擎自己的限流与冷却处理，答案新鲜度优先。
   let fanoutResult: Awaited<ReturnType<typeof fanout>>;
   try {
-    // 第四个参数是「调用方取消」，而这里没有取消信号可传：`runSearch` 是库
-    // 函数，中止由宿主层表达。所以传 undefined，让 fanout 用自己的预算判超时。
-    // 以前这里传的是 AbortSignal.timeout(budgetMs)，等于拿预算冒充取消，
-    // 把每一次超时都报成「the run was cancelled」。
+    // 第四个参数是「调用方取消」：它来自 RunSearchOptions.signal（serve 的
+    // HTTP 端点在这里传客户端断开的信号）。缺省时 fanout 只用自己的预算
+    // 判超时。不要拿 AbortSignal.timeout(budgetMs) 冒充它：那会把每一次
+    // 超时都报成「the run was cancelled」。
     fanoutResult = await fanout<{
       title: string;
       url: string;
       snippet: string;
-    }>(targets, request, budgetMs, undefined, { skipped });
+    }>(targets, request, budgetMs, options.signal, { skipped });
   } catch (error) {
     // **全部引擎都失败时也要记冷却。** 这是最需要记的情况：防火墙后面只有
     // 一个引擎、而它刚把额度用光，下一次运行还会再撞一次。`fanout` 抛出的
     // error 上带着每个引擎的原始原因（`outcomes`），用它把该记的记下来，
     // 再把原错误抛给调用方。
-    recordFusedCooldowns(controller, error);
+    recordFusedCooldowns(controller, usedKeyIndices, error);
     throw error;
   }
   const { outputs, failures, outcomes } = fanoutResult;
   const fused = rrfFuse(outputs);
+  // rrf 返回的是所有引擎的并集：maxResults 只被透传给每个引擎，并集本身没有
+  // 任何截断，--max-results 8 在 6 个引擎参与时最多能回 48 条。链式路径和 CLI
+  // 帮助都承诺「最多 maxResults 条」，融合必须一致，否则模型上下文被悄悄撑大。
+  const limited =
+    options.maxResults === undefined ? fused : fused.slice(0, options.maxResults);
   const enginesUsed = outputs.map((o) => o.engine);
+  // 按 fanout 结算顺序（即参与引擎顺序）恢复真实 attempts：只记录实际发起的
+  // 请求；冷却跳过的引擎没有请求，不产生 attempt，只进 warnings。
+  const attempts: EngineAttempt[] = outcomes.map((outcome: FanoutOutcome) => {
+    const keyCount = keyCounts.get(outcome.engine) ?? 0;
+    const keyIndex = keyCount > 1 ? usedKeyIndices.get(outcome.engine) : undefined;
+    const keyField = keyIndex === undefined ? {} : { keyIndex };
+    if (outcome.ok) {
+      return {
+        engine: outcome.engine,
+        ...keyField,
+        ok: true,
+        durationSeconds: outcome.durationSeconds,
+        ...engineSpend(outcome.usage),
+      };
+    }
+    const error =
+      outcome.error ??
+      redactSecrets(
+        outcome.reason instanceof Error
+          ? outcome.reason.message
+          : String(outcome.reason ?? 'unknown failure'),
+      );
+    return {
+      engine: outcome.engine,
+      ...keyField,
+      ok: false,
+      error,
+      durationSeconds: outcome.durationSeconds,
+    };
+  });
 
   // **融合路径也要记冷却。** 早先这里只读 `controller.state` 判断「跳过谁」，
   // 从不写：`record`/`clear` 只挂在链式路径上。于是默认的融合模式下
   // `state.json` 永远是空的，被额度耗尽的引擎每次运行都被重新撞一遍墙。
-  const cooldownNotes = recordFusedCooldowns(controller, undefined, outcomes) ?? [];
+  const cooldownNotes = recordFusedCooldowns(controller, usedKeyIndices, undefined, outcomes) ?? [];
 
   return buildFusedResult({
-    items: fused as unknown as Array<Record<string, unknown>>,
+    items: limited as unknown as Array<Record<string, unknown>>,
     engines: enginesUsed,
     failures,
     skipped,
     cooldownNotes,
+    attempts,
+    planNotes,
     durationSeconds: (Date.now() - startedAt) / 1000,
     query,
   });
@@ -401,6 +489,7 @@ async function runFused(
  */
 function recordFusedCooldowns(
   controller: CooldownController | undefined,
+  usedKeyIndices: Map<string, number | undefined>,
   fallbackError?: unknown,
   outcomes?: Array<{ engine: string; ok: boolean; reason?: unknown }>,
 ): string[] | undefined {
@@ -411,6 +500,10 @@ function recordFusedCooldowns(
     // 元素级守卫：`outcomes` 是 fans 出来的数据，形状由内部契约保证，但
     // `canonicalEngineName(undefined)` 会抛 TypeError。一行守卫比修复更省。
     if (typeof outcome?.engine !== 'string') continue;
+    // 该引擎本次实际使用的原始 key 下标。runFused 重排过密钥顺序，
+    // 下标 0 只是重排后的第一位，不代表配置里的第一把 key；
+    // 无密钥引擎显式是 undefined，冷却键落在引擎级。
+    const keyIndex = usedKeyIndices.get(outcome.engine);
     if (outcome.ok) {
       // **只在快照里确实有冷却记录时才 clear。** clearEngineCooldown 无条件
       // 调 updateStateOnDisk，后者先 readFileSync + JSON.parse（写被短路，
@@ -418,23 +511,22 @@ function recordFusedCooldowns(
       // 六次读盘，而绝大多数时候是空操作。
       //
       // 键要过 cooldownStateKey（内含 canonicalEngineName），否则别名的引擎
-      // 名（`antigravity-cli` vs `agy`）查不到自己那条。按 keyIndex 0 查，
-      // 与上面的记录对称；引擎级那条留给旧 state.json 的兼容回退。
-      const stateKey = cooldownStateKey(outcome.engine, 0);
+      // 名（`antigravity-cli` vs `agy`）查不到自己那条。按下标查，与下面的
+      // 记录对称；引擎级那条留给旧 state.json 的兼容回退。
+      const stateKey = cooldownStateKey(outcome.engine, keyIndex);
       if (controller.state.engineCooldowns[stateKey] !== undefined) {
-        controller.clear(outcome.engine, 0);
+        controller.clear(outcome.engine, keyIndex);
       }
       continue;
     }
     if (outcome.reason === undefined) continue;
     try {
-      // **必须带 keyIndex 0。** 融合路径每个引擎只跑一次、用的永远是重排后
-      // 的首个 key（见 runFused 里 `effective.apiKey` 那段），所以失败的那
-      // 一把就是索引 0。早先这里不传，记成了**引擎级**键——而
-      // `coolingEntry` 对引擎级键有一条「对所有 key 生效」的兼容回退，
-      // 于是下次融合把整个引擎跳过，双 key 用户的 key1 明明可用也被连坐。
-      // 链式路径一直传 keyIndex，两条路径的行为因此相反。
-      const entry = controller.record(outcome.engine, outcome.reason, 0);
+      // **必须带实际使用的下标。** 融合路径每个引擎只跑一次、用的是重排后
+      // 的首个 key（见 runFused 里 `effective.apiKey` 那段），失败的那把
+      // 就是 `keyIndex`。早先这里固定传 0：key0 冷却、key1 健康时，key1 的
+      // 失败记到 key0、成功又清掉 key0，key1 永不冷却。无密钥引擎传
+      // undefined，写出引擎级键，和链式路径的 keyRunsFor 行为一致。
+      const entry = controller.record(outcome.engine, outcome.reason, keyIndex);
       if (entry) {
         notes.push(
           `The ${outcome.engine} engine hit a lasting limit (quota or region) and is now cooling until ${entry.until}.`,
@@ -476,10 +568,24 @@ function buildFusedResult(input: {
   skipped: string[];
   /** 冷却提示：某个引擎被记下持续限制，与一次性的失败原因分开报。 */
   cooldownNotes?: string[];
+  /** 实际发出的每次引擎请求（融合路径由 fanout outcomes 映射）。 */
+  attempts: EngineAttempt[];
+  /** 路由计划的提示（例如配置里的引擎名拼错）。 */
+  planNotes?: string[];
   durationSeconds: number;
   query?: string;
 }): SourceResult {
-  const { items, engines, failures, skipped, cooldownNotes, durationSeconds, query } = input;
+  const {
+    items,
+    engines,
+    failures,
+    skipped,
+    cooldownNotes,
+    attempts,
+    planNotes,
+    durationSeconds,
+    query,
+  } = input;
   const multiSource = items.filter((item) => {
     const found = item.foundIn;
     return Array.isArray(found) && found.length > 1;
@@ -498,12 +604,35 @@ function buildFusedResult(input: {
     status: failures.length > 0 ? 'degraded' : 'ok',
     summary,
     items,
-    uncertainty: [...failures, ...skipped, ...(cooldownNotes ?? [])],
-    warnings:
-      items.length === 0 ? ['No results were returned by any of the eligible engines.'] : [],
-    attempts: [],
+    // 融合不合并各引擎自身的事实存疑；路由类信息（配置提示、失败、冷却跳过、
+    // 冷却记录）全部归 warnings，与 chain 路径和输出契约保持一致。
+    uncertainty: [],
+    warnings: [
+      ...(planNotes ?? []),
+      ...failures,
+      ...skipped,
+      ...(cooldownNotes ?? []),
+      ...(items.length === 0 ? ['No results were returned by any of the eligible engines.'] : []),
+    ],
+    attempts,
     durationSeconds,
   };
+}
+
+/**
+ * 调用方已取消时抛出 AbortError，而不是把中止记成引擎失败。
+ *
+ * 引擎收到已中止的信号都会快速失败，但那是一次假失败：旧代码把每个引擎的
+ * AbortError 记进 attempts 与 failures，试完所有引擎后报「Every engine ...
+ * failed」，用户会以为引擎全挂了，而不是自己按了停止。与 fetchChain 的取消
+ * 语义对齐：链已经没有意义，不再试下一个引擎。
+ */
+function throwIfCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    const error = new Error('搜索已取消。');
+    error.name = 'AbortError';
+    throw error;
+  }
 }
 
 async function runOneSource(
@@ -519,6 +648,8 @@ async function runOneSource(
   },
 ): Promise<SourceResult> {
   const { mode, query, timeoutMs, deadline, config, env, options } = context;
+  // 入口先判一次：已经取消的运行不该再启动任何引擎。
+  throwIfCancelled(options.signal);
 
   // 这个来源被请求了，但没有任何东西能服务它。返回一条显式的
   // 空条目，而不是把这个槽位丢掉，这样调用方能看到它确实被请求过，
@@ -594,6 +725,9 @@ async function runOneSource(
             timeoutMs: budget.engineTimeoutMs,
             settings: { ...settings, apiKey: keyRun.apiKey },
             apiKeySecrets: apiKeys,
+            // 调用方取消：引擎把它与自己的 timeout 合并（timeoutOrCancel），
+            // 于是断开的请求能在下一次检查点停下来，而不是跑满预算。
+            signal: options.signal,
           },
           budget.killAfterMs,
         );
@@ -601,6 +735,8 @@ async function runOneSource(
         successfulKeyIndex = keyRun.keyIndex;
         break;
       } catch (error) {
+        // 调用方取消：不记一次伪失败 attempt，也不继续下一个引擎。
+        throwIfCancelled(options.signal);
         // 引擎会自行脱敏自己的错误，但 attempts 与 warnings 会进入
         // 输出与模型上下文，所以这份记录也再脱敏一遍兜底。
         const message = redactSecrets(
@@ -697,7 +833,8 @@ async function runOneSource(
       source: requestedSource,
       requestedSource,
       engine: engine.name,
-      model,
+      // 契约是「没有模型时是空字符串」：直接放 undefined 会被 JSON 丢掉键。
+      model: model ?? '',
       status: 'ok' as SourceStatus,
       warnings: [...warnings, ...engineWarnings],
       attempts,
@@ -756,6 +893,8 @@ async function callEngine(
       invocation,
       killAfterMs,
       engine.describeFailure,
+      // 调用方取消要能真的掐断子进程：否则断开的请求会带着 agy 跑满预算。
+      request.signal,
     );
     return engine.parseOutput(commandResult.stdout);
   }

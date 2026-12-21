@@ -48,13 +48,25 @@ function makeDollar(stub: Stub): unknown {
 
 type WebSearchHandler = ($: unknown, e: unknown, next: unknown) => Promise<unknown>;
 
+/** 注册句柄 `.catch(...)` 挂上的错误回退，宿主在处理器抛错时调用它。 */
+type RegistrationCatch = ($: unknown, e: unknown, next: unknown) => unknown;
+
+interface ErrorSink {
+  onError?: RegistrationCatch;
+}
+
 /** 捕获 `register` 挂到 `tool.call` 上的 WebSearch handler。 */
-function captureHandler(): WebSearchHandler | undefined {
+function captureHandler(sink?: ErrorSink): WebSearchHandler | undefined {
   let captured: WebSearchHandler | undefined;
   // 宿主的 `on(...)` 返回一个可继续 `.catch()` 的注册句柄（用来挂错误回退）。
   // 桩必须复现这一点，否则 register 一进来就会 TypeError。
   const registration = {
-    catch: () => registration,
+    catch: (handler?: RegistrationCatch) => {
+      if (sink !== undefined && handler !== undefined) {
+        sink.onError = handler;
+      }
+      return registration;
+    },
   };
   const on = (event: string, matcherOrHandler: unknown, maybeHandler?: unknown): unknown => {
     const matcher = typeof matcherOrHandler === 'object' ? matcherOrHandler : undefined;
@@ -298,5 +310,71 @@ describe('Claude hook 的第三级兜底', () => {
 
     // 核心断言：一次回退都没有。回退就意味着取消被执行成了搜索。
     expect(nextCalls).toHaveLength(0);
+  });
+
+  it('注册级 catch 不把取消转成原生搜索回退', async () => {
+    // 处理器内部多处刻意把取消上抛；注册句柄的 .catch 若无条件 next(e)，
+    // 取消就被翻译成一次原生 WebSearch 回退，用户点了取消搜索却照旧跑。
+    const sink: ErrorSink = {};
+    const handler = captureHandler(sink);
+    expect(sink.onError).toBeDefined();
+
+    const abortError = new Error('aborted');
+    abortError.name = 'AbortError';
+    const dollar = {
+      settings: { read: async () => stub.settings.searchfuseHosts },
+      fs: { read: async () => '{"port": 12345, "token": "abc"}' },
+      process: {
+        run: async () => {
+          throw abortError;
+        },
+      },
+      http: {
+        // 先让 HTTP 路径失败，流程才会走到子进程兜底并抛出取消。
+        fetch: async () => {
+          throw new Error('connect ECONNREFUSED');
+        },
+      },
+    };
+    const nextCalls: unknown[] = [];
+    const next = Object.assign(
+      (event: unknown) => { nextCalls.push(event); },
+      // 宿主已经放弃了这个事件：取消信号为已中止。
+      { signal: { aborted: true } },
+    );
+
+    let thrown: unknown;
+    try {
+      await handler!(dollar, { query: 'anything' }, next);
+    } catch (error) {
+      thrown = error;
+    }
+    // 具体是哪一个 AbortError 不重要（处理器可能在多个检查点抛出），
+    // 重要的是它是取消类的错误。
+    expect((thrown as Error).name).toBe('AbortError');
+
+    // 宿主把处理器的异常交给注册级 catch。
+    let propagated: unknown;
+    try {
+      sink.onError!(undefined, thrown, next);
+    } catch (error) {
+      propagated = error;
+    }
+    expect(propagated).toBe(thrown);
+    expect(nextCalls).toHaveLength(0);
+  });
+
+  it('注册级 catch 仍把普通失败交回原生实现', async () => {
+    // 反向对照：不是取消时，回退必须保留，否则我们就把「失败」也吞了。
+    const sink: ErrorSink = {};
+    captureHandler(sink);
+    const nextCalls: unknown[] = [];
+    const next = Object.assign(
+      (event: unknown) => { nextCalls.push(event); },
+      { signal: { aborted: false } },
+    );
+    const failure = new Error('engine exploded');
+    sink.onError!(undefined, failure, next);
+    expect(nextCalls).toEqual([failure]);
   });
 });

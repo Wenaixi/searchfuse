@@ -7,7 +7,7 @@ import { KNOWN_TOP_LEVEL_KEYS } from './config-schema.ts';
 import { findEngine, listEngines } from './providers/index.ts';
 import { splitApiKeys } from './util/apiKeys.ts';
 import { resolveExplicitProxy } from './util/explicitProxy.ts';
-import { maskUrlCredentials, redactSecrets } from './util/redact.ts';
+import { maskUrlCredentials, redactSecrets, shownEngineName } from './util/redact.ts';
 
 // 分层配置：命令行参数 > 环境变量 > ~/.searchfuse/config.json > 内置默认。
 //
@@ -174,6 +174,15 @@ export interface ModsearchConfig {
   };
 }
 
+/**
+ * `serve.idleExitSeconds` 的上限。
+ *
+ * 空闲退出的延时是 `秒数 * 1000 + 2000`，而 Node 计时器的上限是 2^31-1
+ * 毫秒：超过它 `setTimeout` 会溢出成 1ms，服务监听后几乎立刻退出。
+ * 2147481 秒是仍能塞进上限的最大整数秒。
+ */
+const MAX_IDLE_EXIT_SECONDS = 2_147_481;
+
 /** 角色偏好收敛成单个字段之前，旧配置使用的形状。 */
 interface LegacyRoleConfig {
   engine?: string;
@@ -194,6 +203,14 @@ const MERGE_FILE_NAME = 'config.json';
  * `copyFileSync` 复制且保留时间戳。缓存没有保留价值，直接跳过。
  */
 const LEGACY_SKIP_NAMES = new Set(['cache.json']);
+/**
+ * 合并完成后的标记文件名，写在旧目录里。
+ *
+ * 旧目录是复制而不是移动、永不删除，而合并规则是「新文件缺的键从旧文件补」。
+ * 没有标记时，用户在新区里有意删掉的引擎或字段，会在下一条命令里被旧值复活。
+ * 有标记就跳过该文件的合并；标记写失败则维持原行为，下次再试。
+ */
+const LEGACY_MERGED_MARKER = '.merged-into-searchfuse';
 
 export const CONFIG_DIR = path.join(os.homedir(), DIR_NAME);
 export const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
@@ -201,16 +218,6 @@ export const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
 /** 在调用时才解析，这样伪造的 HOME（测试用）也会把配置重定向过去。 */
 export function currentConfigPath(): string {
   return path.join(os.homedir(), DIR_NAME, 'config.json');
-}
-
-/** 项目层的配置文件：`<cwd>/.searchfuse/config.json`。 */
-export function projectConfigPath(cwd: string = process.cwd()): string {
-  return path.join(cwd, DIR_NAME, 'config.json');
-}
-
-/** 宿主覆盖层的配置文件：`~/.searchfuse/hosts/<name>.json`。 */
-export function hostConfigPath(hostName: string): string {
-  return path.join(os.homedir(), DIR_NAME, 'hosts', `${hostName}.json`);
 }
 
 /**
@@ -245,6 +252,8 @@ export function migrateLegacyDir(): void {
   }
   for (const name of entries) {
     if (LEGACY_SKIP_NAMES.has(name)) continue;
+    // 标记文件是迁移自己的账本，不是要搬到新目录的用户数据。
+    if (name === LEGACY_MERGED_MARKER) continue;
     const from = path.join(legacy, name);
     const to = path.join(current, name);
     try {
@@ -252,8 +261,18 @@ export function migrateLegacyDir(): void {
         // 配置文件是唯一的例外：两份都存在时，新文件可能缺了旧文件里
         // 独有的引擎设置。整文件跳过会让那些 key 静默消失——用户在新名
         // 下只配了一个引擎，旧名下的另外几个就再也回不来了。
+        //
+        // 但只合并一次：合并过的旧文件会留下标记，否则用户在新文件里
+        // 有意删掉的键会被旧值永远补回来（旧目录从不删除）。
         if (name === MERGE_FILE_NAME) {
-          mergeLegacyConfig(from, to);
+          const marker = path.join(legacy, LEGACY_MERGED_MARKER);
+          if (!fs.existsSync(marker) && mergeLegacyConfig(from, to)) {
+            try {
+              fs.writeFileSync(marker, `${new Date().toISOString()}\n`, { mode: 0o600 });
+            } catch {
+              // 标记写不出来：下次仍会合并，与加标记之前的行为一致。
+            }
+          }
         }
         continue;
       }
@@ -279,8 +298,12 @@ export function migrateLegacyDir(): void {
  * 各取其一，仍然会丢数据。
  *
  * 任何一步失败都静默放弃：迁移是便利，不是正确性的必要条件。
+ *
+ * 返回是否「已处理」：成功合并或无需合并（新文件什么都不缺）为 true，
+ * 读不出来、写不进去为 false。调用方据此决定要不要写「已合并」标记——
+ * 失败时不写，下次启动还会再试一次。
  */
-function mergeLegacyConfig(legacyPath: string, currentPath: string): void {
+function mergeLegacyConfig(legacyPath: string, currentPath: string): boolean {
   let legacyRaw: unknown;
   let currentRaw: unknown;
   try {
@@ -288,10 +311,10 @@ function mergeLegacyConfig(legacyPath: string, currentPath: string): void {
     currentRaw = JSON.parse(fs.readFileSync(currentPath, 'utf-8'));
   } catch {
     // 任一侧读不出来或不是合法 JSON，就不合并。让用户自己决定怎么处理。
-    return;
+    return false;
   }
   if (!isPlainObject(legacyRaw) || !isPlainObject(currentRaw)) {
-    return;
+    return false;
   }
 
   let changed = false;
@@ -325,21 +348,31 @@ function mergeLegacyConfig(legacyPath: string, currentPath: string): void {
   }
 
   if (!changed) {
-    return;
+    return true;
   }
 
   try {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backup = `${legacyPath}.bak-${stamp}`;
-    fs.copyFileSync(legacyPath, backup);
-    try {
-      fs.chmodSync(backup, 0o600);
-    } catch {
-      // Windows 上 chmod 静默无效，不阻塞迁移。
+    // 两份备份，两个理由：旧文件的备份是「合并前来源」的证据；而当前文件
+    // 即将被覆盖，它自己的旧内容才是写坏时唯一的回退材料。
+    const legacyBackup = `${legacyPath}.bak-${stamp}`;
+    fs.copyFileSync(legacyPath, legacyBackup);
+    const currentBackup = `${currentPath}.bak-${stamp}`;
+    fs.copyFileSync(currentPath, currentBackup);
+    for (const backup of [legacyBackup, currentBackup]) {
+      try {
+        fs.chmodSync(backup, 0o600);
+      } catch {
+        // Windows 上 chmod 静默无效，不阻塞迁移。
+      }
     }
-    fs.writeFileSync(currentPath, `${JSON.stringify(currentRaw, null, 2)}\n`, { mode: 0o600 });
+    // 与同文件其它写路径（writePrivateFile）同一语义：临时文件 + 改名。
+    // 单次 writeFileSync 在中断时会留下半截当前配置。
+    writePrivateFile(currentPath, `${JSON.stringify(currentRaw, null, 2)}\n`);
+    return true;
   } catch {
     // 写入失败就保持原样：迁移不该让 CLI 起不来。
+    return false;
   }
 }
 
@@ -359,6 +392,7 @@ const SETTABLE_ENGINE_FIELDS: Array<keyof EngineSettings> = [
   'bin',
   'enabled',
   'baseURL',
+  'keylessFetch',
   'proxy',
   'toolName',
 ];
@@ -507,13 +541,22 @@ export function migrateLegacyConfig(raw: ModsearchConfig & LegacyConfig): Modsea
 
   // 任何旧形状都收敛为这个偏好：按角色的搜索引擎，或一个恰好是搜索引擎的
   // v2 全局提供方。当前形状的配置则原样保留它的 `engine`，空字符串也不例外。
-  const legacySearch = raw.search?.engine?.trim();
-  const pinned = raw.provider?.trim();
+  // 手写的文件里这些旧字段可以是任何 JSON 值。直接 `.trim()` 会在数字/对象上
+  // 抛 TypeError，而 loadConfigFile 会把它包装成「解析失败」，把用户引向错误的
+  // 方向。chosenEngine 早已挡过这种值，迁移这里也必须同样宽容。
+  const legacySearch = typeof raw.search?.engine === 'string' ? raw.search.engine.trim() : '';
+  const pinned = typeof raw.provider === 'string' ? raw.provider.trim() : '';
   const fromPin =
     pinned && Object.hasOwn(LEGACY_ENGINE_ROLES, pinned) && LEGACY_ENGINE_ROLES[pinned] === 'search'
       ? canonicalEngineName(pinned)
       : undefined;
-  const engineRaw = hasLegacy ? raw.engine?.trim() || legacySearch || fromPin : raw.engine;
+  // 一个字符串 `engine` 永远说了算，空串也不例外：空串就是「自动」，
+  // 与 chosenEngine 把空串判成未指定一致。旧形状只在 engine 缺失或不是
+  // 字符串时才回退。早先把空串当作「不存在」，于是卡片把首选引擎清成
+  // 「自动」之后，文件里遗留的 provider/search.engine 段又把它钉了回去，
+  // 而卡片保存是整份回写、不迁移旧段，用户看到的「自动」从来没有生效过。
+  const engineRaw =
+    typeof raw.engine === 'string' ? raw.engine : hasLegacy ? legacySearch || fromPin : raw.engine;
   // `local` 与 `http` 是已删除的本地抓页引擎名，现在由 `native` 承担同一职责。
   // 不映射的话，旧配置里残留的名字会指向一个不存在的引擎：解析时报 Unknown engine，
   // 或者更糟——被静默当成空值，抓页永远落到默认链，用户以为自己的设置生效了。
@@ -551,7 +594,7 @@ export function migrateLegacyConfig(raw: ModsearchConfig & LegacyConfig): Modsea
   //
   // 这样做的理由：这个函数的陷阱没有尽头——每加一个顶层段就要记得补一行
   // `if`，漏了不报错，只在下一次 `config set` 之后静默消失。清单是唯一
-  // 的事实来源（`config-schema.ts`），dsh 侧也读同一份。已经搬过的键在这里
+  // 的事实来源（`config-schema.ts`，只被本文件引用）。已经搬过的键在这里
   // 是空操作（上面那些 if 已赋值），没搬过的会被捞回来。
   //
   // 注意 `allowPrivateNetwork` 也在清单里。它一度是「已失效的键」（抓页能力
@@ -561,6 +604,18 @@ export function migrateLegacyConfig(raw: ModsearchConfig & LegacyConfig): Modsea
     if (raw[key] !== undefined && (config as Record<string, unknown>)[key] === undefined) {
       (config as Record<string, unknown>)[key] = raw[key];
     }
+  }
+  // 白名单重建的最后一个缺口：用户手写的扩展顶层键不在 KNOWN 清单里，
+  // 也不该被丢弃。卡片保存走整份回写、未知键天然保留，而 CLI 的任意一次写
+  // 都会抹掉它们——同一条规则在两个写入方上行为相反，是最糟的腐蚀形态。
+  // 已经消费过的旧形状段（provider/providers/search/fetch）是例外：它们的
+  // 内容已折叠进 engines/engine，原样留下只会复活过时结构。
+  const CONSUMED_LEGACY_SECTIONS = new Set(['provider', 'providers', 'search', 'fetch']);
+  for (const key of Object.keys(raw)) {
+    if (CONSUMED_LEGACY_SECTIONS.has(key)) continue;
+    if ((KNOWN_TOP_LEVEL_KEYS as readonly string[]).includes(key)) continue;
+    if ((config as Record<string, unknown>)[key] !== undefined) continue;
+    (config as Record<string, unknown>)[key] = (raw as Record<string, unknown>)[key];
   }
   if (seenApiKeys.size > 0) {
     SEEN_API_KEYS.set(config, [...seenApiKeys]);
@@ -585,121 +640,21 @@ export function loadConfigFile(configPath = currentConfigPath()): ModsearchConfi
 
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') {
+    // 顶层必须是普通对象。数组也是 typeof 'object'，放它进来会让数字下标被
+    // 当成配置键搬进结果，下一次 `config set` 再把数组重写成带数字键的对象。
+    // 与卡片侧的 readModsearchConfig 同一判据。
+    if (!isPlainObject(parsed)) {
       return {};
     }
     return migrateLegacyConfig(parsed as ModsearchConfig & LegacyConfig);
   } catch (error) {
-    throw new Error(
-      `Failed to parse ${configPath}: ${(error as Error).message}. Fix or delete the file.`,
-    );
+    // 不拼 JSON.parse 的原始消息：V8 会引用输入片段（前后各 10 个字符），
+    // 未加引号的密钥被截成 `sk-live-SE` 这类长度时，redactSecrets 的 8 字符
+    // 后缀门槛认不出来（Node 26 实测），而解析失败时也拿不到已知密钥。
+    // 所以解析错误只报固定文案；非解析错误（迁移逻辑自己的 bug）保留原因。
+    const detail = error instanceof SyntaxError ? 'not valid JSON' : (error as Error).message;
+    throw new Error(`Failed to parse ${configPath}: ${detail}. Fix or delete the file.`);
   }
-}
-
-/**
- * 深合并两层配置：`override` 已有的键胜出，缺失的键从 `base` 继承。
- *
- * 三条规则：
- * - 两边都是普通对象 → 递归合并（这样只换一把 key 不用重抄整张引擎表）
- * - 其余一律由 `override` 整体替换（数组不合并：改顺序就得整份给出）
- * - `undefined` 不算值，不能用来「删除」；要删除就写 `null`
- *
- * 为什么不用现成的深合并库：规则只有三条，而这类库通常带着循环引用检测、
- * 原型链处理、数组策略选项等一大堆我们不需要的语义。三条规则的实现只有
- * 十几行，读的人一眼能看懂。
- */
-export function mergeConfig<T>(base: T, override: T): T {
-  if (!isPlainObject(base) || !isPlainObject(override)) {
-    return override;
-  }
-  const out: Record<string, unknown> = { ...base };
-  for (const [key, value] of Object.entries(override)) {
-    if (value === undefined) continue;
-    const current = out[key];
-    out[key] = isPlainObject(value) && isPlainObject(current) ? mergeConfig(current, value) : value;
-  }
-  return out as T;
-}
-
-/**
- * 读一层配置；文件不存在就返回空对象。
- *
- * 与 `loadConfigFile` 的区别：这个**不抛错**——分层读取时，项目层或宿主层
- * 缺失是常态（多数用户根本不会有这两个文件），缺失不该让整次读取失败。
- * 但文件存在却解析不了仍然要报：那是用户的配置，不能当作「没有」继续。
- */
-function readConfigLayer(configPath: string): ModsearchConfig {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(configPath, 'utf-8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
-    throw new Error(`Cannot read ${configPath}: ${(error as Error).message}`);
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!isPlainObject(parsed)) return {};
-    return migrateLegacyConfig(parsed as ModsearchConfig & LegacyConfig);
-  } catch (error) {
-    throw new Error(`Failed to parse ${configPath}: ${(error as Error).message}. Fix or delete the file.`);
-  }
-}
-
-/** 三层合并的结果，附带每层用的是哪个文件（诊断时要说清「这个值从哪来」）。 */
-export interface LayeredConfig {
-  config: ModsearchConfig;
-  /** 实际存在的层，按读取顺序。缺失的层不出现在这里。 */
-  layers: Array<{ name: 'global' | 'project' | 'host'; path: string }>;
-}
-
-/**
- * 按「全局 → 项目 → 宿主」三层读配置，深合并。
- *
- * 为什么是这个顺序：全局是所有宿主的共同基线；项目层只影响这个仓库
- * （放一份 `<cwd>/.searchfuse/config.json`，像 `CLAUDE.md` 那样跟随工作目录）；
- * 宿主层只影响某一个宿主（想给 Claude 用另一把 key 时放
- * `~/.searchfuse/hosts/claudeCode.json`）。后者覆盖前者。
- *
- * `hostName` 省略时跳过宿主层（CLI 自身、`doctor` 的全局视角用它）。
- */
-export function loadLayeredConfig(options: {
-  hostName?: string;
-  cwd?: string;
-  /** 测试用：替换 home 目录（默认 `os.homedir()`）。 */
-  home?: string;
-  /** 测试用：只读指定文件，跳过其它层。 */
-  onlyGlobalPath?: string;
-} = {}): LayeredConfig {
-  const home = options.home ?? os.homedir();
-  const layers: LayeredConfig['layers'] = [];
-  let merged: ModsearchConfig = {};
-
-  const globalPath = options.onlyGlobalPath ?? path.join(home, DIR_NAME, 'config.json');
-  const projectPath = path.join(options.cwd ?? process.cwd(), DIR_NAME, 'config.json');
-
-  const read = (name: LayeredConfig['layers'][number]['name'], file: string): void => {
-    const layer = readConfigLayer(file);
-    // 空对象意味着「这一层什么都没写」：记进 layers 会让诊断输出一片噪声。
-    if (Object.keys(layer).length === 0) return;
-    merged = mergeConfig(merged, layer);
-    layers.push({ name, path: file });
-  };
-
-  read('global', globalPath);
-  if (options.onlyGlobalPath === undefined) {
-    // 项目层与全局层可能是同一个文件（cwd 恰好是 home）——避免读两遍。
-    if (path.resolve(projectPath) !== path.resolve(globalPath)) {
-      read('project', projectPath);
-    }
-    if (options.hostName !== undefined) {
-      const hostPath = path.join(home, DIR_NAME, 'hosts', `${options.hostName}.json`);
-      if (path.resolve(hostPath) !== path.resolve(globalPath) && path.resolve(hostPath) !== path.resolve(projectPath)) {
-        read('host', hostPath);
-      }
-    }
-  }
-
-  return { config: merged, layers };
 }
 
 /**
@@ -836,10 +791,17 @@ export function orderEngines(names: string[], order: string[] | undefined): stri
   return listed.concat(rest);
 }
 
+/** `AbortSignal.timeout` 接受的毫秒上限，也是 Node 计时器的上限。 */
+const MAX_DEADLINE_MS = 4_294_967_295;
+
 /** 一次融合运行的总墙钟预算，单位为毫秒。 */
-export function aggregateDeadlineMs(config: ModsearchConfig): number {  const configured = config.aggregate?.deadlineMs;
+export function aggregateDeadlineMs(config: ModsearchConfig): number {
+  const configured = config.aggregate?.deadlineMs;
   if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) {
-    return configured;
+    // 只判「有限正数」不够：AbortSignal.timeout 要求 1..MAX 的整数，
+    // 8000.5 或 5e9 会在 fanout 里抛 RangeError，错误信息与「配置写错」
+    // 毫无关联。与 kernel 的 --deadline 校验同口径。
+    return Math.min(Math.max(1, Math.floor(configured)), MAX_DEADLINE_MS);
   }
   return 8_000;
 }
@@ -850,9 +812,12 @@ export function aggregateDeadlineMs(config: ModsearchConfig): number {  const co
  */
 export function exposeOf(settings: EngineSettings): { aggregate: boolean; tool: boolean } {
   const expose = isPlainObject(settings.expose) ? settings.expose : {};
+  // 同一配置层的其它开关（enabled / keylessFetch，以及 `config set expose.*`）
+  // 都经过 coerceBoolean；这里若只认严格布尔，手写的 "aggregate": "false"
+  // 会被当成开启，行为与字面相反。
   return {
-    aggregate: expose.aggregate !== false,
-    tool: expose.tool === true,
+    aggregate: coerceBoolean(expose.aggregate) !== false,
+    tool: coerceBoolean(expose.tool) === true,
   };
 }
 
@@ -914,13 +879,25 @@ export function setConfigValue(
     (parts.length === 2 && parts[0] === 'search' && parts[1] === 'engine');
   if (isEngineKey) {
     const trimmed = value.trim();
-    if (trimmed !== '' && !findEngine(trimmed)) {
-      // 不回显被拒绝的值。注释里早就写了这条原则，实现却把 `value` 原样
-      // 拼进消息——用户把密钥误当引擎名粘进来时，`Unknown engine: sk-abc…`
-      // 会跟着进终端滚动记录与驱动它的 agent 上下文。
-      throw new Error(
-        `Unknown engine: <redacted>. Known engines: ${listEngines().join(', ')}.`,
-      );
+    if (trimmed !== '') {
+      const engine = findEngine(trimmed);
+      if (!engine) {
+        // 不回显被拒绝的值。注释里早就写了这条原则，实现却把 `value` 原样
+        // 拼进消息——用户把密钥误当引擎名粘进来时，`Unknown engine: sk-abc…`
+        // 会跟着进终端滚动记录与驱动它的 agent 上下文。
+        throw new Error(
+          `Unknown engine: <redacted>. Known engines: ${listEngines().join(', ')}.`,
+        );
+      }
+      // `engine` 钉的是搜索首选。一个只有抓页角色的引擎（native）虽然已注册，
+      // 却永远不会被搜索路由使用：钉住它只会得到「已保存」而毫无反馈。
+      if (!engine.roles.includes('search')) {
+        throw new Error(
+          `${engine.name} cannot search: it only handles ${engine.roles.join(', ')}. Pick a search engine: ${listEngines()
+            .filter((name) => findEngine(name)?.roles.includes('search'))
+            .join(', ')}.`,
+        );
+      }
     }
     config.engine = trimmed === '' ? '' : canonicalEngineName(trimmed);
   } else if (parts.length === 1 && parts[0] === 'cooldown') {
@@ -986,6 +963,21 @@ export function setConfigValue(
     if (!Number.isInteger(n) || n < 0) {
       throw new Error(`Invalid serve.${field} value: ${value}. Use a non-negative integer.`);
     }
+    // 端口是 16 位整数。这里放行 70000 会得到一个「保存成功」的假象，而
+    // serve 启动时仍会拒绝它（main.ts 的 invalid port），服务永远起不来。
+    // 0 仍合法：它表示由内核挑一个空闲端口。
+    if (field === 'port' && n > 65535) {
+      throw new Error(
+        `Invalid serve.port value: ${value} (invalid port). Use 0-65535; 0 picks a free port.`,
+      );
+    }
+    // 超过计时器上限的秒数不会「等更久」，而是溢出成 1ms、让服务启动即退出。
+    // 在这里拒绝，用户能看到原因；放到运行时只能看到一个莫名其妙关掉的服务。
+    if (field === 'idleExitSeconds' && n > MAX_IDLE_EXIT_SECONDS) {
+      throw new Error(
+        `Invalid serve.idleExitSeconds value: ${value}. Use at most ${MAX_IDLE_EXIT_SECONDS} (the timer limit).`,
+      );
+    }
     config.serve = { ...config.serve, [field]: n };
   } else {
     const [rawEngineName, field] =
@@ -996,7 +988,7 @@ export function setConfigValue(
       field === 'expose' && parts[0] === 'engines' ? parts[3] : undefined;
     if (!rawEngineName || !field) {
       throw new Error(
-        `Invalid config key: ${dottedKey}. Use "engine" or "engines.<engine>.<${SETTABLE_ENGINE_FIELDS.join('|')}>".`,
+        `Invalid config key: ${redactSecrets(dottedKey)}. Use "engine" or "engines.<engine>.<${SETTABLE_ENGINE_FIELDS.join('|')}>".`,
       );
     }
     // 文件是按精确的小写规范名回读的，所以一个未知或大小写不对的名字会被存进去、
@@ -1005,7 +997,7 @@ export function setConfigValue(
     const engineName = canonicalEngineName(rawEngineName);
     if (!findEngine(engineName)) {
       throw new Error(
-        `Unknown engine: ${rawEngineName}. Known engines: ${listEngines().join(', ')}.`,
+        `Unknown engine: ${shownEngineName(rawEngineName)}. Known engines: ${listEngines().join(', ')}.`,
       );
     }
     // `expose` 刻意不在 SETTABLE_ENGINE_FIELDS 里：它是唯一一个嵌套设置，
@@ -1013,7 +1005,7 @@ export function setConfigValue(
     // 处理不了它。它由下面的专门分支接手。
     if (field !== 'expose' && !SETTABLE_ENGINE_FIELDS.includes(field as keyof EngineSettings)) {
       throw new Error(
-        `Unknown engine setting: ${field}. Use ${SETTABLE_ENGINE_FIELDS.join(', ')}, or expose.aggregate / expose.tool.`,
+        `Unknown engine setting: ${redactSecrets(field)}. Use ${SETTABLE_ENGINE_FIELDS.join(', ')}, or expose.aggregate / expose.tool.`,
       );
     }
     // 手工编辑的文件在这些位置可能放任何东西。拒绝展开一个非对象，
@@ -1064,7 +1056,7 @@ export function setConfigValue(
       }
       if (!/^https?:\/\//i.test(trimmed)) {
         throw new Error(
-          `Invalid baseURL: ${value}. Use a full http(s) URL, e.g. https://api.example.com`,
+          `Invalid baseURL: ${maskUrlCredentials(value)}. Use a full http(s) URL, e.g. https://api.example.com`,
         );
       }
       value = trimmed;
@@ -1074,7 +1066,7 @@ export function setConfigValue(
       // 它是个容器。在这个层级上默默接受只会写进一个没人读的东西。
       if (nestedField !== 'aggregate' && nestedField !== 'tool') {
         throw new Error(
-          `Invalid config key: ${dottedKey}. Use "engines.<engine>.expose.aggregate" or "engines.<engine>.expose.tool".`,
+          `Invalid config key: ${redactSecrets(dottedKey)}. Use "engines.<engine>.expose.aggregate" or "engines.<engine>.expose.tool".`,
         );
       }
       const parsed = coerceBoolean(value);
@@ -1169,6 +1161,13 @@ function writePrivateFile(filePath: string, content: string): void {
     fs.chmodSync(filePath, 0o600);
   } catch {
     // 在没有 chmod 的平台上尽力而为
+  }
+  // rename 返回不代表目标内容一定是刚写的：回读核对，不一致明确报错。
+  const written = fs.readFileSync(filePath, 'utf-8');
+  if (written !== content) {
+    throw new Error(
+      `Write verification failed for ${filePath}: read-back content does not match what was written.`,
+    );
   }
 }
 
@@ -1366,9 +1365,77 @@ export function renderEffectiveConfig(
   if (notes.length > 0) {
     out.notes = notes;
   }
+
+  // 其余已知顶层段：运行时真的会读它们，config show 却曾只显示上面四个键。
+  // 用户排查「aggregate/serve/hosts/mcp 到底读到了没」时，最自然的结论就是
+  // 「没读到」。只渲染文件里存在的段，缺省时不制造噪声。
+  //
+  // 这几个段的形状是开放的手写 JSON，所以不逐字段解构；它们的内容由最后的
+  // redactValues 统一清洗。mcp 例外：headers/env 本身就是凭据容器，必须
+  // 在渲染时就按结构遮掉（见 maskMcpForDisplay）。
+  for (const key of ['aggregate', 'serve', 'hosts', 'fetchEngines'] as const) {
+    const value = (config as Record<string, unknown>)[key];
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  if (config.mcp !== undefined) {
+    out.mcp = maskMcpForDisplay(config.mcp);
+  }
+
   // 最后一道防线：视图里的任何字符串都不许有已知 key 存活下来，
   // 无论它被粘进了哪个字段或哪条 note。
   return JSON.stringify(redactValues(out, knownApiKeys(config, env)), null, 2);
+}
+
+/**
+ * MCP 段的展示副本：请求头与环境变量的值是凭据，逐个遮掉。
+ *
+ * 为什么不能整段 stringify 后只靠最后的 redactValues：那道网认的是「已知
+ * key 原文」与「已知令牌形状」，一个自定义请求头（`X-Auth: my-secret`）
+ * 两者都不匹配，会原样进到可以粘进 issue 的输出里。
+ */
+function maskMcpForDisplay(value: unknown): unknown {
+  /** 整棵子树都是凭据容器：保留键名，叶子一律换成占位符。 */
+  const maskAllLeaves = (node: unknown): unknown => {
+    if (Array.isArray(node)) {
+      return node.map(maskAllLeaves);
+    }
+    if (isPlainObject(node)) {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(node)) {
+        out[key] = maskAllLeaves(entry);
+      }
+      return out;
+    }
+    return '****';
+  };
+  const SECRET_CONTAINERS = new Set(['headers', 'env']);
+  const SECRET_FIELDS = /^(api[-_]?key|token|secret|password|authorization|cookie)$/i;
+  const walk = (node: unknown, parent: string | undefined): unknown => {
+    if (typeof node === 'string') {
+      if (parent === 'url' || parent === 'endpoint') {
+        return maskUrlCredentials(node);
+      }
+      return redactSecrets(node);
+    }
+    if (Array.isArray(node)) {
+      return node.map((entry) => walk(entry, parent));
+    }
+    if (isPlainObject(node)) {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(node)) {
+        if (SECRET_CONTAINERS.has(key)) {
+          out[key] = maskAllLeaves(entry);
+          continue;
+        }
+        out[key] = SECRET_FIELDS.test(key) ? '****' : walk(entry, key);
+      }
+      return out;
+    }
+    return node;
+  };
+  return walk(value, undefined);
 }
 
 /**

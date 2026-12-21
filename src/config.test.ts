@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   allowsPrivateNetwork,
   chosenEngine,
@@ -10,8 +10,6 @@ import {
   initConfigFile,
   loadConfigFile,
   effectiveMcp,
-  loadLayeredConfig,
-  mergeConfig,
   migrateLegacyConfig,
   migrateLegacyDir,
   renderEffectiveConfig,
@@ -30,6 +28,35 @@ describe('config file', () => {
     const p = tempConfigPath();
     fs.writeFileSync(p, '{broken');
     expect(() => loadConfigFile(p)).toThrow('Fix or delete the file');
+  });
+
+  it('does not echo a pasted secret when the JSON is unparseable', () => {
+    // V8 的解析错误会引用输入片段（前后各 10 个字符）。旧实现原样拼接，
+    // 于是密钥前缀跟着进终端与 agent 上下文。
+    const p = tempConfigPath();
+    fs.writeFileSync(p, '{"apiKey": sk-live-SECRET1234567890}');
+    let message = '';
+    try {
+      loadConfigFile(p);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain('Fix or delete the file');
+    expect(message).not.toContain('sk-live');
+  });
+
+  it('treats a top-level JSON array as no config, and never rewrites it as an object', () => {
+    // 数组也是 typeof 'object'。早先它被当成配置读入，数字下标成了配置键；
+    // 下一次 config set 整份回写后，文件从数组变成 {"0": ...} 的对象，
+    // 用户原来的形状被永久腐蚀。与卡片读取方同一判据。
+    const p = tempConfigPath();
+    fs.writeFileSync(p, JSON.stringify([{ engine: 'tavily' }]));
+    expect(loadConfigFile(p)).toEqual({});
+
+    setConfigValue('cooldown', 'off', p);
+    const written = JSON.parse(fs.readFileSync(p, 'utf-8')) as Record<string, unknown>;
+    expect(written).not.toHaveProperty('0');
+    expect(written.cooldown).toBe('off');
   });
 
   it('sets role engines and engine settings, 0600, either key shape', () => {
@@ -63,6 +90,52 @@ describe('config file', () => {
     const config = loadConfigFile(p);
     expect(config.hosts).toEqual({ dsh: { enabled: true }, omp: { enabled: false } });
     expect(config.serve).toEqual({ port: 7799, idleExitSeconds: 0 });
+  });
+
+  it('accepts the largest idle exit that fits the timer and rejects one second more', () => {
+    // setTimeout 的上限是 2^31-1 毫秒，空闲退出还加 2 秒确认窗：2147482 秒
+    // 会溢出成 1ms，服务监听后立刻退出。必须在写盘前拒绝。
+    const p = tempConfigPath();
+    setConfigValue('serve.idleExitSeconds', '2147481', p);
+    expect(loadConfigFile(p).serve?.idleExitSeconds).toBe(2_147_481);
+    expect(() => setConfigValue('serve.idleExitSeconds', '2147482', p)).toThrow(
+      /at most 2147481/,
+    );
+    // 被拒之后文件仍是上一个合法值。
+    expect(loadConfigFile(p).serve?.idleExitSeconds).toBe(2_147_481);
+  });
+
+  it('accepts the full 16-bit port range and rejects anything above it', () => {
+    // 配置层放行 70000 时，serve 启动仍会拒绝它（main.ts 的 invalid port）：
+    // 用户看到「保存成功」，服务却永远起不来。0 表示由内核挑端口，必须保留。
+    const p = tempConfigPath();
+    setConfigValue('serve.port', '0', p);
+    expect(loadConfigFile(p).serve?.port).toBe(0);
+    setConfigValue('serve.port', '65535', p);
+    expect(loadConfigFile(p).serve?.port).toBe(65535);
+
+    const before = fs.readFileSync(p, 'utf-8');
+    expect(() => setConfigValue('serve.port', '65536', p)).toThrow(/invalid port/i);
+    expect(() => setConfigValue('serve.port', '70000', p)).toThrow(/invalid port/i);
+    // 被拒之后文件一个字节都不变。
+    expect(fs.readFileSync(p, 'utf-8')).toBe(before);
+  });
+
+  it('keeps unknown top-level keys across config set', () => {
+    // 卡片保存是整份回写，未知键天然保留；CLI 却是白名单重建。
+    // 用户在配置里手写的扩展段不能因为跑一次 config set 就消失，
+    // 否则同一条规则在两个写入方上行为相反。
+    const p = tempConfigPath();
+    fs.writeFileSync(
+      p,
+      JSON.stringify({ engine: 'exa', myExtensionSection: { note: 'keep me' } }),
+    );
+
+    setConfigValue('engine', 'tavily', p);
+
+    expect((loadConfigFile(p) as Record<string, unknown>).myExtensionSection).toEqual({
+      note: 'keep me',
+    });
   });
 
   it('accepts both hosts.omp and hosts.omp.enabled, and rejects any other shape', () => {
@@ -115,11 +188,42 @@ describe('config file', () => {
     expect(() => setConfigValue('noDotHere', 'x', p)).toThrow('Invalid config key');
   });
 
+  it('redacts pasted secrets echoed as key text, keeping ordinary typos visible', () => {
+    // 密钥粘在键名位置是记录过的事故：三条错误路径都不能回显它。
+    const p = tempConfigPath();
+    for (const key of [
+      'sk-live-SECRET1234567890',
+      'tavily.sk-live-SECRET1234567890',
+      'engines.exa.expose.sk-live-SECRET1234567890',
+    ]) {
+      let message = '';
+      try {
+        setConfigValue(key, 'x', p);
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message, key).toMatch(/Invalid config key|Unknown engine setting/);
+      expect(message, key).not.toContain('sk-live');
+    }
+    // 普通拼写错误仍要原样可见：用户才知道自己写错了什么。
+    expect(() => setConfigValue('tavily.apiKye', 'x', p)).toThrow(/apiKye/);
+  });
+
   it('rejects an unknown engine name instead of storing an unreachable setting', () => {
     // The file is read back by canonical lowercase key: a typo'd name would be
     // saved, reported saved, and never read again.
     const p = tempConfigPath();
     expect(() => setConfigValue('tavly.apiKey', 'k', p)).toThrow(/Unknown engine: tavly.*tavily/s);
+    // 普通拼写错误要可见，密钥形状的名字却不能回显：同一个出口，两种输入。
+    const secret = 'sk-live-SECRET12345678';
+    let message = '';
+    try {
+      setConfigValue(`engines.${secret}.apiKey`, 'x', p);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain('Unknown engine');
+    expect(message).not.toContain(secret);
     expect(fs.existsSync(p)).toBe(false);
   });
 
@@ -341,6 +445,63 @@ describe('config file', () => {
     expect((migrated as Record<string, unknown>).providers).toBeUndefined();
   });
 
+  it('treats an explicit empty engine as automatic even when legacy provider sections remain', () => {
+    // 卡片把首选引擎清成「自动」时写 engine: ''，而旧 provider 段还留在文件里
+    // （卡片保存是整份回写、不迁移）。把空串当成「不存在」会让旧段重新钉住
+    // 引擎，用户点掉的那个选择从来没有生效过。
+    const p = tempConfigPath();
+    fs.writeFileSync(
+      p,
+      JSON.stringify({ provider: 'tavily', providers: { tavily: { apiKey: 'k' } }, engine: '' }),
+    );
+    expect(chosenEngine(loadConfigFile(p))).toBeUndefined();
+
+    // 字段整个缺失时，旧段仍是唯一线索，必须回退。
+    fs.writeFileSync(
+      p,
+      JSON.stringify({ provider: 'tavily', providers: { tavily: { apiKey: 'k' } } }),
+    );
+    expect(chosenEngine(loadConfigFile(p))).toBe('tavily');
+  });
+
+  it('does not resurrect consumed legacy sections while keeping unknown keys', () => {
+    // 未知顶层键要保留，但已折叠进 engines/engine 的旧段不能原样留下：
+    // 留下 provider 会让下一次读取再次迁移它，旧结构在配置里复活。
+    const migrated = migrateLegacyConfig(
+      JSON.parse(
+        '{"provider":"tavily","providers":{"tavily":{"apiKey":"k"}},"custom":{"keep":true}}',
+      ),
+    ) as Record<string, unknown>;
+    expect(migrated.custom).toEqual({ keep: true });
+    expect(migrated.provider).toBeUndefined();
+    expect(migrated.providers).toBeUndefined();
+  });
+
+  it('tolerates a non-string engine in a legacy file instead of a parse error', () => {
+    // 手写 "engine": 123 曾在 raw.engine?.trim() 上抛 TypeError，
+    // loadConfigFile 再把它包装成「Failed to parse」，把用户引向错误的方向。
+    const p = tempConfigPath();
+    fs.writeFileSync(p, JSON.stringify({ engine: 123, provider: 'tavily' }));
+    expect(() => loadConfigFile(p)).not.toThrow();
+    // v2 的 provider 仍是首选来源。
+    expect(chosenEngine(loadConfigFile(p))).toBe('tavily');
+  });
+
+  it('tolerates non-string provider and search.engine in a legacy file', () => {
+    // 与上一条同类：这两个旧字段同样来自手写文件，可能是数字或对象。
+    // 直接 .trim() 会抛 TypeError，然后被误报成 JSON 解析失败。
+    const p = tempConfigPath();
+    fs.writeFileSync(p, JSON.stringify({ provider: 123, providers: { exa: { apiKey: 'k' } } }));
+    expect(() => loadConfigFile(p)).not.toThrow();
+    // providers 映射照常折叠，非字符串的 provider 只是被当作没配置。
+    expect(loadConfigFile(p).engines?.exa?.apiKey).toBe('k');
+    expect(chosenEngine(loadConfigFile(p))).toBeUndefined();
+
+    fs.writeFileSync(p, JSON.stringify({ search: { engine: 123 } }));
+    expect(() => loadConfigFile(p)).not.toThrow();
+    expect(chosenEngine(loadConfigFile(p))).toBeUndefined();
+  });
+
   it('maps the retired local/http engine pin to native', () => {
     // local 与 http 都是已删除的本地抓页引擎名；native 是它现在的实现。
     // 不映射的话，旧配置里残留的名字会指向不存在的引擎，解析时报错或静默失效。
@@ -432,6 +593,17 @@ describe('config file', () => {
     expect(engineSettings('antigravity-cli', config, {}).enabled).toBe(true);
   });
 
+  it('rejects pinning engine to an engine that cannot search', () => {
+    // native 已注册但只有 fetch 角色：钉住它之后搜索路由会静默忽略，
+    // 用户却得到「已保存」而毫无反馈。
+    const p = tempConfigPath();
+    expect(() => setConfigValue('engine', 'native', p)).toThrow(/cannot search/);
+    expect(() => setConfigValue('engine', 'native', p)).toThrow(/fetch/);
+    expect(loadConfigFile(p).engine).toBeUndefined();
+    // 旧拼法 search.engine 走同一个分支，同样拒绝。
+    expect(() => setConfigValue('search.engine', 'native', p)).toThrow(/cannot search/);
+  });
+
   it('keeps fetchEngines across load and config set', () => {
     // fetchChain 读 config.fetchEngines，但配置层没有它的 schema；
     // 白名单重建一旦漏搬它，CLI/kernel 路径永远看不到用户写的顺序。
@@ -448,6 +620,16 @@ describe('config file', () => {
     expect(loadConfigFile(p).engines?.firecrawl?.keylessFetch).toBe(false);
 
     fs.writeFileSync(p, JSON.stringify({ engines: { firecrawl: { keylessFetch: 'true' } } }));
+    expect(loadConfigFile(p).engines?.firecrawl?.keylessFetch).toBe(true);
+  });
+
+  it('sets keylessFetch through the CLI and reads it back', () => {
+    // 回归：白名单没有 keylessFetch 时，字段检查先于 keylessFetch 分支拒绝，
+    // 那个分支永远不可达；而抓页 provider 仍读它，用户只能手改文件。
+    const p = tempConfigPath();
+    setConfigValue('firecrawl.keylessFetch', 'false', p);
+    expect(loadConfigFile(p).engines?.firecrawl?.keylessFetch).toBe(false);
+    setConfigValue('firecrawl.keylessFetch', 'true', p);
     expect(loadConfigFile(p).engines?.firecrawl?.keylessFetch).toBe(true);
   });
 
@@ -524,6 +706,16 @@ describe('config file', () => {
     // Not a URL: refused at write time, not as a fetch failure at search time.
     expect(() => setConfigValue('exa.baseURL', 'api.example.com', p)).toThrow(/full http\(s\) URL/);
 
+    // 拒绝消息不回显内嵌凭据：它会进终端历史与日志。
+    let message = '';
+    try {
+      setConfigValue('exa.baseURL', 'ftp://user:hunter2-secret@host', p);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toMatch(/baseURL/);
+    expect(message).not.toContain('hunter2-secret');
+
     // Empty unsets the override, back to the official endpoint.
     setConfigValue('tavily.baseURL', '', p);
     expect(loadConfigFile(p).engines?.tavily?.baseURL).toBeUndefined();
@@ -590,6 +782,103 @@ describe('config file', () => {
     expect(Object.keys(parsed.engines).sort()).toEqual(['antigravity-cli', 'tavily']);
     expect(parsed.engines['antigravity-cli'].bin).toBe('/opt/agy (file)');
     expect(parsed.engine).toBe('agy (file)');
+  });
+
+  it('shows every known top-level section the runtime reads', () => {
+    // config show 曾只渲染 engine/cooldown/allowPrivateNetwork/engines 四个键，
+    // 而 KNOWN_TOP_LEVEL_KEYS 有 9 个。用户排查 aggregate/serve/hosts/mcp
+    // 是否被读到时，最自然的结论就是「没读到」。
+    const rendered = renderEffectiveConfig(
+      {
+        aggregate: { mode: 'rrf', deadlineMs: 3000 },
+        serve: { port: 7799, idleExitSeconds: 5 },
+        hosts: { dsh: { enabled: false } },
+        fetchEngines: ['firecrawl', 'native'],
+        mcp: { probe: { transport: 'streamable-http', url: 'https://mcp.example/mcp' } },
+      },
+      {} as NodeJS.ProcessEnv,
+    );
+    const parsed = JSON.parse(rendered);
+    expect(parsed.aggregate).toEqual({ mode: 'rrf', deadlineMs: 3000 });
+    expect(parsed.serve).toEqual({ port: 7799, idleExitSeconds: 5 });
+    expect(parsed.hosts).toEqual({ dsh: { enabled: false } });
+    expect(parsed.fetchEngines).toEqual(['firecrawl', 'native']);
+    expect(parsed.mcp.probe.url).toBe('https://mcp.example/mcp');
+  });
+
+  it('masks MCP credentials field by field instead of stringifying the section', () => {
+    const rendered = renderEffectiveConfig(
+      {
+        mcp: {
+          probe: {
+            transport: 'streamable-http',
+            url: 'https://user:hunter2@mcp.example/mcp',
+            headers: { Authorization: 'Bearer super-secret-token', 'X-Custom': 'plain-secret' },
+            env: { API_TOKEN: 'env-secret' },
+            apiKey: 'another-secret',
+          },
+        },
+      },
+      {} as NodeJS.ProcessEnv,
+    );
+    for (const secret of [
+      'hunter2',
+      'super-secret-token',
+      'plain-secret',
+      'env-secret',
+      'another-secret',
+    ]) {
+      expect(rendered).not.toContain(secret);
+    }
+    const parsed = JSON.parse(rendered);
+    expect(parsed.mcp.probe.headers.Authorization).toBe('****');
+    expect(parsed.mcp.probe.env.API_TOKEN).toBe('****');
+    expect(parsed.mcp.probe.url).toContain('mcp.example');
+  });
+
+  it('masks arbitrary and short query values in MCP URLs and engine baseURL/proxy', () => {
+    const rendered = renderEffectiveConfig(
+      {
+        engines: {
+          youcom: {
+            baseURL:
+              'https://gw.example/v1?access_token=supersecretvalue123&api_key=abc123&foo=customsecretvalue123',
+            proxy:
+              'http://user:proxypass99@proxy.example:8080?token=customsecretvalue456',
+          },
+        },
+        mcp: {
+          q: {
+            transport: 'streamable-http',
+            url: 'https://user:mcpsecret99@mcp.example.test/mcp?api_key=hunter2-secret&access_token=supersecretvalue123',
+          },
+        },
+      },
+      {} as NodeJS.ProcessEnv,
+    );
+    for (const secret of [
+      'supersecretvalue123',
+      'abc123',
+      'customsecretvalue123',
+      'proxypass99',
+      'customsecretvalue456',
+      'mcpsecret99',
+      'hunter2-secret',
+    ]) {
+      expect(rendered).not.toContain(secret);
+    }
+    expect(rendered).toContain('[redacted]');
+    // 末道 redactSecrets 会把 `***@` 继续归一成 `[redacted]@`，两者都算已掩码。
+    expect(rendered).toMatch(/(\*\*\*|\[redacted\])@proxy\.example:8080/);
+    expect(rendered).toMatch(/https:\/\/.+\@mcp\.example\.test\/mcp/);
+    expect(rendered).not.toContain('user:');
+  });
+
+  it('does not invent sections the file never had', () => {
+    const parsed = JSON.parse(renderEffectiveConfig({}, {} as NodeJS.ProcessEnv));
+    for (const key of ['aggregate', 'serve', 'hosts', 'fetchEngines', 'mcp']) {
+      expect(parsed).not.toHaveProperty(key);
+    }
   });
 });
 
@@ -672,6 +961,77 @@ describe('migrateLegacyDir', () => {
     }
   });
 
+  it('备份将被覆盖的当前配置，并以原子写落盘', () => {
+    // 回归：备份的是旧文件，却被单次 writeFileSync 非原子地覆盖当前文件。
+    // 中途失败会留下半截当前配置，而且没有任何当前内容的回退材料。
+    const { restore, currentFile } = setup(
+      { mcp: { probe: { url: 'https://x' } } },
+      { engine: 'tavily', serve: { port: 1234 } },
+    );
+    const before = fs.readFileSync(currentFile, 'utf-8');
+    // 注入一个确定性的写入失败：临时文件名的随机部分由 Date.now 与
+    // Math.random 决定，提前占住那个路径（建成目录），writeFileSync 就会
+    // 以 EISDIR 失败。没有 mock fs 模块，跨平台成立。
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const tmp = path.join(
+      path.dirname(currentFile),
+      `.config.${process.pid}.${1_700_000_000_000}.${(0.5).toString(36).slice(2)}.tmp`,
+    );
+    fs.mkdirSync(tmp);
+    try {
+      migrateLegacyDir();
+    } finally {
+      nowSpy.mockRestore();
+      randomSpy.mockRestore();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+    try {
+      // 当前配置一个字节都没变：不是直写留下的半截。
+      expect(fs.readFileSync(currentFile, 'utf-8')).toBe(before);
+      // 当前文件的备份存在，内容就是覆盖前的内容。
+      const dir = path.dirname(currentFile);
+      const backups = fs.readdirSync(dir).filter((n) => n.startsWith('config.json.bak-'));
+      const containsBefore = backups.some(
+        (n) => fs.readFileSync(path.join(dir, n), 'utf-8') === before,
+      );
+      expect(containsBefore).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  it('不把用户在新区里有意删掉的键从旧目录补回来', () => {
+    // 旧目录是复制而非移动、永不删除，合并规则又是「新文件缺的键从旧文件补」。
+    // 没有「已合并」标记时，用户在新文件里删掉一个引擎或字段，下一条命令
+    // 就又把它复活了。标记只在成功合并后写，所以这条第二次迁移必须什么都不补。
+    const { restore, legacyFile, currentFile } = setup(
+      { keyA: 'legacy-a', keyB: 'legacy-b' },
+      {},
+    );
+    try {
+      migrateLegacyDir();
+      const first = JSON.parse(fs.readFileSync(currentFile, 'utf-8'));
+      expect(first.keyA).toBe('legacy-a');
+      expect(first.keyB).toBe('legacy-b');
+
+      // 用户在新文件里有意删掉 keyA。
+      delete first.keyA;
+      fs.writeFileSync(currentFile, JSON.stringify(first));
+
+      migrateLegacyDir();
+
+      const second = JSON.parse(fs.readFileSync(currentFile, 'utf-8'));
+      expect(second).not.toHaveProperty('keyA');
+      expect(second.keyB).toBe('legacy-b');
+      // 旧目录保留（可回退），标记写在它里面。
+      expect(fs.existsSync(legacyFile)).toBe(true);
+      expect(fs.existsSync(path.join(path.dirname(legacyFile), '.merged-into-searchfuse'))).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
   it('不把旧目录里的 cache.json 搬过来', () => {
     // 回归：缓存功能已删除，但迁移会把旧目录的每个文件都 copyFileSync 过去，
     // 于是「删掉新目录的 cache.json，每次运行又复活」，且 mtime 永远是旧的。
@@ -691,100 +1051,6 @@ describe('migrateLegacyDir', () => {
     } finally {
       restore();
     }
-  });
-});
-
-describe('loadLayeredConfig', () => {
-  afterEach(() => cleanupTempDirs());
-
-  /** 在 home 与 cwd 下各造一份配置，返回两者的根目录。 */
-  function setup(
-    global: unknown | undefined,
-    project: unknown | undefined,
-    host: unknown | undefined,
-    hostName = 'claudeCode',
-  ) {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-layers-home-'));
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-layers-cwd-'));
-    createdDirs.push(home, cwd);
-
-    const write = (file: string, contents: unknown) => {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify(contents));
-    };
-    if (global !== undefined) write(path.join(home, '.searchfuse', 'config.json'), global);
-    if (project !== undefined) write(path.join(cwd, '.searchfuse', 'config.json'), project);
-    if (host !== undefined) write(path.join(home, '.searchfuse', 'hosts', `${hostName}.json`), host);
-    return { home, cwd, hostName };
-  }
-
-  const createdDirs: string[] = [];
-  afterEach(() => {
-    for (const dir of createdDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('只有全局层时就是全局配置', () => {
-    const { home, cwd } = setup({ engine: 'tavily', engines: { tavily: { apiKey: 'k' } } }, undefined, undefined);
-    const result = loadLayeredConfig({ home, cwd, hostName: 'claudeCode' });
-    expect(result.config.engine).toBe('tavily');
-    expect(result.config.engines?.tavily?.apiKey).toBe('k');
-    expect(result.layers.map((l) => l.name)).toEqual(['global']);
-  });
-
-  it('项目层覆盖全局层的同名键，其余继承', () => {
-    const { home, cwd } = setup({ engine: 'exa', cooldown: 'on' }, { engine: 'tavily' }, undefined);
-    const result = loadLayeredConfig({ home, cwd, hostName: 'claudeCode' });
-    expect(result.config.engine).toBe('tavily');
-    expect(result.config.cooldown).toBe('on');
-    expect(result.layers.map((l) => l.name)).toEqual(['global', 'project']);
-  });
-
-  it('宿主层覆盖项目层，深合并只改一个字段', () => {
-    const { home, cwd } = setup(
-      { engines: { exa: { apiKey: 'global-key' }, tavily: { apiKey: 't' } } },
-      undefined,
-      { engines: { exa: { apiKey: 'host-key' } } },
-    );
-    const result = loadLayeredConfig({ home, cwd, hostName: 'claudeCode' });
-    // exa 被宿主层覆盖。
-    expect(result.config.engines?.exa?.apiKey).toBe('host-key');
-    // tavily 从全局继承。
-    expect(result.config.engines?.tavily?.apiKey).toBe('t');
-    expect(result.layers.map((l) => l.name)).toEqual(['global', 'host']);
-  });
-
-  it('不传 hostName 时跳过宿主层', () => {
-    const { home, cwd } = setup({ engine: 'exa' }, undefined, { engine: 'tavily' });
-    const result = loadLayeredConfig({ home, cwd });
-    expect(result.config.engine).toBe('exa');
-    expect(result.layers.map((l) => l.name)).toEqual(['global']);
-  });
-
-  it('数组整体替换，不逐项合并', () => {
-    const { home, cwd } = setup({ hosts: {} } as never, undefined, undefined);
-    const merged = mergeConfig({ a: [1, 2, 3] }, { a: [4] });
-    expect(merged.a).toEqual([4]);
-  });
-
-  it('override 的 undefined 不算值，不会删除 base 的键', () => {
-    const merged = mergeConfig({ a: 1, b: 2 }, { a: undefined, b: 3 });
-    expect(merged.a).toBe(1);
-    expect(merged.b).toBe(3);
-  });
-
-  it('三层都不存在时返回空配置', () => {
-    const { home, cwd } = setup(undefined, undefined, undefined);
-    const result = loadLayeredConfig({ home, cwd, hostName: 'omp' });
-    expect(result.config).toEqual({});
-    expect(result.layers).toEqual([]);
-  });
-
-  it('某一层解析失败时报错，而不是当作空', () => {
-    const { home, cwd } = setup({ engine: 'exa' }, undefined, undefined);
-    const broken = path.join(cwd, '.searchfuse', 'config.json');
-    fs.mkdirSync(path.dirname(broken), { recursive: true });
-    fs.writeFileSync(broken, '{broken');
-    expect(() => loadLayeredConfig({ home, cwd, hostName: 'claudeCode' })).toThrow('Failed to parse');
   });
 });
 

@@ -2,7 +2,7 @@
 // 这样既能构造「只有 search 角色」的桩，也能精确断言哪个引擎的 fetch 被调过。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfigFile, setConfigValue } from './config.ts';
-import { runFetchChain } from './fetchChain.ts';
+import { hasFetchEngine, runFetchChain } from './fetchChain.ts';
 import { assertFetchTarget } from './fetchTarget.ts';
 import type { EngineFetchOutput, SearchEngine } from './providers/index.ts';
 import { cleanupTempDirs, tempConfigPath } from './testing/helpers.ts';
@@ -205,6 +205,18 @@ describe('runFetchChain 的引擎筛选', () => {
 
     expect(stub.calls).toEqual([]);
   });
+
+  it('非数组 fetchEngines 回落到默认顺序，hasFetchEngine 返回布尔而不抛', () => {
+    // 配置文件是手写的：'firecrawl' 这样的字符串曾让 .some/.map 直接抛
+    // TypeError，而 hasFetchEngine 正是宿主 available() 的入口。
+    registerStub('firecrawl');
+    const malformed = { fetchEngines: 'firecrawl' } as unknown as { fetchEngines: string[] };
+    expect(() => hasFetchEngine(malformed, {})).not.toThrow();
+    expect(hasFetchEngine(malformed, {})).toBe(true);
+    // 数组里混入非字符串项时逐个忽略，不整体失效。
+    const mixed = { fetchEngines: [42, 'firecrawl'] } as unknown as { fetchEngines: string[] };
+    expect(hasFetchEngine(mixed, {})).toBe(true);
+  });
 });
 
 describe('allowPrivateNetwork 的端到端行为', () => {
@@ -213,61 +225,56 @@ describe('allowPrivateNetwork 的端到端行为', () => {
   // 这条测试要走真实的配置写入与读取，而不是手搓一个对象喂进去：
   // 「设置能存进去」和「设置真的改变了抓页行为」是两件事，前者绿了后者
   // 照样可能静默失效（这正是这个开关曾经的病）。
-  it('setConfigValue 写入 true 后，传给引擎的开关为 true，内网目标被放行', async () => {
-    const seen: Array<boolean | undefined> = [];
+  //
+  // 桩引擎的 fetch 内部调用真实的 assertFetchTarget：断言于是落在
+  // 「runFetchChain 实际传给引擎的开关」上，而不是测试自己按 seen 重建的
+  // policy。如果桩自己决定放不放行，链把开关传错时测试也不会红。
+  function guardedStub(seen: Array<boolean | undefined>): void {
     registerStub('native', {
-      fetch: async (_url, options) => {
+      fetch: async (url, options) => {
         seen.push(options.allowPrivateNetwork);
+        assertFetchTarget(url, { allowPrivateNetwork: options.allowPrivateNetwork === true });
         return page('内网页面');
       },
     });
+  }
+
+  it('setConfigValue 写入 true 后，传给引擎的开关为 true，内网目标被抓取', async () => {
+    const seen: Array<boolean | undefined> = [];
+    guardedStub(seen);
 
     const p = tempConfigPath();
     setConfigValue('allowPrivateNetwork', 'true', p);
 
-    await runFetchChain(loadConfigFile(p), {}, 'http://192.168.1.1/', {});
+    const result = await runFetchChain(loadConfigFile(p), {}, 'http://192.168.1.1/', {});
 
     expect(seen).toEqual([true]);
-    // 用链上实际传出的那个值判定，确认它不是「写进配置」而已。
-    const policy = { allowPrivateNetwork: seen[0] === true };
-    expect(() => assertFetchTarget('http://192.168.1.1/', policy)).not.toThrow();
+    expect(result.output.content).toBe('内网页面');
   });
 
-  it('默认（未设置）时传给引擎的开关为 false，内网目标被 fetchTarget 拒掉', async () => {
+  it('默认（未设置）时传给引擎的开关为 false，内网目标让整条链失败', async () => {
     const seen: Array<boolean | undefined> = [];
-    registerStub('native', {
-      fetch: async (_url, options) => {
-        seen.push(options.allowPrivateNetwork);
-        return page('不该成功');
-      },
-    });
+    guardedStub(seen);
 
     const p = tempConfigPath();
-    await runFetchChain(loadConfigFile(p), {}, 'http://192.168.1.1/', {});
+    await expect(
+      runFetchChain(loadConfigFile(p), {}, 'http://192.168.1.1/', {}),
+    ).rejects.toThrow(/allowPrivateNetwork/);
 
     expect(seen).toEqual([false]);
-    expect(() =>
-      assertFetchTarget('http://192.168.1.1/', { allowPrivateNetwork: seen[0] === true }),
-    ).toThrow(/allowPrivateNetwork/);
   });
 
   it('显式设为 false 与默认一致，也拒内网目标', async () => {
     const seen: Array<boolean | undefined> = [];
-    registerStub('native', {
-      fetch: async (_url, options) => {
-        seen.push(options.allowPrivateNetwork);
-        return page('不该成功');
-      },
-    });
+    guardedStub(seen);
 
     const p = tempConfigPath();
     setConfigValue('allowPrivateNetwork', 'false', p);
 
-    await runFetchChain(loadConfigFile(p), {}, 'http://192.168.1.1/', {});
+    await expect(
+      runFetchChain(loadConfigFile(p), {}, 'http://192.168.1.1/', {}),
+    ).rejects.toThrow(/allowPrivateNetwork/);
 
     expect(seen).toEqual([false]);
-    expect(() =>
-      assertFetchTarget('http://192.168.1.1/', { allowPrivateNetwork: seen[0] === true }),
-    ).toThrow(/allowPrivateNetwork/);
   });
 });

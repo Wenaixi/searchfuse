@@ -1,3 +1,5 @@
+import { maskUrlCredentials } from './redact.ts';
+
 /**
  * 把一个引擎的 `proxy` 设置转成 `requestText` 真正依据的取值。
  *
@@ -41,17 +43,17 @@ export function resolveExplicitProxy(value: string | undefined): string | null |
     parsed = new URL(trimmed);
   } catch {
     throw new Error(
-      `Invalid engines.<name>.proxy "${trimmed}". Use "direct", "none", "system", or a full http(s) proxy URL such as http://127.0.0.1:7890.`,
+      `Invalid engines.<name>.proxy "${maskUrlCredentials(trimmed)}". Use "direct", "none", "system", or a full http(s) proxy URL such as http://127.0.0.1:7890.`,
     );
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(
-      `Invalid engines.<name>.proxy "${trimmed}": only http and https proxies are supported, not ${parsed.protocol.replace(':', '')}.`,
+      `Invalid engines.<name>.proxy "${maskUrlCredentials(trimmed)}": only http and https proxies are supported, not ${parsed.protocol.replace(':', '')}.`,
     );
   }
   if (parsed.hostname === '') {
     throw new Error(
-      `Invalid engines.<name>.proxy "${trimmed}": the URL names no host. Use a full http(s) proxy URL such as http://127.0.0.1:7890.`,
+      `Invalid engines.<name>.proxy "${maskUrlCredentials(trimmed)}": the URL names no host. Use a full http(s) proxy URL such as http://127.0.0.1:7890.`,
     );
   }
   return trimmed;

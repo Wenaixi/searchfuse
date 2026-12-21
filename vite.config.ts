@@ -34,17 +34,16 @@ export default defineConfig({
         main: resolve(import.meta.dirname, 'src/main.ts'),
         'mcp-protocol': resolve(import.meta.dirname, 'src/mcp/protocol.ts'),
         'mcp-registry': resolve(import.meta.dirname, 'src/mcp/registry.ts'),
-        // dsh/index.js 是手写 JavaScript，够不到 TypeScript 源码。配置的
-        // 白名单键清单必须能从这里读，否则两个写入方（CLI 的白名单重建、
-        // 卡片的整份回写）会各说各话。
-        'config-schema': resolve(import.meta.dirname, 'src/config-schema.ts'),
+        // 同一个问题的另一面：卡片要按运行时的迁移判定显示旧配置，所以把
+        // migrateLegacyConfig 也打成一个独立产物，dsh 侧在运行期加载。
+        'config-view': resolve(import.meta.dirname, 'src/configView.ts'),
         // 三宿主共同的子进程入口：dsh 与 Claude Code 都 spawn 它。
         kernel: resolve(import.meta.dirname, 'src/kernel.ts'),
         // 服务生命周期的唯一判据。单独成为一个 entry 是为了让验收脚本
         // 能直接 import 它（`import('./dist/serve-ensure.js')`），
         // 而不必绕经 CLI 的 commander 参数解析。
         'serve-ensure': resolve(import.meta.dirname, 'src/serveEnsure.ts'),
-        // dsh/index.js 同样是手写 JavaScript，够不到抓页链的 TypeScript 源码，
+        // dsh/index.ts 同样由 tsc 编译成 dsh/index.js，不能 import src/ 的抓页链源码，
         // 所以把「链 + 宿主适配层」打成独立模块，让插件在运行期动态 import。
         // 入口在这里多导出一次 runFetchChain：适配层需要的正是它，而插件
         // 无法自己去 import src/fetchChain.ts。

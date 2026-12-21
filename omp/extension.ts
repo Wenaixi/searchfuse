@@ -584,7 +584,7 @@ export default function searchfuse(pi: ExtensionAPI): void {
     name: 'web_search',
     label: 'Web Search',
     description:
-      '搜索网页。多个搜索引擎并发查询并按相关性融合结果，返回带标题、链接与摘要的列表。',
+      '搜索网页。按顺序尝试多个搜索引擎，先可用者胜出；配置 aggregate.mode: rrf 时才并发融合，返回带标题、链接与摘要的列表。',
     parameters: pi.zod.object({
       query: pi.zod.string().describe('要搜索的内容'),
     }),

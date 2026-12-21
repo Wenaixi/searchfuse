@@ -196,11 +196,23 @@ describe('pollUntilHealthy：轮询与取消', () => {
 
   it('立刻健康：只探测一次就返回 true，不额外等待', async () => {
     const probe = countingHealth(() => true);
-    const startedAt = Date.now();
-    expect(await pollUntilHealthy(probe.health, { deadlineMs: 300, intervalMs: 50 })).toBe(true);
-    expect(probe.count()).toBe(1);
-    // 一次探测之外没有等待：若实现先睡再探，这里会多出 50ms 以上。
-    expect(Date.now() - startedAt).toBeLessThan(45);
+    // 记录实现排出的计时器，而不是量墙上时钟：45ms 的上界在高负载下
+    // 即使实现正确也会被事件循环抢占而假红。立刻健康时应当一个计时器都不排。
+    const scheduled: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const forward = realSetTimeout as unknown as (...args: unknown[]) => unknown;
+    globalThis.setTimeout = ((callback: () => void, ms?: number, ...args: unknown[]) => {
+      scheduled.push(ms ?? 0);
+      return forward(callback, ms, ...args);
+    }) as typeof globalThis.setTimeout;
+    try {
+      expect(await pollUntilHealthy(probe.health, { deadlineMs: 300, intervalMs: 50 })).toBe(true);
+      expect(probe.count()).toBe(1);
+      // 若实现先睡再探，这里会看到 50ms 的计时器。
+      expect(scheduled).toEqual([]);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
   });
 
   it('deadlineMs 为 0 时恰好探测一次，不返回零探测的 false', async () => {
@@ -259,6 +271,23 @@ describe('pollUntilHealthy：轮询与取消', () => {
     // 再等几个周期间隔，确认轮询真的停了，而不是「抛之前刚好数完一次」。
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(probe.count()).toBe(atThrow);
+  });
+
+  it('rejects with AbortError when the signal aborts inside health and health resolves true', async () => {
+    const controller = new AbortController();
+    const probe = countingHealth(() => {
+      controller.abort();
+      return true;
+    });
+    await expect(
+      pollUntilHealthy(probe.health, {
+        deadlineMs: 1000,
+        intervalMs: 50,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    // 已经发生的那次探测无法撤回，但返回前必须复检取消。
+    expect(probe.count()).toBe(1);
   });
 });
 

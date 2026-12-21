@@ -186,7 +186,17 @@ export function createHttpEngine(spec: HttpEngineSpec): SearchEngine {
       throw failureFor(spec, response.status, response.statusText, detail);
     }
 
-    const data: unknown = JSON.parse(text);
+    // 上游回 200 却不给 JSON 时，Node 的 JSON.parse 消息会整段引用正文；
+    // 上游在正文里回显密钥片段是常事，所以先脱敏再抛。
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `The ${spec.name} provider returned a response that is not valid JSON: ${redactSecrets(message, secrets)}`,
+      );
+    }
     const items = spec.mapResponse(data, request);
 
     const success = spec.describeSuccess?.(data, items, request) ?? {};

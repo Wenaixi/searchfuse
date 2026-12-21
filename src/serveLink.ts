@@ -148,7 +148,11 @@ export async function pollUntilHealthy(
   assertLive(signal);
 
   for (;;) {
-    if (await health()) return true;
+    if (await health()) {
+      // health 执行期间也可能被取消：返回成功前同样要复检信号。
+      assertLive(signal);
+      return true;
+    }
     assertLive(signal);
 
     const remaining = deadline - Date.now();

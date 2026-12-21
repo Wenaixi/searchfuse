@@ -7,7 +7,12 @@ export function commandOnPath(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  if (bin.includes(path.sep)) {
+  // Windows 同时接受反斜杠与正斜杠：JSON 配置里写 C:/tools/agy.exe 是最自然
+  // 的写法，而只认 path.sep（win32 上是反斜杠）会把它当成裸命令名去 PATH 里
+  // 找，必然找不到，引擎被静默排除。子进程本身完全能启动这种路径。
+  const looksLikePath = platform === 'win32' ? /[\\/]/.test(bin) : bin.includes('/');
+  if (looksLikePath) {
+    // existsSync 就够了：Windows 自己接受正斜杠。
     return fs.existsSync(bin);
   }
   // Windows command lookup resolves a bare `agy` to the native `agy.exe`.

@@ -31,6 +31,13 @@ permissions:
   contents: write # required to create the GitHub release
   id-token: write # required for npm provenance / trusted publishing
 
+# 同一个发布目标只允许一个 run：tag push 与手动 dispatch 可能几乎同时到达，
+# 两个 run 都会先 npm view 看到 E404，后一个在 publish 或建 release 时变红。
+# 不取消在跑的 run（cancel-in-progress: false），让它们排队，各自做幂等检查。
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -54,11 +61,17 @@ jobs:
       - run: npm install -g npm@11
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      # lint 与徽章门禁原本只写在 ci.yml 里，而本 fork 的 push 不触发 ci.yml，
+      # 它们自 2026-11-26 起就没在 CI 上跑过。release 是唯一真正执行的流水线，
+      # 发布前把这两道门禁补上。
+      - run: pnpm lint
+      - run: pnpm badges:check
       # build 必须在 test 之前，与 ci.yml 同一个理由：dist/ 与 dsh/*.js 都是
       # gitignore 的产物，checkout 之后不存在，而 dshClient.test.ts 直接读
       # dsh/client.js、kernel.contract.test.ts 跑真实 dist/kernel.js 子进程。
       - run: pnpm build
-      - run: pnpm test
+      # 上面已显式 build；test 脚本自身会再构建一次，这里只跑单测。
+      - run: pnpm test:unit
       # Idempotent: a manual publish (e.g. during a registry or Actions
       # incident) must not turn this run red when the tag arrives later.
       #
@@ -73,9 +86,31 @@ jobs:
           # GITHUB_REF_NAME 是分支名（main），拿它去查 registry 会 404。
           VERSION="$(node -p "require('./package.json').version")"
           PKG="$(node -p "require('./package.json').name")"
-          if npm view "$PKG@$VERSION" version >/dev/null 2>&1; then
+          # workflow_dispatch 是本 fork 的常规发布入口，但它可以指向任意分支。
+          # 非 tag 且非 main 时拒绝发布：否则会把未合并代码按 package.json 的
+          # 版本推上 npm，而发布不可撤回。tag 触发不受这条影响，下面仍有版本比对。
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] && [ "${GITHUB_REF_NAME:-}" != "main" ]; then
+            echo "::error::refusing to publish from ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          # tag 触发时必须与 package.json 的版本一致：tag 与内容错配意味着
+          # 发布的东西和 tag 指的不是同一个，宁可失败也不发错版本。
+          # 手动触发时 GITHUB_REF_TYPE=branch，没有 tag 可比，跳过这条。
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json version v$VERSION" >&2
+            exit 1
+          fi
+          # 幂等检查：只有 registry 明确回答 E404（这个版本不存在）才算「未发布」。
+          # 网络不可达、超时、5xx、鉴权失败都不能被当成「未发布」去触发发布：
+          # 那会在 registry 故障时重发一次，并把 CI 染红。
+          if VIEW_OUT="$(npm view "$PKG@$VERSION" version 2>&1)"; then
             echo "$PKG@$VERSION is already on the registry; skipping publish."
             exit 0
+          fi
+          if ! printf '%s\n' "$VIEW_OUT" | grep -q 'E404'; then
+            echo "npm view $PKG@$VERSION failed without E404; refusing to publish:" >&2
+            printf '%s\n' "$VIEW_OUT" >&2
+            exit 1
           fi
           echo "Publishing $PKG@$VERSION"
           if npm publish --provenance --access public; then

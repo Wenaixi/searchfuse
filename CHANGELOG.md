@@ -12,6 +12,140 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-22
+
+### Changed
+
+- **无模型时 `model` 由缺键改为空字符串**：`output-schema` 一直承诺「没有时是空字符串」，
+  但链式出口之前直接放 `undefined`，JSON 序列化后该键消失。现在统一归一为 `''`，
+  按契约判 `model === ''` 的消费者不再拿到 `undefined`。
+- **超大响应现在报错，而不是耗尽内存**：引擎与 MCP 服务端的响应体统一走
+  `src/util/boundedBody.ts`，上限 16 MiB（`MAX_RESPONSE_BYTES`）。content-length
+  声明超限立即拒绝；流式正文按真实字节累计，超限时取消流并抛
+  `<label> response exceeded the 16 MiB limit.`。此前 `timedRequest` 与
+  `mcp/protocol` 都直接 `await response.text()`，一个恶意或被攻陷的端点即可把
+  DSH 宿主进程 OOM。
+- **`@deepseek-ai/cordis` 开发依赖 `~4.2.0` → `~4.2.1`**：对齐 DSH `0.3.0-rc.4`
+  随带的 cordis `4.2.1`。
+- **新增可选 peer 依赖 `react ^19.3.1`**：`peerDependenciesMeta.react.optional`
+  把它限定为「只在用客户端界面时需要」；客户端 bundle 里的 `require('react')`
+  由宿主模块表提供，与 DSH 客户端的 React 19 线对齐。
+- **融合模式（`aggregate.mode: rrf`）输出契约恢复一致**（输出行为变更）：`attempts`
+  不再恒为空，按参与引擎顺序记录耗时、多密钥原始 `keyIndex`、exa 的 `cost` 与
+  firecrawl 的 `credits`；引擎失败、冷却跳过、冷却记录与配置 notes 统一归
+  `warnings`，`uncertainty` 不再承载路由信息（原本从 `uncertainty` 读取路由信息的
+  消费者请改读 `warnings`）。默认 `chain` 模式输出不变。
+- **卡片旧 `providers` 配置统一迁移投影**：摘要、独立工具注册与 MCP 保留名共用
+  `migrateLegacyConfig` 视图；卡片启用旧段里 `enabled:false` 的引擎会落显式
+  `enabled:true` 覆盖，停用写显式 `false`，原 `providers` 段字节保留不改写。
+- **卡片就绪角色先筛选再排序**：firecrawl 在 `search`/`fetch` 双角色下始终取
+  `search` 口径的 `ready`、`reason` 与 `keySource`，不再被 `fetch` 候选覆盖。
+- **选项形查询可直接搜索**：DSH search provider 与独立引擎工具改用 `-q=<query>`
+  传参，`--deadline`、`--engine` 这类查询词不再被误判为缺值的选项。
+- **DSH 设置路由显式 `auth: 'required'`**：Host/Origin/Fetch-Metadata 策略与鉴权
+  交给宿主 webserver + Connection（支持 `trustedHosts` 与远程绑定）；插件删除
+  只比 hostname 的弱守卫，保留 content-type 415、64 KiB 413 与业务 400。裸
+  webServer 无 `authorize` 监听时 `required` 默认 deny 503（fail-closed）。
+- **卡片 HTTP 错误与并发状态更准确**：`load` / 保存 / 拉起服务统一先读文本再解析，
+  纯文本 401/403/503 显示状态码与原文，不再把 `SyntaxError` 当诊断；页脚状态改为
+  `{ kind, detail }` 与本地化文案解耦，保存中切语言仍禁用防重入；保存回包与就绪
+  刷新改为函数式按字段合并，旧快照不再覆盖已拉起的 `serve` 或更新的 `readiness`；
+  卡片样式改为每实例一张并由 `ctx.effect` 随插件卸载移除。
+- **维护者与用户文档校正**：CLAUDE/docs 修正 `search-schema.json`/`spawnHidden.js`、
+  四份 tsconfig、`write-build-stamp.mjs`、DSH 运行形态与 provider、卡片实体/摘要
+  字段与配置键说明；README 去除旧版设置入口与勾选文案；configure.md 完整结构 JSON
+  合法且说明默认关闭引擎需显式 `enabled:true`；output-schema/SKILL/cli 同步 rrf
+  契约与 CLI 不抓页事实；INSTALL doctor 示例改用隔离环境真实输出。
+- **用户文档补齐抓页链、已知限制与验收说明**：README/README.zh-CN 移除已不适用的
+  Codex skill 抓页演示，说明 dsh 的 `web_fetch` 走 `firecrawl -> keenable -> native`
+  抓页链，并写明 `native` 域名抓页直连钉定、不读取环境代理或 fake-IP 的已知限制
+  （未实跑端到端）；configure 同步抓页链、代理适用范围与 `expose.aggregate` 在
+  chain/rrf 两种模式下的过滤语义；SECURITY 更正抓页引擎描述并披露自由文本 URL
+  query 短值脱敏残余；CONTRIBUTING 补充构建戳、徽章、打包清单检查与 fork 手动
+  触发 release 的说明。
+- **打包与文档门禁补强**：`scripts/packManifest.test.mjs` 锁定 16 个运行期/随包
+  伴生文件；`docClaims.test.ts` 覆盖维护者/用户文档与 rrf 信封；`output-schema.test.ts`
+  增加跨平台真实 rrf 信封形状比对；`search.test.ts` 增加进程内链式契约与融合
+  attempts/spend/warnings 的跨平台用例；`.gitignore` 明确忽略 `.superpowers/`
+  运行时产物。
+- **内部清理**：删除未接线的项目/宿主分层配置死代码（`loadLayeredConfig` 等）
+  与 `preserveTopLevelKeys` 冗余导出并修正 `config-schema.ts` 注释；无用户可见行为变化。
+
+### Fixed
+
+- **含凭据的 omp `mcp.json` 一律写成 0600**：`writeAtomic` 新增可选 mode 参数，
+  `syncOmpMcp` 显式传 `0o600`，不再沿用磁盘上原有的（可能是 0644 的）权限。
+- **校验失败的错误消息不再回显凭据**：`explicitProxy` 的代理 URL、`config set`
+  与卡片保存的 baseURL/proxy 都先用 `maskUrlCredentials` 掩掉 userinfo；
+  `dsh/index.ts` 不能 import `src/`，在文件内保留同语义副本并注明真源。
+- **抓取目标判据补齐 IPv6 保留段**：NAT64（`64:ff9b::/96`）、6to4（`2002::/16`）、
+  站点本地（`fec0::/10`）与 IPv4 兼容段（`::/96`）。整段拦 NAT64 是保守选择，
+  纯 IPv6 网络访问公网 IPv4 时可用 `allowPrivateNetwork` 显式放行。
+- **非 JSON 的 200 响应不再把正文带进错误链**：`http-engine` 的 `JSON.parse`
+  失败会先对消息做 `redactSecrets`；融合路径拼 `failures` 前也过一遍脱敏。
+- **MCP 协议错误不再带原始 URL 与未脱敏正文**：URL 用 `maskUrlCredentials`
+  掩码，响应片段用 `redactSecrets` 按请求头里的已知密钥脱敏。
+- **doctor 报告的 MCP server URL 先掩码**：`--json` 与文本输出共用同一字段，
+  报告可以安全粘贴。
+- **服务端 Bearer token 改用 `timingSafeEqual`** 比较，长度不同仍先判 401。
+- **云元数据地址不再被 `allowPrivateNetwork` 放行**：`fetchTarget` 单独识别
+  `169.254.169.254`、`fd00:ec2::254`、`169.254.170.2`、`100.100.100.200`
+  等元数据端点，URL 字面量与 DNS 解析结果在开关打开时照样拒绝。此前它们只靠
+  私有段表拦截，开关一开就连云凭据端点一起放行。
+- **设置摘要里的 MCP `proxy` 先掩码**：与同文件对引擎代理、MCP `url` 的处理
+  一致，带 userinfo 的代理不再原样下发到浏览器。
+- **MCP 健康缓存的 shape 指纹只存 headers 的哈希**：`mcp-health.json` 不再留下
+  鉴权头原文的明文副本；旧缓存因指纹变化失效一次，属可接受的缓存语义。
+- **兼容入口 `assertCloudFetchTarget` 忽略 `allowPrivateNetwork` 入参**：云端
+  恒用关闭私有网段的硬策略。对现有外部调用者是行为收窄（只会更安全）。
+- **抓页目标与连接安全加固**：FQDN 尾点统一归一化，`localhost.`、受限
+  `.local`/`.internal`/`.localhost` 与元数据主机名尾点变体一律拒绝（云端不再外发）；
+  本地 DNS 预检失败或空记录改为 fail-closed；域名抓取每跳重定向重新预检并把
+  已校验地址通过 undici Agent 的 `connect.lookup` 钉到连接层，封堵 DNS 重绑定。
+  说明：域名路径由直连 undici Agent 发出并钉定预检地址，不读取
+  `engines.native.proxy`、`NODE_USE_ENV_PROXY` 或环境代理，fake-IP 占位地址会被
+  当作直连目标；依赖环境代理或 fake-IP 的部署该路径可能抓页失败，真实环境代理与
+  fake-IP 端到端未验证，列为隔离验收项。
+- **URL 查询串凭据脱敏覆盖全部展示出口**：`maskUrlCredentials` 将所有查询参数值
+  替换为 `[redacted]`（保留键名/顺序/裸参数与 userinfo `***@`），同步
+  `dsh/index.ts` 同语义副本并重建产物，doctor/config show/卡片摘要不再泄漏
+  `access_token`、短值或自定义参数；`assertNotMaskedUrl` 同时拒绝 `***@` 与
+  query `[redacted]` 回写配置（覆盖 baseURL、proxy、MCP url、MCP proxy）。
+  已知残余：`redactSecrets` 对自由文本中内嵌、无 userinfo 且参数名不是常见凭据名
+  的短 query 值不逐一改写（见 SECURITY.md）；结构化展示出口与回写拦截不受影响。
+- **MCP 健康缓存与错误出口统一脱敏**：健康缓存 shape 中 url/proxy 也只存 sha256
+  指纹（凭据变化仍使缓存失效；旧缓存失效一次，残留旧条目可删除 `mcp-health.json`）；
+  JSON-RPC error、`isError` 文本、注册报告 url/error、注册失败消息与健康 reason
+  统一脱敏；`createMcpEngine` 标明仅导出/测试使用并对其 rpcError 脱敏。
+- **anysearch 的 200 非 JSON 响应改走 `parseJsonOrThrow`**：解析错误先按已知密钥与
+  端点脱敏，不再把上游正文或密钥片段带进错误链。
+- **HTTP 引擎区分外部取消与真正超时**：`requestText` 按合并信号的 reason 判断，
+  真正超时保持 `<label> timed out after <ms> ms.`，调用方取消读作
+  `<label> cancelled.`；firecrawl/keenable 取消断言不再固化误报。
+- **MCP 握手阶段响应调用方取消**：外部信号传播到 `initialize` 握手、
+  `notifications/initialized` 通知与 404 会话重连握手，取消以 AbortError 快速返回；
+  无外部取消时握手仍按原超时语义超时。
+- **`hosts sync` 启用 omp 时不再改写用户 `modelRoles.web`**：只清理旧
+  `searxng.endpoint/token/basic*` 接线，只有 `modelRoles.web: web/custom` 时零写入、
+  空环境不新建 `~/.omp/agent/config.yml`；禁用时仍写回 `web/public` 并卸载扩展。
+- **自有服务判据统一**：`findRunningServe`、`ensureServeRunning` 与
+  `serve --ensure` 等锁循环共用 `/identity` 指纹匹配 + `/healthz` 的健康判据，
+  只答 `/healthz` 的陌生服务不会被认成已有服务或拿到 Bearer token。
+- **宿主备份与写入加固**：hosts 写入前备份在 POSIX 收紧为 0600；配置与 hosts
+  原子写在 rename/chmod 后回读校验，内容不一致明确报错而非假成功。
+- **`serve-token` 原子独占签发**：同目录 0600 临时文件完整写好再 `linkSync` 独占发布，
+  空/空白旧文件先移走并收紧到 0600；并发首启的两个进程返回同一 token 且等于落盘真值；
+  已有非空 token 原样保留。
+- **卸载 omp 扩展不再吞错**：`removeOmpExtension` 只把 ENOENT 当「没有可删」，权限不足、
+  路径是目录等错误上抛，`hosts sync` 以非 0 报错并对真实删除失败不再假成功。
+- **主 CLI 数值参数与 kernel 共用严格判据**：`--timeout`、`--deadline`、
+  `--max-results` 拒绝小数、尾随字符、科学计数与超过 4294967295 的值，参数阶段以
+  退出码 2 返回且不进入 `runSearch`（`--deadline 0` 同样退 2）。
+- **`pollUntilHealthy` 返回成功前复检取消**：`health()` 执行期间 signal 被 abort
+  且返回 true 时仍抛 AbortError；`claude/hooks/serveLink.ts` 副本逐字同步。
+- **`config set serve.port` 拒绝超过 65535 的值并保持原值**：与 `serve` 启动校验
+  一致（0 仍表示内核分配端口）。
+
 ## [0.4.1] - 2026-12-15
 
 ### Changed
@@ -40,10 +174,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Note
 
-- 本仓无 `peerDependencies` 声明（`@deepseek-ai/dsh`/`dsh-*`/`cordis`/
-  `schemastery`/`react` 均无 peer），故无 peer 下限可抬；
-  `devDependencies` 只有 `@deepseek-ai/cordis ~4.2.0`，无 `@deepseek-ai/dsh-*`
-  家族声明，无 rc.1 残留可刷，devDeps 不动。
+- **以下是 0.4.1 发布时的事实，不是现状**：本仓当时无 `peerDependencies` 声明
+  （`@deepseek-ai/dsh`/`dsh-*`/`cordis`/`schemastery`/`react` 均无 peer），故无
+  peer 下限可抬；`devDependencies` 只有 `@deepseek-ai/cordis ~4.2.0`，无
+  `@deepseek-ai/dsh-*` 家族声明，无 rc.1 残留可刷，devDeps 不动。
+  0.4.1 之后新增了可选 peer `react`，见 [0.4.2]。
 
 ## [0.4.0] - 2026-12-14
 
@@ -622,10 +757,15 @@ CLI 一并如此。
   `rootDir`（否则退出码 2、`dsh/index.js` 不生成，包装不上）；undici 8 对
   `http://` 目标改用标准代理转发而非 CONNECT 隧道，测试里的假代理两条路都要接。
 
-[Unreleased]: https://github.com/Wenaixi/searchfuse/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Wenaixi/searchfuse/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/Wenaixi/searchfuse/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/Wenaixi/searchfuse/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Wenaixi/searchfuse/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Wenaixi/searchfuse/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/Wenaixi/searchfuse/compare/v0.2.2...v0.2.3
+[0.2.2]: https://github.com/Wenaixi/searchfuse/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/Wenaixi/searchfuse/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/Wenaixi/searchfuse/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/Wenaixi/searchfuse/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Wenaixi/searchfuse/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Wenaixi/searchfuse/releases/tag/v0.1.0

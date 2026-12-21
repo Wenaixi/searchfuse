@@ -1,18 +1,19 @@
 {
   "name": "@wenaixi/searchfuse",
-  "version": "0.4.1",
-  "description": "融合搜索插件：并发询问多个搜索引擎并用倒数排名融合结果，为原生无联网能力的模型补上网页搜索。开箱免费，免注册免密钥（Firecrawl 免注册通道每月 1,000 免费额度）。",
+  "version": "0.4.2",
+  "description": "融合搜索插件：按顺序尝试多个搜索引擎，需要时用倒数排名融合，为原生无联网能力的模型补上网页搜索。开箱免费，免注册免密钥（Firecrawl 免注册通道每月 1,000 免费额度）。",
   "type": "module",
   "bin": {
     "searchfuse": "./dist/main.js"
   },
   "scripts": {
     "dev": "vite build --watch",
-    "build": "vite build && tsc -p tsconfig.dsh.json --outDir dsh",
+    "build": "vite build && tsc -p tsconfig.dsh.json --outDir dsh && node scripts/write-build-stamp.mjs",
     "build:dsh": "tsc -p tsconfig.dsh.json --outDir dsh",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.dsh.json --noEmit && tsc -p omp/tsconfig.json --noEmit && tsc -p claude/tsconfig.json --noEmit",
-    "test": "vitest run",
-    "test:coverage": "vitest run --coverage",
+    "test": "pnpm build && vitest run",
+    "test:unit": "node scripts/check-build-stamp.mjs && vitest run",
+    "test:coverage": "node scripts/check-build-stamp.mjs && vitest run --coverage",
     "lint": "biome lint",
     "format": "biome format --write",
     "release": "node scripts/release.mjs",
@@ -22,6 +23,8 @@
   },
   "files": [
     "dist",
+    "README.md",
+    "README.zh-CN.md",
     "skills/searchfuse/SKILL.md",
     "skills/searchfuse/scripts",
     "skills/searchfuse/references",
@@ -35,6 +38,7 @@
     "claude",
     "INSTALL.md",
     "!claude/tsconfig.json",
+    "!omp/tsconfig.json",
     "!dsh/*.ts.map"
   ],
   "keywords": [
@@ -77,8 +81,15 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-primitives"
       ],
-      "platform": "web",
-      "immediately": true
+      "platform": "web"
+    }
+  },
+  "peerDependencies": {
+    "react": "^19.3.1"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
     }
   },
   "dependencies": {
@@ -90,6 +101,7 @@
     "@deepseek-ai/cordis": "~4.2.1",
     "@types/node": "26.6.11",
     "@vitest/coverage-v8": "5.1.2",
+    "semver": "^7.8.6",
     "typescript": "7.0.2",
     "vite": "8.3.8",
     "vitest": "5.1.2"

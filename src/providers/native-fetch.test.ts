@@ -1,9 +1,9 @@
 // native 抓取引擎的行为契约测试。用本地桩 HTTP 服务而不是打桩全局 fetch：
 // 字节截断、charset 解码、跨域重定向这些语义都发生在「真实读响应流」这一层，
 // 打桩会把整层跳过，测出来的是假绿。桩服务一律绑 127.0.0.1，Windows 上也能跑。
-import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listenOnSafePort } from '../testing/helpers.ts';
 import { nativeFetchProvider } from './native-fetch.ts';
 
 // DNS 打桩只服务于「主机名解析到私有地址」那一类用例：本机网段预检是唯一
@@ -11,6 +11,16 @@ import { nativeFetchProvider } from './native-fetch.ts';
 // 其余用例都用字面 IP（预检遇到 IP 字面量直接返回），不受影响。
 const { lookupMock } = vi.hoisted(() => ({ lookupMock: vi.fn() }));
 vi.mock('dns/promises', () => ({ lookup: lookupMock }));
+// 域名路径修复后由 undici 的 fetch + 钉定 Agent 发出；把它的传输转发给
+// 本文件既有的 globalThis.fetch 桩，字面 IP 路径仍直接用全局 fetch。
+vi.mock('undici', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('undici')>();
+  return {
+    ...actual,
+    fetch: (...args: unknown[]) =>
+      (globalThis.fetch as (...input: unknown[]) => Promise<Response>)(...args),
+  };
+});
 
 /** 一个测试期内的桩服务，close 幂等。 */
 interface StubServer {
@@ -20,22 +30,20 @@ interface StubServer {
 
 const openServers: StubServer[] = [];
 
-function startStub(handler: http.RequestListener): Promise<StubServer> {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, '127.0.0.1', () => {
-      const port = (server.address() as AddressInfo).port;
-      openServers.push({
-        base: `http://127.0.0.1:${port}`,
-        close: () =>
-          new Promise<void>((done) => {
-            server.closeAllConnections?.();
-            server.close(() => done());
-          }),
-      });
-      resolve(openServers.at(-1)!);
-    });
+async function startStub(handler: http.RequestListener): Promise<StubServer> {
+  const server = http.createServer(handler);
+  // 不用裸 listen(0)：系统临时端口可能落在 undici 的 badPorts 上，
+  // 那样 fetch 会以 `bad port` 失败，且随端口随机、无法归因。
+  const port = await listenOnSafePort(server);
+  openServers.push({
+    base: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise<void>((done) => {
+        server.closeAllConnections?.();
+        server.close(() => done());
+      }),
   });
+  return openServers.at(-1)!;
 }
 
 beforeEach(() => {
@@ -130,20 +138,51 @@ describe('native 抓取的行为', () => {
       // 测到的就变成「流式截断」那条路径，这条用例就白写了。
       res.writeHead(200, {
         'content-type': 'text/plain; charset=utf-8',
+        'content-length': '6000000',
+      });
+      res.end('A'.repeat(6_000_000));
+    });
+
+    await expect(fetchPage(`${stub.base}/declared.txt`)).rejects.toThrow(/超过上限/);
+  });
+
+  it('3 MB 的响应体在上限内：旧上限会拒绝，新上限照常读取', async () => {
+    const stub = await startStub((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'text/plain; charset=utf-8',
         'content-length': '3000000',
       });
       res.end('A'.repeat(3_000_000));
     });
 
-    await expect(fetchPage(`${stub.base}/declared.txt`)).rejects.toThrow(/超过上限/);
+    const result = await fetchPage(`${stub.base}/three-mb.txt`);
+
+    // 旧上限 2 MB 会在声明检查处直接拒绝；新上限 5 MB 必须读进来。
+    // 3 MB 字符超过 100k 字符上限，所以正文还会被字符截断，这是预期内的。
+    expect(result.statusCode).toBe(200);
+    expect(result.truncated).toBe(true);
+    expect(result.content.length).toBe(100_000);
+  });
+
+  it('60k 字符的正文完整返回，不被旧的 50k 字符上限截断', async () => {
+    const stub = await startStub((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('字'.repeat(60_000));
+    });
+
+    const result = await fetchPage(`${stub.base}/sixty-k.txt`);
+
+    expect(result.statusCode).toBe(200);
+    expect(result.truncated).toBe(false);
+    expect(result.content.length).toBe(60_000);
   });
 
   it('流式读超过字节上限时截断并置 truncated，而不是拒绝', async () => {
     const stub = await startStub((_req, res) => {
       // 分块写、不声明 content-length，走 chunked，强制命中流式截断路径。
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-      res.write('A'.repeat(1_200_000));
-      res.write('B'.repeat(1_200_000));
+      res.write('A'.repeat(3_000_000));
+      res.write('B'.repeat(3_000_000));
       res.end('C'.repeat(100_000));
     });
 
@@ -151,8 +190,24 @@ describe('native 抓取的行为', () => {
 
     expect(result.statusCode).toBe(200);
     expect(result.truncated).toBe(true);
-    expect(result.content.length).toBeGreaterThan(0);
-    expect(result.content.length).toBeLessThanOrEqual(50_000);
+    expect(result.content.length).toBe(100_000);
+  });
+
+  it('被字节上限截断的半截多字节字符不抛错', async () => {
+    const stub = await startStub((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      // 恰好写满字节上限，末位是 '中'（0xE4 0xB8 0xAD）的首字节：截断留下半个字符。
+      res.write(Buffer.concat([Buffer.alloc(4_999_999, 0x41), Buffer.from([0xe4])]));
+      res.end('tail');
+    });
+
+    const result = await fetchPage(`${stub.base}/cut-mid-char.txt`);
+
+    // 半截序列在解码时被替换而不是让整页失败（严格解码器则先把不完整序列
+    // 留在 stream 缓冲里，同样不抛错）。
+    expect(result.statusCode).toBe(200);
+    expect(result.truncated).toBe(true);
+    expect(result.content.length).toBe(100_000);
   });
 
   it('跨域重定向不自动跟随，抛错并指向目标 URL', async () => {
@@ -184,6 +239,24 @@ describe('native 抓取的行为', () => {
 
     expect(result.url).toBe(`${stub.base}/final`);
     expect(result.content).toBe('final body');
+  });
+
+  it('跟随完整的 5 跳同源重定向，旧的 4 跳上限会报错', async () => {
+    const stub = await startStub((req, res) => {
+      const hop = Number((req.url ?? '/hop0').replace('/hop', ''));
+      if (hop < 5) {
+        res.writeHead(302, { location: `/hop${hop + 1}` });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('arrived');
+    });
+
+    const result = await fetchPage(`${stub.base}/hop0`);
+
+    expect(result.url).toBe(`${stub.base}/hop5`);
+    expect(result.content).toBe('arrived');
   });
 
   it('allowPrivateNetwork 关闭时拒绝私有网段', async () => {
@@ -220,6 +293,44 @@ describe('native 抓取的行为', () => {
     // 第二跳在发请求之前就被拦下，所以只发出过一次请求。
     expect(calls).toHaveLength(1);
   });
+
+  it('尾点 localhost + 预检失败不会 fail-open', async () => {
+    lookupMock.mockRejectedValueOnce(new Error('getaddrinfo ENOTFOUND'));
+    const stub = vi.fn(
+      async () =>
+        new Response('PRIVATE-HIT', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        }),
+    );
+    vi.stubGlobal('fetch', stub);
+
+    await expect(
+      fetchPage('http://localhost.:9/secret', { allowPrivateNetwork: false }),
+    ).rejects.toThrow(/受限|私有|拒绝|解析/);
+    expect(stub).not.toHaveBeenCalled();
+  });
+
+  it('预检记录为空或解析失败时拒绝普通域名', async () => {
+    const stub = vi.fn(
+      async () =>
+        new Response('PRIVATE-HIT', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        }),
+    );
+    vi.stubGlobal('fetch', stub);
+
+    lookupMock.mockRejectedValueOnce(new Error('getaddrinfo ENOTFOUND'));
+    await expect(
+      fetchPage('http://rebind.example.test/secret', { allowPrivateNetwork: false }),
+    ).rejects.toThrow(/无法解析|rebind\.example\.test/);
+    lookupMock.mockResolvedValueOnce([]);
+    await expect(
+      fetchPage('http://empty.example.test/secret', { allowPrivateNetwork: false }),
+    ).rejects.toThrow(/无法解析|empty\.example\.test/);
+    expect(stub).not.toHaveBeenCalled();
+  });
 });
 
 describe('native 抓取的边界与取消', () => {
@@ -241,13 +352,27 @@ describe('native 抓取的边界与取消', () => {
     await expect(fetchPage(`${stub.base}/doc.pdf`)).rejects.toThrow(/content-type/);
   });
 
-  it('charset 无法解码时报错而不是产出乱码', async () => {
+  it('完整正文含非法 UTF-8 字节时替换解码，而不是抛错', async () => {
     const stub = await startStub((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end(Buffer.from([0xff, 0xfe, 0xfd]));
+      res.end(Buffer.from([0x61, 0xff, 0x62]));
     });
 
-    await expect(fetchPage(`${stub.base}/bad-utf8.txt`)).rejects.toThrow(/解码/);
+    const result = await fetchPage(`${stub.base}/bad-utf8.txt`);
+
+    // 宿主默认用非 fatal 的 TextDecoder：坏字节变成 U+FFFD，而不是让整页失败。
+    expect(result.content).toBe('a�b');
+  });
+
+  it('畸形 charset 声明里含 UTF-8 标签时仍用严格解码，坏字节报错', async () => {
+    const stub = await startStub((_req, res) => {
+      // 宿主判据：声明本身构造不出 decoder，但其中一段是 UTF-8 别名时，
+      // 退回 fatal 的 utf-8，坏字节必须报错而不是静默替换。
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8, bogus' });
+      res.end(Buffer.from([0xff]));
+    });
+
+    await expect(fetchPage(`${stub.base}/strict-utf8.txt`)).rejects.toThrow(/解码/);
   });
 
   it('响应 options.signal 的取消', async () => {
@@ -264,5 +389,37 @@ describe('native 抓取的边界与取消', () => {
     controller.abort();
 
     await expect(pending).rejects.toThrow(/取消/);
+  });
+
+  it('不支持的 content-type 抛错前取消响应体', async () => {
+    // 真实服务器上 cancel 不可观测，这里用假 Response 记录调用：
+    // 不取消的话，未消费的响应流会一直占着连接（宿主同样先 cancel 再抛）。
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('fetch', async () =>
+      ({
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/pdf' }),
+        body: { cancel },
+      }) as unknown as Response,
+    );
+
+    await expect(fetchPage('http://example.com/doc.pdf')).rejects.toThrow(/content-type/);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('读流失败时也取消 reader', async () => {
+    const read = vi.fn().mockRejectedValue(new Error('socket hang up'));
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('fetch', async () =>
+      ({
+        status: 200,
+        headers: new Headers({ 'content-type': 'text/plain' }),
+        body: { getReader: () => ({ read, cancel }) },
+      }) as unknown as Response,
+    );
+
+    await expect(fetchPage('http://example.com/boom.txt')).rejects.toThrow(/抓取失败/);
+    expect(read).toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 });

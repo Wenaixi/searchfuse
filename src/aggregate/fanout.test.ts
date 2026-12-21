@@ -61,6 +61,25 @@ describe('fanout', () => {
     expect(failures).toEqual(['b: tavily: 401 invalid key']);
   });
 
+  it('redacts credential shapes from the failure text it reports', async () => {
+    // failures 会进模型上下文与聚合结果：引擎回显的 Bearer 形态必须被抹掉。
+    // 这里没有「已知密钥」可拆，靠的是 redactSecrets 的形状规则。
+    const token = 'abcdefghijklmnopqrstuvwxyz';
+    const { failures } = await fanout(
+      [
+        target('a', async () => box('a', ['https://a.example/1'])),
+        target('b', async () => {
+          throw new Error(`upstream said: Bearer ${token}`);
+        }),
+      ],
+      request,
+      5_000,
+      new AbortController().signal,
+    );
+    expect(failures.join()).not.toContain(token);
+    expect(failures.join()).toContain('[redacted]');
+  });
+
   it('hands the original rejection reason back, not just the formatted line', async () => {
     // 冷却记录要拿 Error 对象本身：`classifyQuota` 看的是 `"reason":"credits"`
     // 与 `retry_after_seconds`。只给格式化字符串的话，融合路径就没法判额度失败，
@@ -164,6 +183,32 @@ describe('fanout', () => {
     );
   });
 
+  it('lets the run model win over the engine own model, and falls back to it', async () => {
+    // 融合路径只传整轮参数；每个引擎 settings 里的 model 不能被丢掉。
+    const seen: Array<string | undefined> = [];
+    const capture = (name: string) =>
+      ({
+        engine: {
+          name,
+          execute: async (req: { model?: string }) => {
+            seen.push(req.model);
+            return { result: box(name, []) };
+          },
+        } as never,
+        settings: { model: 'engine-model' } as never,
+      }) as never;
+
+    await fanout([capture('a')], request, 5_000, new AbortController().signal);
+    await fanout(
+      [capture('b')],
+      { mode: 'search', query: 'q', model: 'run-model', timeoutMs: 5_000 } as never,
+      5_000,
+      new AbortController().signal,
+    );
+
+    expect(seen).toEqual(['engine-model', 'run-model']);
+  });
+
   it('passes the caller’s abort signal through to each engine', async () => {
     const controller = new AbortController();
     const seen: Array<AbortSignal | undefined> = [];
@@ -183,7 +228,65 @@ describe('fanout', () => {
     controller.abort();
     await expect(run).rejects.toThrow(/cancel|abort/i);
     // Each engine got a signal, whether the caller's own or a linked one.
-    expect(seen.length).toBeGreaterThanOrEqual(1);
-    expect(seen.every((s) => s?.aborted)).toBe(true);
+    // Partial delivery is not success: one round covers every target.
+    expect(seen).toHaveLength(2);
+    for (const signal of seen) {
+      expect(signal?.aborted).toBe(true);
+    }
+  });
+
+  it('keeps per-engine duration, usage and safe error text in outcomes', async () => {
+    const usage = { costDollars: 0.007, resultCount: 1 };
+    const token = 'abcdefghijklmnopqrstuvwxyz';
+    const good = {
+      engine: {
+        name: 'good',
+        execute: async () => ({
+          result: box('good', ['https://a.example/1']),
+          meta: { usage, durationSeconds: 0.01, conversationId: null },
+        }),
+      } as never,
+      settings: {} as never,
+    };
+    const bad = target('bad', async () => {
+      throw new Error(`boom Bearer ${token}`);
+    });
+    const result = await fanout([good, bad], request, 5_000, undefined);
+    const success = result.outcomes.find((outcome) => outcome.engine === 'good');
+    expect(success?.ok).toBe(true);
+    expect(typeof success?.durationSeconds).toBe('number');
+    expect(success?.usage).toEqual(usage);
+    const failed = result.outcomes.find((outcome) => outcome.engine === 'bad');
+    expect(failed?.ok).toBe(false);
+    expect(typeof failed?.durationSeconds).toBe('number');
+    expect(typeof failed?.error).toBe('string');
+    expect(failed?.error).not.toContain(token);
+    expect(failed?.error).toContain('[redacted]');
+    expect(result.failures[0]).toMatch(/^bad: /);
+
+    const quick = target('quick', async () => box('quick', ['https://q.example/1']));
+    const slow = target('slow', async () => box('slow', []), { delayMs: 300 });
+    const timed = await fanout([quick, slow], request, 30, undefined);
+    const stopped = timed.outcomes.find((outcome) => outcome.engine === 'slow');
+    expect(stopped?.ok).toBe(false);
+    expect(typeof stopped?.durationSeconds).toBe('number');
+    expect(stopped?.error).toMatch(/timed out|abort/i);
+  });
+
+  it('measures each engine when it settles, not after the slowest one', async () => {
+    // 旧实现等 Promise.all 结算后才给每个引擎取 Date.now()：快引擎被记成
+    // 慢引擎（或截止时间）的耗时。两个受控延迟把差别放大到可断言。
+    const quick = target('quick', async () => box('quick', []), { delayMs: 30 });
+    const slow = target('slow', async () => box('slow', []), { delayMs: 400 });
+    const result = await fanout([quick, slow], request, 5_000, undefined);
+    const quickOutcome = result.outcomes.find((outcome) => outcome.engine === 'quick');
+    const slowOutcome = result.outcomes.find((outcome) => outcome.engine === 'slow');
+    expect(quickOutcome?.ok).toBe(true);
+    expect(slowOutcome?.ok).toBe(true);
+    const quickSeconds = quickOutcome?.durationSeconds;
+    const slowSeconds = slowOutcome?.durationSeconds;
+    expect(typeof quickSeconds).toBe('number');
+    expect(typeof slowSeconds).toBe('number');
+    expect(quickSeconds!).toBeLessThan(slowSeconds! / 2);
   });
 });

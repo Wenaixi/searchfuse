@@ -4,7 +4,7 @@ skill 如何启动 `searchfuse` CLI、钉在哪个版本、在什么都跑不了
 
 ## 钉住的版本
 
-- Pinned CLI version: 0.4.1
+- Pinned CLI version: 0.4.2
 - npm 包：`@wenaixi/searchfuse`
 - CLI 命令名：`searchfuse`
 
@@ -32,7 +32,7 @@ A 阶段不发原生产物。`npx` 和 `bunx` 路径首次使用时拉取钉住�
 
 - macOS：`~/Library/Caches/Wenaixi/searchfuse/<version>/`
 - Linux：`${XDG_CACHE_HOME:-$HOME/.cache}/Wenaixi/searchfuse/<version>/`
-- Windows：`%LOCALAPPDATA%\liustack\searchfuse\<version>\`
+- Windows：`%LOCALAPPDATA%\Wenaixi\searchfuse\<version>\`
 
 约束是：不用 `sudo` 或管理员权限，不碰系统目录，不改 `PATH`，先下载到临时文件、校验 SHA-256 后原子移动，失败时不留任何未校验的可执行文件。下载一律用 `curl`（Windows 上写全 `curl.exe`），它不会打隔离标记（Mark-of-the-Web），启动器也从不摘除浏览器本会设置的安全标记。
 

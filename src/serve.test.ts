@@ -1,8 +1,9 @@
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as net from 'node:net';
 import * as path from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { startServe, toSearxngShape, type ServeHandle } from './serve.ts';
+import { idleExitDelayMs, runtimePath, startServe, toSearxngShape, type ServeHandle } from './serve.ts';
 import { cleanupTempDirs, withTempHome } from './testing/helpers.ts';
 /**
  * 用 node:http 打本地服务，而不是全局 `fetch`。
@@ -33,6 +34,34 @@ function httpGet(
 }
 
 const handles: ServeHandle[] = [];
+
+/**
+ * 轮询直到该端口拒绝连接（服务真的关掉了），或超时。
+ *
+ * 用裸 TCP 连而不是 http 请求：判据只是「监听还在不在」，而 http 客户端的
+ * keep-alive 会把一个已经 close 的服务的旧连接当成还活着。
+ */
+function waitForPortClosed(port: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const attempt = () => {
+      const socket = net.connect({ port, host: '127.0.0.1' });
+      socket.once('connect', () => {
+        socket.destroy();
+        if (Date.now() >= deadline) {
+          resolve(false);
+          return;
+        }
+        setTimeout(attempt, 100);
+      });
+      socket.once('error', () => {
+        socket.destroy();
+        resolve(true);
+      });
+    };
+    attempt();
+  });
+}
 
 /**
  * 服务启动时会无条件写 `~/.searchfuse/runtime.json`（见 startServe 的
@@ -104,6 +133,15 @@ describe('serve', () => {
     expect(res.status).toBe(401);
   });
 
+  it('长度不同的 token 返回 401 而不是让常量时间比较抛异常', async () => {
+    // timingSafeEqual 要求两段等长；长度判据必须在它之前。
+    const { base } = await start();
+    const res = await fetch(`${base}/search?q=x`, {
+      headers: { authorization: 'Bearer short' },
+    });
+    expect(res.status).toBe(401);
+  });
+
   it('/search 带 token 时返回 SearXNG 形状', async () => {
     const { base } = await start();
     const res = await fetch(`${base}/search?q=x`, { headers: { authorization: 'Bearer test-token' } });
@@ -138,10 +176,245 @@ describe('serve', () => {
     expect(Array.isArray(body.engines)).toBe(true);
   });
 
+  it.each(['1.5', '5000000000', 'Infinity', '1e3', '5.0', '0x10', '%205'])(
+    '非法 timeout（%s）回 400 且不调用 search',
+    async (raw) => {
+      // AbortSignal.timeout 只收整数且不超过 4294967295：早先只判「有限正数」，
+      // 非法值在深处抛 RangeError，最终伪装成一次引擎失败（500）。
+      // 后四个是 Number() 会接受、而 kernel/CLI 的 parsePositiveInt 拒绝的形态：
+      // 同一个参数在两个入口必须同一判据。'%205' 解码后是 ' 5'。
+      const search = vi.fn();
+      const { base } = await start({ search: search as never });
+      const res = await fetch(`${base}/v1/search?q=x&timeout=${raw}`, {
+        headers: { authorization: 'Bearer test-token' },
+      });
+      expect(res.status).toBe(400);
+      expect(search).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['/search?q=', '/search'])(
+    '空 q 在 %s 上是 400，而不是跑完整条引擎链再回 500',
+    async (endpoint) => {
+      const search = vi.fn();
+      const { base } = await start({ search: search as never });
+      const res = await fetch(`${base}${endpoint}`, {
+        headers: { authorization: 'Bearer test-token' },
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error?: string };
+      expect(body.error).toBe('missing q');
+      // 参数错误绝不能被交给引擎链：那会把每个引擎的失败伪装成服务端故障。
+      expect(search).not.toHaveBeenCalled();
+    },
+  );
+
+  it('非法 timeout 在 /search 上同样回 400', async () => {
+    const search = vi.fn();
+    const { base } = await start({ search: search as never });
+    const res = await fetch(`${base}/search?q=x&timeout=1.5`, {
+      headers: { authorization: 'Bearer test-token' },
+    });
+    expect(res.status).toBe(400);
+    expect(search).not.toHaveBeenCalled();
+  });
+
   it('未知路径 404', async () => {
     const { base } = await start();
     const res = await fetch(`${base}/nope`, { headers: { authorization: 'Bearer test-token' } });
     expect(res.status).toBe(404);
+  });
+
+  it('半开连接不会把 close 永久卡住', async () => {
+    // 只发半截请求头、不发结尾空行：Node 认为这条连接上有一个在途请求，
+    // server.close 只停止接受新连接，不会主动断它。旧实现只等 close 回调，
+    // 于是空闲退出与 Ctrl+C 都被这一条连接卡死。
+    const { handle } = await start();
+    const accepted = new Promise<net.Socket>((resolve) => handle.server.once('connection', resolve));
+    const socket = net.connect(handle.port, '127.0.0.1');
+    // 服务端强断连接时客户端 socket 会收到 ECONNRESET；没有监听器会当成
+    // 未处理的 error 事件把测试进程打掉。
+    socket.on('error', () => undefined);
+    const serverSide = await accepted;
+    // 等到服务端真的收到这半截请求再关，否则「连接还是空闲的」，
+    // closeIdleConnections 自然会关掉它，这条用例就测不到半开状态。
+    const gotPartialRequest = new Promise<void>((resolve) => serverSide.once('data', () => resolve()));
+    socket.write('GET / HTTP/1.1\r\nHost: x\r\n');
+    await gotPartialRequest;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('close 被半开连接卡住了')), 4_000);
+      });
+      await Promise.race([handle.close(), timeout]);
+    } finally {
+      clearTimeout(timer);
+      socket.destroy();
+    }
+  }, 10_000);
+
+  it.each(['/v1/search?q=x', '/search?q=x'])(
+    '客户端断开时中止 %s 的在途搜索',
+    async (endpoint) => {
+      // 客户端断开后若不通知搜索层，它会跑满整轮预算：常驻 serve 里每个
+      // 被放弃的请求都白占引擎额度与并发。
+      let captured: AbortSignal | undefined;
+      const { handle } = await start({
+        search: ((options: { signal?: AbortSignal }) => {
+          captured = options.signal;
+          // 永不落定：这条用例只观察取消信号；落定后往已销毁的响应上写
+          // 反而会制造与本次修复无关的错误。
+          return new Promise(() => {});
+        }) as never,
+      });
+      const req = http.request({
+        host: '127.0.0.1',
+        port: handle.port,
+        path: endpoint,
+        headers: { authorization: 'Bearer test-token' },
+      });
+      // destroy 必然让客户端收到 ECONNRESET，这是预期。
+      req.on('error', () => undefined);
+      req.end();
+      await vi.waitFor(() => expect(captured).toBeDefined());
+      expect(captured!.aborted).toBe(false);
+      req.destroy();
+      await vi.waitFor(() => expect(captured!.aborted).toBe(true));
+    },
+  );
+});
+
+// 让位关闭（main.ts 的收敛分支）必须把被自己覆盖的 runtime.json 还回去：
+// 先起的实例还在服务，文件却消失，文件优先的客户端就暂时找不到它。
+describe('让位关闭时的 runtime.json 还原', () => {
+  it('把被覆盖的更早实例登记还回去，close 不再删它', async () => {
+    const file = runtimePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const earlier = {
+      port: 12345,
+      pid: 999999,
+      fingerprint: 'earlier-fingerprint',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      version: '0.0.1',
+      token: 'earlier-token',
+    };
+    fs.writeFileSync(file, JSON.stringify(earlier));
+    try {
+      const handle = await startServe({ port: 0, token: 'test-token', idleExitSeconds: 0 });
+      // 后起实例启动时覆盖了先起实例的登记。
+      const ours = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      expect(ours.port).toBe(handle.port);
+      expect(ours.pid).toBe(process.pid);
+      // 让位：先还原，再关闭（与 main.ts 的顺序一致）。
+      handle.restoreRuntimeFile();
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual(earlier);
+      await handle.close();
+      // close 按 pid 判归属：这份属于更早的实例，不能再删。
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual(earlier);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  it('原来没有 runtime.json 时，让位还原把它删掉', async () => {
+    const file = runtimePath();
+    fs.rmSync(file, { force: true });
+    const handle = await startServe({ port: 0, token: 'test-token', idleExitSeconds: 0 });
+    expect(fs.existsSync(file)).toBe(true);
+    handle.restoreRuntimeFile();
+    expect(fs.existsSync(file)).toBe(false);
+    await handle.close();
+    expect(fs.existsSync(file)).toBe(false);
+  });
+});
+
+// 配置读坏时在途计数必须归零。
+//
+// 两个端点都是「先 inFlight += 1 再读配置」，而 loadConfigFile 对坏 JSON
+// 会抛、外层只负责回 400：没有路径把计数减回去，scheduleIdleExit 在
+// inFlight>0 时也不再排计时器，空闲退出就被永久关死了。
+describe('坏配置请求不会关死空闲退出', () => {
+  it.each(['/v1/search?q=probe', '/search?q=probe'])(
+    '一次 400 之后端口仍按空闲退出：%s',
+    async (endpoint) => {
+      const configFile = path.join(tempHome.home, '.searchfuse', 'config.json');
+      fs.mkdirSync(path.dirname(configFile), { recursive: true });
+      fs.writeFileSync(configFile, '{ half written');
+      try {
+        const handle = await startServe({ port: 0, token: 'test-token', idleExitSeconds: 1 });
+        handles.push(handle);
+        const res = await httpGet(handle.port, endpoint, 'test-token');
+        expect(res.status).toBe(400);
+        // 空闲计时 = idleExitSeconds*1000 + 2 秒确认窗 = 3 秒；4 秒内必须关。
+        // 未修时 inFlight 永久为 1，端口不会关闭，这里超时变红。
+        expect(await waitForPortClosed(handle.port, 4_000)).toBe(true);
+      } finally {
+        fs.rmSync(configFile, { force: true });
+      }
+    },
+    15_000,
+  );
+});
+
+// 空 q 的 400 早退曾经把空闲计时器清掉却不重排。
+//
+// /v1/search 先登记在途并调用 scheduleIdleExit（它无条件 clearTimeout），
+// 再校验 q；空 q 分支只把计数减回去、没有重新排计时器，于是这一次参数错误
+// 就把空闲退出永久关死了。/search 把 q 校验放在登记之前，没有这个问题。
+describe('参数错误的 400 不会关死空闲退出', () => {
+  it('一次 /v1/search 空 q 的 400 之后端口仍按空闲退出', async () => {
+    const handle = await startServe({ port: 0, token: 'test-token', idleExitSeconds: 1 });
+    handles.push(handle);
+    const res = await httpGet(handle.port, '/v1/search?q=', 'test-token');
+    expect(res.status).toBe(400);
+    // 空闲计时 = idleExitSeconds*1000 + 2 秒确认窗 = 3 秒；4 秒内必须关。
+    // 未修时计时器永远不重排，端口不会关闭，这里超时变红。
+    expect(await waitForPortClosed(handle.port, 4_000)).toBe(true);
+  }, 15_000);
+});
+
+describe('空闲退出的计时器上限', () => {
+  it('超过计时器上限的秒数被夹到上限，不会溢出成 1ms 立刻退出', async () => {
+    // setTimeout 的上限是 2^31-1 毫秒；3_000_000 秒（约 34.7 天）远超它。
+    // 未夹取时 Node 把延迟截成 1ms，服务监听后几乎立刻关掉。
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const handle = await startServe({ port: 0, token: 'test-token', idleExitSeconds: 3_000_000 });
+      handles.push(handle);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect((await httpGet(handle.port, '/healthz', 'test-token')).status).toBe(200);
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  }, 15_000);
+
+  it('配置里是字符串时服务不会启动即退出', async () => {
+    // 手改的 JSON 可以是 "idleExitSeconds": "abc"。它乘出来是 NaN，
+    // 未处理时同样按 1ms 排计时器。
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const handle = await startServe({
+        port: 0,
+        token: 'test-token',
+        idleExitSeconds: 'abc' as unknown as number,
+      });
+      handles.push(handle);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect((await httpGet(handle.port, '/healthz', 'test-token')).status).toBe(200);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 15_000);
+
+  it('延迟判据：非法与关闭值不排计时器，超大值夹到上限', () => {
+    expect(idleExitDelayMs('abc')).toBeUndefined();
+    expect(idleExitDelayMs(Number.NaN)).toBeUndefined();
+    expect(idleExitDelayMs(Number.POSITIVE_INFINITY)).toBeUndefined();
+    expect(idleExitDelayMs(0)).toBeUndefined();
+    expect(idleExitDelayMs(-1)).toBeUndefined();
+    expect(idleExitDelayMs(1)).toBe(3000);
+    expect(idleExitDelayMs(3_000_000)).toBe(2_147_483_647);
   });
 });
 
@@ -209,8 +482,8 @@ describe('端点把冷却控制器接进真实链路', () => {
     const recorded = JSON.parse(fs.readFileSync(stateFile, 'utf-8')) as {
       engineCooldowns?: Record<string, unknown>;
     };
-    // 融合路径按 keyIndex 0 记录，键是 `firecrawl::key:0`。
-      expect(recorded.engineCooldowns?.['firecrawl::key:0']).toBeDefined();
+    // 无密钥引擎记在引擎级键上（没有 key 可轮换）。
+    expect(recorded.engineCooldowns?.firecrawl).toBeDefined();
   }, 30_000);
 
   // `/v1/search` 才是 omp 真正走的路径（见 omp/extension.ts 的 toServeRequest），
@@ -254,8 +527,8 @@ describe('端点把冷却控制器接进真实链路', () => {
     const recorded = JSON.parse(fs.readFileSync(stateFile, 'utf-8')) as {
       engineCooldowns?: Record<string, unknown>;
     };
-    // 融合路径按 keyIndex 0 记录，键是 `firecrawl::key:0`。
-      expect(recorded.engineCooldowns?.['firecrawl::key:0']).toBeDefined();
+    // 无密钥引擎记在引擎级键上（没有 key 可轮换）。
+    expect(recorded.engineCooldowns?.firecrawl).toBeDefined();
   }, 30_000);
 
 });

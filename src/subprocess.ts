@@ -55,7 +55,17 @@ export function runCommand(
     stderr: string;
     code: number | null;
   }) => string | null,
+  signal?: AbortSignal,
 ): Promise<CommandResult> {
+  const abortError = () => {
+    const error = new Error(`${engineName} engine was cancelled.`);
+    error.name = 'AbortError';
+    return error;
+  };
+  // 已经取消了：连子进程都不该起。
+  if (signal?.aborted) {
+    return Promise.reject(abortError());
+  }
   return new Promise((resolve, reject) => {
     const child = spawnHidden(invocation.command, invocation.args, {
       cwd: invocation.cwd,
@@ -73,6 +83,9 @@ export function runCommand(
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    // 调用方取消与超时是两种结局：取消要回 AbortError，不能落进
+    // code !== 0 的通用失败文案。
+    let cancelled = false;
     let settled = false;
     let drainTimer: NodeJS.Timeout | undefined;
     // Track the real exit, not child.killed. child.killed flips to true the
@@ -83,21 +96,26 @@ export function runCommand(
     let exited = false;
     let killTimer: NodeJS.Timeout | undefined;
 
-    const timer = setTimeout(() => {
-      timedOut = true;
+    /**
+     * 杀掉子进程并保证它真的死：先 SIGTERM，宽限期后再 SIGKILL。
+     *
+     * 超时与调用方取消共用这一份升级逻辑。两份各写一遍的升级代码迟早
+     * 会漂移（例如只有一处把升级推进 pendingKills，另一处就留下孤儿）。
+     */
+    const killWithEscalation = () => {
       child.kill('SIGTERM');
       // A child that ignores SIGTERM used to keep the caller waiting for as
-      // long as it liked, so report the timeout now and make sure it dies.
+      // long as it liked, so report the failure now and make sure it dies.
       settle(null);
-      // Escalate only when the child is still running. One that already exited
-      // (a descendant is holding the pipe open) has nothing left to kill.
-      if (exited) {
-        return;
-      }
       // The timer holds the event loop on purpose, so a caller that ends right
-      // after the timeout still sends the SIGKILL instead of orphaning the
-      // child. 'exit' clears it.
+      // after the kill still sends the SIGKILL instead of orphaning the child.
+      // 'exit' clears it.
       const escalation = new Promise<void>((resolve) => {
+        // 子进程已经退出：没有可升级的信号，别让 pendingKills 白等 2 秒。
+        if (exited) {
+          resolve();
+          return;
+        }
         killTimer = setTimeout(() => {
           child.kill('SIGKILL');
           resolve();
@@ -106,6 +124,28 @@ export function runCommand(
       });
       pendingKills.add(escalation);
       void escalation.then(() => pendingKills.delete(escalation));
+    };
+
+    const onAbort = () => {
+      if (settled) {
+        return;
+      }
+      cancelled = true;
+      killWithEscalation();
+    };
+
+    const timer = setTimeout(() => {
+      // 子进程已在 drain 宽限期内退出：按真实退出码收尾，不要误判成超时。
+      // 正常退出后还要走 500ms drain，恰好在这段窗口里到 deadline 时，
+      // 一次成功的运行会被判成 timed out（agy 这类留下语言服务器的引擎
+      // 正是 drain 存在的理由）。旧顺序把 settle(null) 放在这个判断之前，
+      // 已经来不及。
+      if (exited) {
+        settle(exitCode);
+        return;
+      }
+      timedOut = true;
+      killWithEscalation();
     }, timeoutMs);
 
     const settle = (code: number | null) => {
@@ -115,6 +155,9 @@ export function runCommand(
       settled = true;
       clearTimeout(timer);
       clearTimeout(drainTimer);
+      // 取消句柄只在本次运行期间有意义：收尾时摘掉，避免长命的 signal
+      // 上堆积回调（一次 serve 进程会跑很多轮）。
+      signal?.removeEventListener('abort', onAbort);
       // Flush the decoders: trailing bytes of a split character were dropped.
       stdout += outDecoder.decode();
       stderr += errDecoder.decode();
@@ -122,6 +165,12 @@ export function runCommand(
       child.stderr?.destroy();
       child.unref();
 
+      if (cancelled) {
+        // 取消有自己的一句话，不要落进下面 code !== 0 的通用失败文案：
+        // 那会把「调用方点了停止」说成「引擎失败」。
+        reject(abortError());
+        return;
+      }
       if (timedOut) {
         reject(new Error(`${engineName} engine timed out after ${timeoutMs} ms.`));
         return;
@@ -152,6 +201,10 @@ export function runCommand(
       drainTimer = setTimeout(() => settle(exitCode), DRAIN_GRACE_MS);
     };
 
+    // 调用方取消：与超时共用同一条 SIGTERM→SIGKILL 升级，结局由 settle
+    // 的 cancelled 分支给出 AbortError。once 让取消只处理一次。
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += outDecoder.decode(chunk, { stream: true });
       restartDrain();
@@ -169,6 +222,7 @@ export function runCommand(
       settled = true;
       clearTimeout(timer);
       clearTimeout(drainTimer);
+      signal?.removeEventListener('abort', onAbort);
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         reject(
           new Error(`Engine CLI not found: ${invocation.command}. Install it and sign in first.`),

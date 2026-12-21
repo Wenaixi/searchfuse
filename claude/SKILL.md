@@ -1,6 +1,6 @@
 ---
 name: searchfuse-mod
-description: 用 searchfuse 的聚合搜索替换 Claude Code 原生 WebSearch。免 key 开箱即用，多引擎并发后按倒数排名融合。抓页请用宿主自带的 WebFetch。
+description: 用 searchfuse 替换 Claude Code 原生 WebSearch。免 key 开箱即用，默认按顺序尝试多个引擎，需要时用倒数排名融合。抓页请用宿主自带的 WebFetch。
 ---
 
 # searchfuse-mod

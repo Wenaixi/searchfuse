@@ -17,6 +17,7 @@ import { ApiKeyFailureError, isQuotaFailureMessage, splitApiKeys } from '../util
 import { safeHostname } from '../util/host.ts';
 import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
 import { redactSecrets } from '../util/redact.ts';
+import { parseJsonOrThrow } from '../util/parseJson.ts';
 import { asArray } from '../util/asArray.ts';
 import { requestText } from '../util/timedRequest.ts';
 import { resolveExplicitProxy } from '../util/explicitProxy.ts';
@@ -173,7 +174,10 @@ export async function executeAnySearch(options: EngineRequest): Promise<EngineOu
     throw new Error(message);
   }
 
-  const data = JSON.parse(text) as AnySearchResponse;
+  const data = parseJsonOrThrow<AnySearchResponse>('anysearch', text, [
+    ...apiKeySecrets,
+    options.settings.baseURL,
+  ]);
   if (data.code !== 0) {
     const detail = redactSecrets(data.message ?? '', [...apiKeySecrets, options.settings.baseURL]);
     throw new Error(`anysearch API error: ${detail || data.code}`);

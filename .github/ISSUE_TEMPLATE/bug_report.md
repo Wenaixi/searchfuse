@@ -38,8 +38,8 @@ but answered wrong.
 
 - `searchfuse --version`:
 - Node version (`node --version`):
-- OS (macOS / Linux + version):
-- Which engine you expected (agy / firecrawl / keenable / youcom / tavily / exa / grok-cli / local):
+- OS (macOS / Linux / Windows + version):
+- Which engine you expected (firecrawl / keenable / anysearch / youcom / tavily / exa / antigravity-cli):
 
 ## Anything else
 

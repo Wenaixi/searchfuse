@@ -32,6 +32,16 @@ describe('fetchTarget 判据', () => {
     ).not.toThrow();
   });
 
+  // 元数据端点不是普通内网：它给出的是云账号凭据。只靠私有段表判的话，
+  // allowPrivateNetwork 一开它就跟着被放行，所以必须无条件拒绝。
+  it('allowPrivateNetwork 打开时云元数据地址仍被拒绝', () => {
+    for (const url of ['http://169.254.169.254/latest/meta-data/', 'http://[fd00:ec2::254]/']) {
+      expect(() => assertFetchTarget(url, { allowPrivateNetwork: true }), url).toThrow(
+        /元数据|metadata/i,
+      );
+    }
+  });
+
   // 两份表的并集：云端独有的 240/4、198.18/15 与 native 独有的
   // 192.0.0.0/24、224.0.0.0/3、2001:db8::/32 必须同时生效，
   // 否则合并时丢掉任何一边都不会被发现。
@@ -63,5 +73,49 @@ describe('fetchTarget 判据', () => {
     // 公网地址必须放行，否则判据会退化成「一律拦」。
     expect(isPrivateHostname('example.com')).toBe(false);
     expect(isPrivateHostname('8.8.8.8')).toBe(false);
+  });
+
+  // NAT64 / 6to4 / 站点本地 / IPv4 兼容段都是「换个写法的 IPv4 或内网」，
+  // 认不出来就放行等于给 SSRF 留后门。整段拦 NAT64 是保守选择：纯 IPv6
+  // 网络要访问公网 IPv4 时用 allowPrivateNetwork 显式放行。
+  it('NAT64、6to4、站点本地与 IPv4 兼容段一律判为私有', () => {
+    for (const address of [
+      '64:ff9b::7f00:1', // NAT64，内嵌 127.0.0.1
+      '2002:7f00:1::', // 6to4，内嵌 127.0.0.1
+      'fec0::1', // 已弃用的站点本地
+      '::127.0.0.1', // IPv4 兼容段（::/96）
+      '::ffff:127.0.0.1', // IPv4 映射，经 IPv4 表判定
+    ]) {
+      expect(isPrivateHostname(address), address).toBe(true);
+    }
+    // 公网 IPv6 不能被误伤。
+    expect(isPrivateHostname('2606:4700::1111')).toBe(false);
+  });
+
+  it('去尾点后受限主机名一律拒绝，公网 FQDN 尾点规范化放行', () => {
+    for (const url of [
+      'http://localhost./',
+      'http://LOCALHOST./',
+      'http://metadata.google.internal./',
+      'http://foo.local./',
+      'http://x.internal./',
+      'http://foo.localhost./',
+      'http://localhost.localdomain./',
+    ]) {
+      for (const allowPrivateNetwork of [false, true]) {
+        expect(
+          () => assertFetchTarget(url, { allowPrivateNetwork }),
+          `${url} allow=${allowPrivateNetwork}`,
+        ).toThrow(/受限|元数据|metadata|私有|凭据|blocked|拒绝/i);
+      }
+      expect(isPrivateHostname(new URL(url).hostname), url).toBe(true);
+    }
+    expect(() =>
+      assertFetchTarget('http://169.254.169.254./', { allowPrivateNetwork: false }),
+    ).toThrow();
+    const normalized = assertFetchTarget('http://example.com./', { allowPrivateNetwork: false });
+    expect(normalized.href).toBe('http://example.com/');
+    expect(normalized.hostname).toBe('example.com');
+    expect(isPrivateHostname('example.com.')).toBe(false);
   });
 });

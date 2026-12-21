@@ -182,4 +182,24 @@ describe('anysearch provider', () => {
     const err = await search({ apiKey: 'abc123' }).catch((e: Error) => e) as Error;
     expect(err.message).not.toContain('abc123');
   });
+
+  it('redacts secrets from a 200 non-JSON response', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('abcd1234<html>x-api-key header</html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+      ),
+    );
+    const error = await search({ apiKey: 'abcd1234' }).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/not valid JSON/);
+    expect((error as Error).message).not.toContain('abcd1234');
+  });
 });

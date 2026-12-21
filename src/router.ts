@@ -1,4 +1,11 @@
-import { chosenEngine, engineSettings, orderEngines, type ModsearchConfig, type Role } from './config.ts';
+import {
+  chosenEngine,
+  engineSettings,
+  exposeOf,
+  orderEngines,
+  type ModsearchConfig,
+  type Role,
+} from './config.ts';
 import { coolingEngineEntry, type CooldownState } from './cooldown.ts';
 import {
   findEngine,
@@ -10,6 +17,7 @@ import {
   type Source,
 } from './providers/index.ts';
 import { splitApiKeys } from './util/apiKeys.ts';
+import { shownEngineName } from './util/redact.ts';
 
 /** One run's cooldown snapshot: which engines are cooling, judged against `now`. */
 export interface CooldownView {
@@ -76,6 +84,13 @@ export function planRole(
   const notes: string[] = [];
   const settingsFor = (name: string) => engineSettings(name, config, env);
   const enabled = (engine: SearchEngine) => settingsFor(engine.name).enabled !== false;
+  // expose.aggregate: false 表示「这个引擎只保留为独立工具」。融合路径早已
+  // 这样过滤（search.ts 的 runFused），自动链式路径也必须一致：否则同一份
+  // 设置在不同聚合模式下含义不同，而文档承诺的是 web_search 跳过它。
+  // 只作用于自动候选链：显式 config.engine 偏好与 -e 都是点名使用，不受此限。
+  // 抓页角色与这个开关无关，故只在 search 角色上判定。
+  const aggregates = (engine: SearchEngine) =>
+    role !== 'search' || exposeOf(settingsFor(engine.name)).aggregate;
   const usable = (engine: SearchEngine) => engine.isAvailable(settingsFor(engine.name), env, role);
 
   const chain: SearchEngine[] = [];
@@ -98,7 +113,7 @@ export function planRole(
     const engine = findEngine(explicit);
     if (!engine) {
       throw new Error(
-        `Unknown engine "${explicit}" (--engine). Drop -e to let searchfuse pick one that works, or name a known engine: ${listEngines().join(', ')}.`,
+        `Unknown engine "${shownEngineName(explicit)}" (--engine). Drop -e to let searchfuse pick one that works, or name a known engine: ${listEngines().join(', ')}.`,
       );
     }
     if (!engine.roles.includes(role)) {
@@ -117,14 +132,14 @@ export function planRole(
     const engine = findEngine(configured);
     if (!engine) {
       notes.push(
-        `Unknown engine "${configured}" (engine in the config file), so modsearch chose one that works.`,
+        `Unknown engine "${shownEngineName(configured)}" (engine in the config file), so searchfuse chose one that works.`,
       );
     } else if (engine.roles.includes(role)) {
       if (enabled(engine)) {
         add(engine);
       } else {
         notes.push(
-          `The configured ${engine.name} preference is disabled by engines.${engine.name}.enabled, so modsearch skipped it.`,
+          `The configured ${engine.name} preference is disabled by engines.${engine.name}.enabled, so searchfuse skipped it.`,
         );
       }
     }
@@ -134,7 +149,7 @@ export function planRole(
 
   for (const name of ROLE_PREFERENCE[role]) {
     const engine = resolveEngine(name);
-    if (enabled(engine) && usable(engine)) {
+    if (enabled(engine) && aggregates(engine) && usable(engine)) {
       add(engine);
     }
   }

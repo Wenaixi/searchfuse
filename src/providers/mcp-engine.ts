@@ -7,6 +7,9 @@
 //   端点若强制要求会话，会在 JSON-RPC error 里明确说出来，照原样报给调用方即可。
 // - 不解析 SSE 的 `event:` / `id:` 字段。Streamable HTTP 的载荷在 `data:` 行里，
 //   其余字段只影响传输层重连，与结果无关。
+//
+// 当前仓内没有生产调用方：本模块只作为导出库与测试使用，未接入引擎注册表。
+// 接入生产前必须复用统一的错误脱敏出口（见下面的 redactSecrets 调用）。
 import { splitApiKeys, ApiKeyFailureError, isQuotaFailureMessage } from '../util/apiKeys.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { timeoutOrCancel } from '../util/timeoutOrCancel.ts';
@@ -184,7 +187,9 @@ export function createMcpEngine(spec: McpEngineSpec): SearchEngine {
       throw new Error(`${spec.name} returned a response that is not JSON or an SSE data line.`);
     }
     if (rpc.error) {
-      throw new Error(`${spec.name} tools/call failed: ${rpcErrorDetail(rpc)}`);
+      throw new Error(
+        `${spec.name} tools/call failed: ${redactSecrets(rpcErrorDetail(rpc), secrets)}`,
+      );
     }
 
     const items = spec.mapResponse(rpc.result ?? null, request.query);
