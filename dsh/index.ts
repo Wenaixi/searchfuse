@@ -500,6 +500,7 @@ function searchProviderDefinition(config: Bag): Bag {
   const { timeoutMs, deadlineMs } = providerBudgets(config);
   return {
     id: 'modsearch',
+    title: 'SearchFuse',
     available: () => true,
     async search(request: Bag, signal?: AbortSignal): Promise<Bag> {
       const args = [
@@ -632,7 +633,7 @@ function registerFetchProvider(ctx: any, config: Bag): (() => void) | undefined 
     const dispose = scope.effect(
       () => scope.web.registerFetchProvider({
         id: 'searchfuse',
-        title: 'searchfuse',
+        title: 'SearchFuse',
         description: {
           en: 'Free by default: a cloud reader first, then the local fetcher as a fallback. Does not support pages behind a sign-in that the engines cannot reach.',
           zh: '默认免费：先云端阅读器，失败再落到本地抓取。引擎够不到的登录墙之后的内容不受支持。',

@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-26
+
+### Fixed
+
+- **网页搜索提供方显示名**：`web_search` 的 provider 补上 `title: 'SearchFuse'`，`web_fetch` 的 provider 标题同步统一为 `SearchFuse`。注册 id 仍保持 `modsearch`（搜索）与 `searchfuse`（抓取）不变，现有 `web.config.searchProvider` / `fetchProvider` 配置和迁移无需改动；DSH 设置页的“网页搜索提供方”不再把内部 id `modsearch` 当显示名。
+
 ## [0.5.0] - 2026-12-26
 
 ### Changed
@@ -789,7 +795,8 @@ CLI 一并如此。
   `rootDir`（否则退出码 2、`dsh/index.js` 不生成，包装不上）；undici 8 对
   `http://` 目标改用标准代理转发而非 CONNECT 隧道，测试里的假代理两条路都要接。
 
-[Unreleased]: https://github.com/Wenaixi/searchfuse/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Wenaixi/searchfuse/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Wenaixi/searchfuse/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Wenaixi/searchfuse/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/Wenaixi/searchfuse/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Wenaixi/searchfuse/compare/v0.4.0...v0.4.1

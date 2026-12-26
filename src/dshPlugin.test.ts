@@ -491,6 +491,7 @@ interface RegisteredTool {
 
 interface RegisteredProvider {
   id: string;
+  title?: string;
   available: () => boolean;
   search: (
     request: { query: string; maxResults?: number },
@@ -874,6 +875,7 @@ describe('dsh web search provider', () => {
     const { providers } = await load();
     expect(providers).toHaveLength(1);
     expect(providers[0].id).toBe('modsearch');
+    expect(providers[0].title).toBe('SearchFuse');
     expect(providers[0].available()).toBe(true);
     const result = await providers[0].search({ query: 'anything', maxResults: 5 });
     expect(result.content).toContain('What the web says.');
@@ -2568,6 +2570,7 @@ describe('dsh settings card route', () => {
       plugin.apply(stage.ctx as never, { mcp: false });
       expect(stage.fetchProviders).toHaveLength(1);
       expect(stage.fetchProviders[0].id).toBe('searchfuse');
+      expect(stage.fetchProviders[0].title).toBe('SearchFuse');
       stage.unload();
       expect(stage.fetchProviders).toHaveLength(0);
       plugin.apply(stage.ctx as never, { mcp: false });
