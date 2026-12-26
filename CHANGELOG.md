@@ -12,9 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Changed
 
-- **DSH 依赖与兼容区间对齐 0.4.0-alpha.1**：`engines.dsh` 改为 `>=0.4.0-alpha.1 <=0.4.99`，移除旧 0.3 线支持；
+- **破坏性变更 — DSH 依赖与兼容区间对齐 0.4.0-alpha.1**：`engines.dsh` 改为 `>=0.4.0-alpha.1 <=0.4.99`，移除旧 0.3 线支持；
   devDependencies 的 `@deepseek-ai/cordis` 升到 `~4.2.2-alpha.4`（实际解析 4.2.2-alpha.4），与宿主随带版本一致；
   本仓 peerDependencies 仅 react，保持 `^19.3.1`。
 
@@ -787,7 +789,8 @@ CLI 一并如此。
   `rootDir`（否则退出码 2、`dsh/index.js` 不生成，包装不上）；undici 8 对
   `http://` 目标改用标准代理转发而非 CONNECT 隧道，测试里的假代理两条路都要接。
 
-[Unreleased]: https://github.com/Wenaixi/searchfuse/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/Wenaixi/searchfuse/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Wenaixi/searchfuse/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/Wenaixi/searchfuse/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Wenaixi/searchfuse/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Wenaixi/searchfuse/compare/v0.3.0...v0.4.0

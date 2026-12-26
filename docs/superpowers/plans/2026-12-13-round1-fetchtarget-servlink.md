@@ -1,5 +1,7 @@
 # 第一轮架构深化：SSRF 判据合一 · 宿主服务定位合一
 
+> **历史方案快照（2026-12-13）**：本文中的 DSH 兼容区间与依赖版本记录的是当时状态，已过时；现行支持范围以根目录 `package.json` 的 `engines.dsh` 为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development 逐任务实现。步骤用 `- [ ]` 勾选。
 
 **Goal:** 把「抓取目标是否合法」和「服务在哪、怎么唤醒」两件事各自收成一个深 module，消除已漂移的两份实现。

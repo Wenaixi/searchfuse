@@ -1,5 +1,7 @@
 # 第三轮架构深化：清单与取消的收口
 
+> **历史方案快照（2026-12-13）**：本文中的 DSH 兼容区间与依赖版本记录的是当时状态，已过时；现行支持范围以根目录 `package.json` 的 `engines.dsh` 为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:subagent-driven-development。
 > 本文件是第三轮的正式计划，记录审查结论、我的裁定与实施。
 

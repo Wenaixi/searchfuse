@@ -1,5 +1,7 @@
 # 引擎能力模型与抓页恢复 实施计划
 
+> **历史方案快照（2026-12-13）**：本文中的 DSH 兼容区间与依赖版本记录的是当时状态，已过时；现行支持范围以根目录 `package.json` 的 `engines.dsh` 为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: 用 superpowers:subagent-driven-development 逐任务实现。步骤用 `- [ ]` 勾选追踪。
 
 **Goal:** 默认串行（保留 rrf 可选）、引擎可声明并单独开关「抓页」能力、恢复抓页链路、复刻宿主本地抓取并默认替代 DSH 原生 `web_fetch`。

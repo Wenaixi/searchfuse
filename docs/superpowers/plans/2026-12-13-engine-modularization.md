@@ -1,5 +1,7 @@
 # searchfuse 引擎架构重构与 SearXNG 移除 实施计划
 
+> **历史方案快照（2026-12-13）**：本文中的 DSH 兼容区间与依赖版本记录的是当时状态，已过时；现行支持范围以根目录 `package.json` 的 `engines.dsh` 为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development 逐任务实现。步骤用 `- [ ]` 勾选追踪。
 
 **Goal:** 把 searchfuse 的引擎接入改造成「声明式定义 + 统一骨架」，新增引擎只写一份短声明；把所有引擎的多密钥轮询下沉到共享层；把 MCP 搜索服务器封装成与内置引擎同形的 provider；并彻底移除 SearXNG。

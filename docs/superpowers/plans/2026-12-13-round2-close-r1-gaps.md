@@ -1,5 +1,7 @@
 # 第二轮架构深化：收掉第一轮的三个后遗症
 
+> **历史方案快照（2026-12-13）**：本文中的 DSH 兼容区间与依赖版本记录的是当时状态，已过时；现行支持范围以根目录 `package.json` 的 `engines.dsh` 为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:subagent-driven-development。步骤用 `- [ ]` 勾选。
 
 **Goal:** 修掉第一轮 module 化后暴露的三个后遗症：配置死角、云端 fail-open 入口、轮询策略三份手抄。

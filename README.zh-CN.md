@@ -29,6 +29,8 @@
 
 DeepSeek 和 GLM 等模型没有联网能力或联网能力羸弱。SearchFuse 通过外挂方式大幅增强模型的联网搜索能力。装完即用：默认引擎是 Firecrawl 的免注册通道，[每月 1,000 免费 credits](https://www.firecrawl.dev/blog/firecrawl-keyless-launch)，不用注册账号，不用 API key，不用绑卡。
 
+运行时要求：本版本仅支持 DeepSeek Harness 0.4（`engines.dsh: >=0.4.0-alpha.1 <=0.4.99`），旧 0.3 线不再支持。
+
 ## 交流
 
 用出问题了就[提个 issue](https://github.com/Wenaixi/searchfuse/issues/new/choose)。其他的都欢迎来 X 上聊：**[@liustack](https://x.com/liustack)**，你用它做了什么、在哪个 harness 上跑、接下来该做什么，新版本也是那边先发。社群正在筹备中。

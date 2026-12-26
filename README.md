@@ -29,6 +29,8 @@
 
 Models like DeepSeek and GLM have no web access, or a weak one. SearchFuse is a plug-in that greatly strengthens web search. It works the moment it lands: the default engine is Firecrawl's keyless tier, [1,000 free credits every month](https://www.firecrawl.dev/blog/firecrawl-keyless-launch), with no account, no API key, and no card.
 
+Runtime requirement: this release supports DeepSeek Harness 0.4 only (`engines.dsh: >=0.4.0-alpha.1 <=0.4.99`); the 0.3 line is no longer supported.
+
 ## Talk to us
 
 Hit a problem? [Open an issue](https://github.com/Wenaixi/searchfuse/issues/new/choose). Everything else is welcome on X: **[@liustack](https://x.com/liustack)**. What you built with it, which harness you are on, what should come next. New releases land there first. A community space is on the way.
