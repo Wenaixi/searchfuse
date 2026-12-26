@@ -65,7 +65,7 @@
   "homepage": "https://github.com/Wenaixi/searchfuse#readme",
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.3.0-0 <=0.3.99"
+    "dsh": ">=0.4.0-alpha.1 <=0.4.99"
   },
   "exports": {
     ".": "./dsh/index.js",
@@ -98,7 +98,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
-    "@deepseek-ai/cordis": "~4.2.1",
+    "@deepseek-ai/cordis": "~4.2.2-alpha.4",
     "@types/node": "26.6.11",
     "@vitest/coverage-v8": "5.1.2",
     "semver": "^7.8.6",

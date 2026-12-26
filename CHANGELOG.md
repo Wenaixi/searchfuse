@@ -12,6 +12,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **DSH 依赖与兼容区间对齐 0.4.0-alpha.1**：`engines.dsh` 改为 `>=0.4.0-alpha.1 <=0.4.99`，移除旧 0.3 线支持；
+  devDependencies 的 `@deepseek-ai/cordis` 升到 `~4.2.2-alpha.4`（实际解析 4.2.2-alpha.4），与宿主随带版本一致；
+  本仓 peerDependencies 仅 react，保持 `^19.3.1`。
+
+- **文档基准**：README 两版徽章归约为 `0.4.x`；`docs/native-fetch-reference.md` 与 `native-fetch.ts` 的抓页上限
+  已在 0.4.0-alpha.1 的 `dsh-web-fetch-http` 复核一致。
+
+### Removed
+
+- **旧宿主兼容**：`dsh/index.ts` 移除两处 `typeof ctx.inject !== 'function'` 时用 `ctx.get('web')` 一次性读取的回退；
+  0.4 宿主必有 scoped inject，web provider 统一挂在注入子作用域并随 fiber 撤销。测试 `load()` 假宿主补 scoped inject，
+  `dshPlugin.test.ts` 的区间断言、版本表、inlineSatisfies 对照与宿主 verdicts 迁到 0.4；`loadHostCompatGate` 支持
+  `DSH_APP_BOOT` 指向新宿主。
+
 ## [0.4.2] - 2026-12-22
 
 ### Changed

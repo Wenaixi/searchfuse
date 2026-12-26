@@ -544,12 +544,7 @@ function registerSearchProvider(ctx: any, config: Bag): (() => void) | undefined
       'modsearch: search provider',
     );
   };
-  // 老宿主没有 scoped inject：退回一次性读取（行为与从前一致）。
-  if (typeof ctx.inject !== 'function') {
-    const web = typeof ctx.get === 'function' ? ctx.get('web') : ctx.web;
-    return registerOn({ web, effect: ctx.effect });
-  }
-  // 用 ctx.inject 而不是一次性 ctx.get('web')：注册挂在 web 服务的子作用域上，
+  // 注册挂在 web 服务的子作用域上（0.4.0-alpha.1 的 cordis 必有 ctx.inject）：
   // 服务重建时旧注册随旧作用域撤销、回调在新作用域重跑。子作用域也保证
   // headless 宿主（无 web）不会阻塞主 fiber。
   let dispose: (() => void) | undefined;
@@ -569,9 +564,9 @@ function registerSearchProvider(ctx: any, config: Bag): (() => void) | undefined
 /**
  * 把抓页链注册成宿主的 web_fetch provider，默认替代宿主原生的 `http`。
  *
- * 与 `registerSearchProvider` 同一范式：用 `ctx.get('web')` 拿接缝（cordis
- * 4.2 的 Proxy 会为没 inject 的服务属性抛错），用 `ctx.effect` 持有 disposer
- * （宿主对同 id 重复注册直接抛错，Plugins 页不重启地关开本 bundle 会撞名）。
+ * 与 `registerSearchProvider` 同一范式：在 `ctx.inject(['web'])` 的子作用域里注册，
+ * 用 `ctx.effect` 持有 disposer（宿主对同 id 重复注册直接抛错，Plugins 页不重启地
+ * 关开本 bundle 会撞名）。
  *
  * 适配器是 TypeScript，只有构建产物 dist/web-fetch-provider.js 能被这个手写
  * 插件文件够到，所以走动态 import，并在注册时立刻预热一次。
@@ -660,11 +655,6 @@ function registerFetchProvider(ctx: any, config: Bag): (() => void) | undefined 
     void load();
     return dispose;
   };
-  // 老宿主没有 scoped inject：退回一次性读取（行为与从前一致）。
-  if (typeof ctx.inject !== 'function') {
-    const web = typeof ctx.get === 'function' ? ctx.get('web') : ctx.web;
-    return registerOn({ web, effect: ctx.effect });
-  }
   // 与 registerSearchProvider 同理：注册挂在 web 服务的子作用域上，服务重建
   // 时旧注册随旧作用域撤销、回调在新作用域重跑，headless 宿主不因此阻塞。
   let dispose: (() => void) | undefined;

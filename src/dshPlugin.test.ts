@@ -88,6 +88,20 @@ async function loadHostCompatGate(): Promise<{
     runtimeVersion?: string,
   ) => unknown;
 } | null> {
+  // 显式指定宿主 dsh-app-boot 入口（验收/隔离环境用；优先于全局安装探测）。
+  const fromEnv = process.env.DSH_APP_BOOT;
+  if (fromEnv && fs.existsSync(fromEnv)) {
+    try {
+      const mod = (await import(new URL('file:///' + fromEnv.split('\\').join('/')).href)) as {
+        evaluatePluginCompatibility?: unknown;
+      };
+      if (typeof mod.evaluatePluginCompatibility === 'function') {
+        return mod as { evaluatePluginCompatibility: () => unknown };
+      }
+    } catch {
+      // 环境入口加载失败时继续探测常规安装位置
+    }
+  }
   const roots = [
     path.join(process.env.APPDATA ?? '', 'npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai'),
     '/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai',
@@ -308,36 +322,34 @@ describe('dsh plugin bundle', () => {
     expect(patch).toContain("name: '@wenaixi/searchfuse'");
     expect(patch).toContain('searchProvider: modsearch');
 
-    // engines.dsh 统一为 `>=0.3.0-0 <=0.3.99`：下界带 `-0` 是因为在
-    // includePrerelease 判定下字面 `>=0.3.0` 会把 0.3.0-rc.2（当前官方最新发布）
-    // 判成不兼容（已实测），而 `-0` 表示放行 0.3.0 整条预发布线（alpha/rc/正式版）
-    // 但仍拒绝一切 0.3.0 以下版本；上界 `<=0.3.99` 把支持域收在 0.3 系列内，
-    // 0.3.100 与 0.4.0 一律拒绝。旧写法的教训：`<=0.2.3-alpha.4`（正好等于当时
+    // engines.dsh 统一为 `>=0.4.0-alpha.1 <=0.4.99`：下界带实测到的最低版本
+    // `0.4.0-alpha.1`，因为字面 `>=0.4.0` 在 includePrerelease 判定下会拒掉
+    // 当前发布的 0.4.0-alpha.1（已实测）；上界 `<=0.4.99` 把支持域收在 0.4 线内，
+    // 拒绝旧 0.3 线与 0.5.0 起版本。旧写法的教训：`<=0.2.3-alpha.4`（正好等于当时
     // 版本）在宿主发 alpha.5 时静默跳过插件；`<0.3.0-0` 在 semver 里把
-    // `0.3.0-alpha.1` 判成不兼容；裸版本号只认那一个点。详见 CHANGELOG [0.4.1]。
+    // `0.3.0-alpha.1` 判成不兼容；裸版本号只认那一个点。
     const range = (pkg as { engines?: { dsh?: string } }).engines?.dsh ?? '';
-    expect(range).toMatch(/^>=0\.3\.0-0\s+<=0\.3\.99$/);
-    // 旧写法回归都要拦住：旧下界、裸版本号单点、以及带旧下界的闭区间上界。
-    expect(range).not.toMatch(/0\.2\.2-rc/);
-    expect(range).not.toMatch(/<0\.3\.0-0/);
-    expect(range).not.toMatch(/<=0\.3\.0-rc/);
+    expect(range).toMatch(/^>=0\.4\.0-alpha\.1\s+<=0\.4\.99$/);
+    // 旧写法回归都要拦住：旧 0.3 区间、丢预发布后缀的下界与裸版本号单点。
+    expect(range).not.toMatch(/>=0\.3\.0-0/);
+    expect(range).not.toMatch(/<0\.4\.0-0/);
+    expect(range).not.toMatch(/<=0\.3\.99/);
   });
 
-  it('accepts the whole 0.3.0 line and rejects everything below 0.3.0 or above 0.3.99', () => {
+  it('accepts the whole 0.4.0 line and rejects old 0.3 or anything above 0.4.99', () => {
     // 这条不是读字符串，而是拿真实 semver 判定（与宿主同源、带 includePrerelease）。
-    // 把区间改回旧的 `>=0.2.2-rc.1 <=0.3.0-rc.3` 时，0.3.0/0.3.99 的放行断言
-    // 与 0.2.3-alpha.4 的拒绝断言都会变红——这正是 restore-old-behavior 检验
-    // （可失败检验）要看到的那一幕。
+    // 把区间改回旧 0.3 线时，0.4.0-alpha.1/0.4.0 的放行断言与旧版本的拒绝断言
+    // 都会变红——这正是 restore-old-behavior 检验（可失败检验）要看到的那一幕。
     const pkg = JSON.parse(
       fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8'),
     ) as { engines?: { dsh?: string } };
     const range = pkg.engines?.dsh ?? '';
-    // 正向：0.3.0 整条预发布线与正式版都放行，最高到 0.3.99。
-    for (const version of ['0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0', '0.3.99']) {
+    // 正向：0.4.0 整条预发布线与正式版都放行，最高到 0.4.99。
+    for (const version of ['0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-rc.1', '0.4.0', '0.4.99']) {
       expect(satisfiesRange(version, range), `${range} 必须放行 ${version}`).toBe(true);
     }
-    // 反向：0.3.0 以下的一切与 0.3.99 之上的一切都必须停住。
-    for (const version of ['0.2.3-alpha.4', '0.2.2-rc.5', '0.3.100', '0.4.0']) {
+    // 反向：旧 0.3 线、低于 0.4.0-alpha.1 的预发布与 0.4.99 之上的一切都必须停住。
+    for (const version of ['0.3.0-alpha.1', '0.3.0-rc.4', '0.3.0-rc.5', '0.3.0', '0.3.99', '0.4.0-0', '0.5.0-alpha.1', '0.5.0']) {
       expect(satisfiesRange(version, range), `${range} 必须拦住 ${version}`).toBe(false);
     }
   });
@@ -360,10 +372,19 @@ describe('dsh plugin bundle', () => {
       '0.3.1-alpha.1',
       '0.3.99',
       '0.3.100',
+      '0.4.0-0',
+      '0.4.0-alpha.1',
+      '0.4.0-alpha.2',
+      '0.4.0-rc.1',
       '0.4.0',
+      '0.4.99',
+      '0.5.0-alpha.1',
+      '0.5.0',
       '1.0.0',
     ];
     const ranges = [
+      '>=0.4.0-alpha.1 <=0.4.99',
+      '>=0.4.0 <=0.4.99',
       '>=0.3.0-0 <=0.3.99',
       '>=0.2.2-rc.1 <=0.3.0-rc.3',
       '<0.3.0',
@@ -397,16 +418,19 @@ describe('dsh plugin bundle', () => {
     ) as { name: string; version: string; engines?: Record<string, string> };
     const manifest = { name: pkg.name, version: pkg.version, engines: pkg.engines };
     const verdicts: Array<[string, boolean]> = [
-      ['0.3.0-alpha.1', true],
-      ['0.3.0-alpha.2', true],
-      ['0.3.0-rc.1', true],
-      ['0.3.0-rc.2', true],
-      ['0.3.0', true],
-      ['0.3.99', true],
-      ['0.2.3-alpha.4', false],
-      ['0.2.2-rc.5', false],
-      ['0.3.100', false],
-      ['0.4.0', false],
+      ['0.4.0-alpha.1', true],
+      ['0.4.0-alpha.2', true],
+      ['0.4.0-rc.1', true],
+      ['0.4.0', true],
+      ['0.4.99', true],
+      ['0.3.0-alpha.1', false],
+      ['0.3.0-rc.4', false],
+      ['0.3.0-rc.5', false],
+      ['0.3.0', false],
+      ['0.3.99', false],
+      ['0.4.0-0', false],
+      ['0.5.0-alpha.1', false],
+      ['0.5.0', false],
     ];
     for (const [version, accepted] of verdicts) {
       const issue = boot.evaluatePluginCompatibility(manifest, {}, version);
@@ -483,27 +507,39 @@ async function load(config?: Record<string, unknown>) {
   const tools = new Map<string, RegisteredTool>();
   const providers: RegisteredProvider[] = [];
   const fetchProviders: RegisteredProvider[] = [];
+  const web = {
+    registerSearchProvider: (provider: RegisteredProvider) => {
+      providers.push(provider);
+      return () => {
+        const index = providers.indexOf(provider);
+        if (index >= 0) providers.splice(index, 1);
+      };
+    },
+    registerFetchProvider: (provider: RegisteredProvider) => {
+      fetchProviders.push(provider);
+      return () => {
+        const index = fetchProviders.indexOf(provider);
+        if (index >= 0) fetchProviders.splice(index, 1);
+      };
+    },
+  };
   const ctx = {
     tools: {
       register: (definition: RegisteredTool) => {
         tools.set(definition.name, definition);
       },
     },
-    web: {
-      registerSearchProvider: (provider: RegisteredProvider) => {
-        providers.push(provider);
-        return () => {
-          const index = providers.indexOf(provider);
-          if (index >= 0) providers.splice(index, 1);
-        };
-      },
-      registerFetchProvider: (provider: RegisteredProvider) => {
-        fetchProviders.push(provider);
-        return () => {
-          const index = fetchProviders.indexOf(provider);
-          if (index >= 0) fetchProviders.splice(index, 1);
-        };
-      },
+    web,
+    // 0.4 宿主：web provider 注册必须挂在 ctx.inject(['web']) 的子作用域上。
+    // 假宿主复现 scoped inject 与子作用域 effect，而不是只给一个裸 web。
+    inject: (deps: string[], run: (scope: unknown) => void) => {
+      if (deps.includes('web')) {
+        run({
+          web,
+          effect: (execute: () => () => void) => execute(),
+        });
+      }
+      return { dispose: () => {} };
     },
     // 真 cordis ctx 一定带 effect（是基础 API，不是可选服务）。
     // 插件用 ctx.effect 持有注册句柄，假宿主也必须提供，
@@ -3379,10 +3415,9 @@ describe('dsh plugin config switches', () => {
     expect(fiber?.state).toBe(2);
   });
 
-  it('keeps search on a host with no scoped injects at all', async () => {
-    // Headless profiles have neither webServer nor settings, and older hosts
-    // have no ctx.inject to hang them on. The settings card is the only thing
-    // that may go missing there.
+  it('keeps search on a headless host without webServer or settings', async () => {
+    // Headless profiles have neither webServer nor settings. The settings card is
+    // the only thing that may go missing there; search stays available.
     const { tools, providers } = await load();
     expect([...tools.keys()]).toEqual([]);
     expect(providers).toHaveLength(1);
