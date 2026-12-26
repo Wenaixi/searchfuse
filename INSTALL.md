@@ -51,7 +51,7 @@ Then skip to the restart step after the commands.
 
 ```bash
 PROFILE="${DSH_PROFILE:-web}"   # or the profile the user named
-npx -y @deepseek-ai/dsh plugin --profile "$PROFILE" add @wenaixi/searchfuse@0.5.0
+npx -y @deepseek-ai/dsh plugin --profile "$PROFILE" add @wenaixi/searchfuse@0.5.1
 ```
 
 Keep the exact version. With `@latest`, pnpm's release-age filter can resolve
@@ -67,7 +67,7 @@ For either path, tell the user to quit and reopen dsh, then start a new
 conversation. The running session keeps its old tools until then. Search works keyless out of
 the box. To add engines or keys later, the user opens **Plugins** in the dsh
 sidebar and picks `@wenaixi/searchfuse`, or you run `config set` as in Step 3
-with `npx -y @wenaixi/searchfuse@0.5.0` in place of the launcher.
+with `npx -y @wenaixi/searchfuse@0.5.1` in place of the launcher.
 
 **If it fails:**
 - `declares no dsh.bundle` -> an older package was resolved. Re-run the `add`
@@ -236,7 +236,7 @@ steps, each safe to re-run.
    ```
 
    On dsh, run the same setting through the plugin instead:
-   `npx -y @wenaixi/searchfuse@0.5.0 config set engines.antigravity-cli.enabled true`,
+   `npx -y @wenaixi/searchfuse@0.5.1 config set engines.antigravity-cli.enabled true`,
    or turn it on in the Plugins card.
 
 If a browser sign-in is not possible, the keyless Firecrawl, Keenable, AnySearch, and

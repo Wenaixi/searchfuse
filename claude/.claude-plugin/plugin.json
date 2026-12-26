@@ -1,6 +1,6 @@
 {
   "name": "searchfuse",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "多引擎聚合搜索，替换 Claude Code 原生 WebSearch。免 key 开箱即用（默认 Firecrawl 免注册通道），可选接入 keenable/anysearch/youcom/antigravity-cli/tavily/exa。",
   "author": {
     "name": "Wenaixi"
